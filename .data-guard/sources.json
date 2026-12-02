@@ -68,7 +68,7 @@
       "source": "运行 cargo test --locked --offline --test api market_demand_，由随机回环端口的 F15 替身按测试请求生成接收或关闭状态。自选列表及测试凭据在临时目录或临时数据库生成。 替身也用合法的合成状态正文模拟 302 和 201。"
     },
     "src/finance.rs": {
-      "sha256": "76e2248d8fcf2d01155d77acd7511c7f7be3e2403952c09c1bfaa8e8176a4123",
+      "sha256": "b852bda048d2079537d351b84cc0c0097d360b0f5095c5d5df33f823af2b435f",
       "generator": "tests/api/subscription_demand_fixture.rs",
       "seed": "固定的合成错误包络和 HTTP 状态",
       "source": "运行 cargo test --locked --offline --lib subscription_demand_errors。共享 F15 替身生成固定错误正文，测试验证状态映射和错误字段脱敏。运行 cargo test --locked --offline --lib finance::tests::w17_，源码用固定的 503 和进程内 I/O 错误验证路由组隔离。"

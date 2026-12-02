@@ -583,7 +583,7 @@ mod tests {
         );
         assert!(
             finance
-                .open_stream::<()>(|_| async {
+                .open_stream::<()>(async |_| {
                     panic!("the open market circuit must short-circuit stream establishment");
                 })
                 .await
