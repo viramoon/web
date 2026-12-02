@@ -1,6 +1,7 @@
 //! Per-group finance circuit state. Do not hold the lock across network I/O.
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use tokio::time::Instant;
 
 #[derive(Clone)]
 pub(crate) struct Circuit(Arc<Mutex<State>>);

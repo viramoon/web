@@ -521,8 +521,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn w17_both_circuits_use_existing_profile_defaults() {
+    #[tokio::test(start_paused = true)]
+    async fn w17_both_circuits_use_existing_profile_defaults() {
         for (profile, threshold, cooldown_ms) in [("cloudbox", 3, 10_000), ("stable", 5, 5_000)] {
             let config = crate::config::Settings::load(std::path::Path::new("config"), |key| {
                 (key == "FERTILE_PROFILE").then(|| profile.to_owned())
@@ -532,7 +532,10 @@ mod tests {
             assert_eq!(config.circuit_failure_threshold, threshold);
             assert_eq!(config.circuit_open_ms, cooldown_ms);
             let finance = Finance::new(&config).unwrap();
-            for circuit in [&finance.market_circuit, &finance.research_circuit] {
+            for (group, circuit) in [
+                ("market", &finance.market_circuit),
+                ("research", &finance.research_circuit),
+            ] {
                 for _ in 1..threshold {
                     circuit.admit().unwrap().finish(false);
                     assert_eq!(circuit.label(), "closed");
@@ -540,6 +543,21 @@ mod tests {
                 circuit.admit().unwrap().finish(false);
                 assert_eq!(circuit.label(), "open");
                 assert!(circuit.admit().is_none());
+
+                tokio::time::advance(Duration::from_millis(cooldown_ms - 1)).await;
+                assert!(
+                    circuit.admit().is_none(),
+                    "{profile}/{group} opened its trial too early"
+                );
+                tokio::time::advance(Duration::from_millis(1)).await;
+                let trial = circuit.admit().unwrap_or_else(|| {
+                    panic!("{profile}/{group} must admit a trial at {cooldown_ms} ms")
+                });
+                assert!(trial.is_trial);
+                assert_eq!(circuit.label(), "half_open");
+                assert!(circuit.admit().is_none());
+                trial.finish(true);
+                assert_eq!(circuit.label(), "closed");
             }
         }
     }
