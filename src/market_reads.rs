@@ -205,7 +205,7 @@ async fn products(
     let query = &parsed(query)?;
     state
         .finance
-        .read(|cfg| async move {
+        .read_market(|cfg| async move {
             market_read_api::products(&cfg, query.source.as_deref(), query.offset, query.limit)
                 .await
         })
@@ -233,7 +233,7 @@ pub(crate) async fn wal_page(
     limit: Option<u64>,
 ) -> Result<models::MarketWalPage, MarketReadError> {
     let page = finance
-        .read(|cfg| async move {
+        .read_market(|cfg| async move {
             market_read_api::wal(&cfg, source, product, after, through, limit).await
         })
         .await?;
@@ -280,7 +280,7 @@ async fn projected(
     let query = &parsed(query)?;
     let projected = state
         .finance
-        .read(|cfg| async move {
+        .read_market(|cfg| async move {
             market_read_api::projected(
                 &cfg,
                 &query.source,
@@ -322,7 +322,7 @@ async fn product_watermarks(
     product: &str,
 ) -> Result<models::MarketWatermarks, MarketReadError> {
     let result = finance
-        .read(|cfg| async move { market_read_api::watermarks(&cfg, source, product).await })
+        .read_market(|cfg| async move { market_read_api::watermarks(&cfg, source, product).await })
         .await?;
     check_product(&result.access, source, product)?;
     Ok(result)
@@ -348,7 +348,7 @@ async fn gaps(
     let query = &parsed(query)?;
     let result = state
         .finance
-        .read(|cfg| async move {
+        .read_market(|cfg| async move {
             market_read_api::gaps(
                 &cfg,
                 &query.source,

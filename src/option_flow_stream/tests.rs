@@ -909,7 +909,7 @@ async fn disabled_snapshot_keeps_existing_w9_and_market_websocket_available() {
         );
     }
     assert_eq!(fixture.calls(), 6);
-    assert_eq!(fixture.finance.circuit_state(), "closed");
+    assert_eq!(fixture.finance.market_circuit_state(), "closed");
 
     let observed = send(fixture.window_request(OBSERVATIONS_PATH)).await;
     assert_eq!(observed.status(), StatusCode::OK);

@@ -34,6 +34,11 @@ finance_http:
   contract_source: openapi/finance.commit
   contract_notes: docs/api.md#finance-契约版本
   numeric_loopback_proxy: direct
+  circuit_groups:
+    market: [market_reads, option_reads, market_websocket, option_flow_stream, subscription_demand]
+    research: [backtests, strategies, factors, job_events, readiness]
+  circuit_group_policy: shared_profile_settings
+  circuit_status_group: research
   cloudbox: {connect_timeout_ms: 3000, request_timeout_ms: 3000, backoff_ms: 150, circuit_failure_threshold: 3, circuit_open_ms: 10000}
   stable: {connect_timeout_ms: 1000, request_timeout_ms: 2000, backoff_ms: 100, circuit_failure_threshold: 5, circuit_open_ms: 5000}
   max_read_retries: 2

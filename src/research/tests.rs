@@ -11,7 +11,10 @@ use std::{
     fs, future,
     io::Write,
     path::Path,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::Duration,
 };
 use tower::ServiceExt;
@@ -609,6 +612,92 @@ async fn submit_stub(
 fn job(id: i64, request: Value) -> Value {
     json!({"id":id, "status":"queued", "request":request, "attempt":0,
         "created_at":START, "summary":null, "error":null})
+}
+
+#[tokio::test]
+async fn w17_option_failures_leave_backtests_and_strategies_reachable() {
+    const CHAIN: &str = "/api/v1/options/chain";
+    const MARKET: &str = "/api/v1/market/status";
+    let option_calls = Arc::new(AtomicUsize::new(0));
+    let job_calls = Arc::new(AtomicUsize::new(0));
+    let strategy_calls = Arc::new(AtomicUsize::new(0));
+    let stub = Router::new()
+        .route(
+            CHAIN,
+            get({
+                let calls = Arc::clone(&option_calls);
+                move |Query(query): Query<HashMap<String, u32>>| {
+                    let calls = Arc::clone(&calls);
+                    async move {
+                        assert_eq!(query["underlying_con_id"], 42);
+                        calls.fetch_add(1, Ordering::Relaxed);
+                        StatusCode::SERVICE_UNAVAILABLE
+                    }
+                }
+            }),
+        )
+        .route(
+            MARKET,
+            get(|| async { Json(json!({"state":"ready", "instruments":[]})) }),
+        )
+        .route(
+            "/api/v1/backtests/{id}",
+            get({
+                let calls = Arc::clone(&job_calls);
+                move |RoutePath(id): RoutePath<i64>| {
+                    let calls = Arc::clone(&calls);
+                    async move {
+                        assert_eq!(id, 42);
+                        calls.fetch_add(1, Ordering::Relaxed);
+                        Json(job(
+                            id,
+                            json!({
+                                "strategy": "DemoStrategy", "instrument": "SYN-A.XTEST",
+                                "start": START, "end": END, "params": {},
+                            }),
+                        ))
+                    }
+                }
+            }),
+        )
+        .route(
+            VERSION_URL,
+            get({
+                let calls = Arc::clone(&strategy_calls);
+                move || {
+                    let calls = Arc::clone(&calls);
+                    async move {
+                        calls.fetch_add(1, Ordering::Relaxed);
+                        Json(preview())
+                    }
+                }
+            }),
+        );
+    let web = Gateway::new(stub).await;
+    let market = || web.send(Request::get(MARKET), Body::empty());
+    assert_eq!(market().await.status(), StatusCode::OK);
+
+    let chain = || {
+        web.json(
+            web.admin(Request::get(format!("{CHAIN}?underlying_con_id=42"))),
+            Value::Null,
+            StatusCode::SERVICE_UNAVAILABLE,
+        )
+    };
+    // Cloudbox defaults allow two retries per read and open after three failed reads.
+    for expected_attempts in [3, 6, 9] {
+        assert_eq!(chain().await["error"]["code"], "finance_unavailable");
+        assert_eq!(option_calls.load(Ordering::Relaxed), expected_attempts);
+    }
+    assert_eq!(market().await.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+    assert_eq!(web.get("/api/v1/backtests/42").await["id"], 42);
+    assert_eq!(web.get(VERSION_URL).await, preview());
+    assert_eq!(job_calls.load(Ordering::Relaxed), 1);
+    assert_eq!(strategy_calls.load(Ordering::Relaxed), 1);
+
+    assert_eq!(chain().await["error"]["code"], "finance_unavailable");
+    assert_eq!(option_calls.load(Ordering::Relaxed), 9);
 }
 
 async fn lookup_stub(State(queue): State<Queue>, headers: HeaderMap) -> Response {

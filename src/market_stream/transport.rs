@@ -67,7 +67,7 @@ pub(super) async fn upgrade(
             "Market connection limit reached",
         );
     };
-    let (_, reachable) = state.finance.probe().await;
+    let reachable = state.finance.market_reachable().await;
     let Ok(session) = MarketStreamSession::open(state.write_access.clone(), &headers, preferences)
     else {
         return api_error(

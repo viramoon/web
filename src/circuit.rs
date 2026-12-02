@@ -1,4 +1,4 @@
-//! One shared circuit for the finance service. Do not hold the lock across network I/O.
+//! Per-group finance circuit state. Do not hold the lock across network I/O.
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 pub(crate) struct Circuit(Arc<Mutex<State>>);
 
 struct State {
+    group: &'static str,
     phase: Phase,
     failures: u32,
     threshold: u32,
@@ -32,13 +33,19 @@ impl State {
         let previous = self.label();
         self.generation = self.generation.wrapping_add(1);
         self.phase = phase;
-        tracing::info!(previous, circuit = self.label(), "finance circuit changed");
+        tracing::info!(
+            group = self.group,
+            previous,
+            circuit = self.label(),
+            "finance circuit changed"
+        );
     }
 }
 
 impl Circuit {
-    pub fn new(threshold: u32, cooldown: Duration) -> Self {
+    pub fn new(group: &'static str, threshold: u32, cooldown: Duration) -> Self {
         Self(Arc::new(Mutex::new(State {
+            group,
             phase: Phase::Closed,
             failures: 0,
             threshold,
@@ -123,7 +130,7 @@ mod tests {
 
     #[test]
     fn old_requests_cannot_close_a_new_circuit_and_abandoned_trial_releases_the_slot() {
-        let circuit = Circuit::new(1, Duration::ZERO);
+        let circuit = Circuit::new("fixture", 1, Duration::ZERO);
         let late_completion = circuit.admit().unwrap();
         circuit.admit().unwrap().finish(false);
         assert_eq!(circuit.label(), "open");

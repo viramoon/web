@@ -42,7 +42,11 @@ web 合并后，frontend 用已合并的 web SHA 更新 `openapi/web.commit`、�
 
 GET /api/v1/backtests/sample 使用锁定版本的 finance 客户端转发回测摘要。pnl 始终是十进制字符串，原始精度与尾零保留。已有示例返回 200，缺失示例保留 finance 的 404 与错误结构。finance 连接失败或熔断打开时返回 503 / finance_unavailable，超时返回 504 / finance_timeout，无效响应或其他上游故障返回 502。所有错误均使用 error.code、error.message。
 
-system/status 的 finance.circuit 为 closed、open 或 half_open。finance 不可达时可继续读取 web 与数据库状态。健康端点单次探测，不重试，并遵循相同的熔断状态。
+### finance 路由组熔断
+
+期权、行情 REST（含状态、WAL 与指标）、行情 WS、期权流的建立与恢复快照，以及订阅需求转发共享行情组熔断器。回测、策略、因子、作业事件源和就绪探测共享研究组熔断器。打开的熔断器只拒绝同组的 finance 请求，错误为 `503 finance_unavailable`。
+
+`/api/v1/system/status` 的 `finance.circuit` 显示研究组的 `closed`、`open` 或 `half_open`。`/healthz/ready` 的 finance 探测使用研究组且只尝试一次。系统状态中的 `market` 在探测可达后读取行情组。行情组不可用时，`market.state` 为 `unavailable`。仍可读取 web 和数据库状态。
 
 ## 作业与行情
 
