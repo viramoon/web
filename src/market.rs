@@ -44,7 +44,7 @@ impl MarketSummary {
 
 pub async fn read(finance: &Finance) -> Result<MarketStatus, Fault> {
     finance
-        .read(|cfg| async move { market_api::status(&cfg).await })
+        .read_market(|cfg| async move { market_api::status(&cfg).await })
         .await
 }
 

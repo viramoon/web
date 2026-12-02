@@ -181,7 +181,8 @@ pub struct Finance {
     stream_connection: Arc<Configuration>,
     probe_client: Option<reqwest::Client>,
     policy: FinanceConfig,
-    circuit: Circuit,
+    research_circuit: Circuit,
+    market_circuit: Circuit,
 }
 
 impl Finance {
@@ -226,15 +227,20 @@ impl Finance {
             client: builder().build()?,
             ..connection.clone()
         };
+        let circuit = |group| {
+            Circuit::new(
+                group,
+                config.circuit_failure_threshold,
+                Duration::from_millis(config.circuit_open_ms),
+            )
+        };
         Ok(Self {
             connection: Arc::new(connection),
             stream_connection: Arc::new(stream_connection),
             probe_client,
             policy: config.clone(),
-            circuit: Circuit::new(
-                config.circuit_failure_threshold,
-                Duration::from_millis(config.circuit_open_ms),
-            ),
+            research_circuit: circuit("research"),
+            market_circuit: circuit("market"),
         })
     }
 
@@ -242,12 +248,12 @@ impl Finance {
         Some((self.probe_client.as_ref()?, &self.connection.base_path))
     }
 
-    /// Apply the finance request deadline to stream establishment only.
+    /// Apply the market circuit and finance request deadline to stream establishment only.
     pub(crate) async fn open_stream<T>(
         &self,
         open: impl AsyncFnOnce(&Configuration) -> Result<T, Fault>,
     ) -> Result<T, Fault> {
-        let permit = self.circuit.admit().ok_or_else(Fault::unavailable)?;
+        let permit = self.market_circuit.admit().ok_or_else(Fault::unavailable)?;
         let deadline = Duration::from_millis(self.policy.request_timeout_ms);
         let result = tokio::time::timeout(deadline, open(&self.stream_connection))
             .await
@@ -256,13 +262,29 @@ impl Finance {
         result
     }
 
-    /// Idempotent reads may back off and retry. Mutations always make at most one attempt.
+    /// Idempotent reads for backtests, strategies, and research may back off and retry.
     pub async fn read<T, E, F, Fut>(&self, call: F) -> Result<T, Fault>
     where
         F: Fn(Arc<Configuration>) -> Fut,
         Fut: Future<Output = Result<T, Error<E>>>,
     {
         self.execute(
+            &self.research_circuit,
+            call,
+            self.policy.max_retries,
+            self.policy.request_timeout_ms,
+            Fault::upstream,
+        )
+        .await
+    }
+
+    pub(crate) async fn read_market<T, E, F, Fut>(&self, call: F) -> Result<T, Fault>
+    where
+        F: Fn(Arc<Configuration>) -> Fut,
+        Fut: Future<Output = Result<T, Error<E>>>,
+    {
+        self.execute(
+            &self.market_circuit,
             call,
             self.policy.max_retries,
             self.policy.request_timeout_ms,
@@ -281,6 +303,7 @@ impl Finance {
             depth_focus: Some(depth_focus),
         };
         self.execute(
+            &self.market_circuit,
             |cfg| {
                 let request = request.clone();
                 async move { market_options_demand_api::put_subscription_demand(&cfg, request).await }
@@ -305,7 +328,7 @@ impl Finance {
         end: String,
     ) -> Result<Box<RawValue>, Fault> {
         let snapshot = self
-            .read(|cfg| {
+            .read_market(|cfg| {
                 let (start, end) = (start.clone(), end.clone());
                 async move {
                     classify_option_flow_snapshot(
@@ -330,12 +353,19 @@ impl Finance {
         F: Fn(Arc<Configuration>) -> Fut,
         Fut: Future<Output = Result<T, Error<E>>>,
     {
-        self.execute(call, 0, self.policy.request_timeout_ms, Fault::upstream)
-            .await
+        self.execute(
+            &self.research_circuit,
+            call,
+            0,
+            self.policy.request_timeout_ms,
+            Fault::upstream,
+        )
+        .await
     }
 
     async fn execute<T, E, F, Fut>(
         &self,
+        circuit: &Circuit,
         call: F,
         retries: u32,
         timeout_ms: u64,
@@ -345,7 +375,7 @@ impl Finance {
         F: Fn(Arc<Configuration>) -> Fut,
         Fut: Future<Output = Result<T, Error<E>>>,
     {
-        let permit = self.circuit.admit().ok_or_else(Fault::unavailable)?;
+        let permit = circuit.admit().ok_or_else(Fault::unavailable)?;
         let retry_limit = if permit.is_trial { 0 } else { retries };
         let mut attempt = 0;
         loop {
@@ -372,20 +402,33 @@ impl Finance {
     }
 
     pub fn circuit_state(&self) -> &'static str {
-        self.circuit.label()
+        self.research_circuit.label()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn market_circuit_state(&self) -> &'static str {
+        self.market_circuit.label()
+    }
+
+    pub(crate) async fn market_reachable(&self) -> bool {
+        self.readiness(&self.market_circuit).await.is_ok()
+    }
+
+    async fn readiness(&self, circuit: &Circuit) -> Result<bool, Fault> {
+        // The health budget is independent of normal GET retries.
+        self.execute(
+            circuit,
+            |cfg| async move { classify_readiness(default_api::ready(&cfg).await) },
+            0,
+            self.policy.ready_timeout_ms,
+            Fault::upstream,
+        )
+        .await
     }
 
     pub async fn probe(&self) -> (FinanceStatus, bool) {
         let start = Instant::now();
-        // The health budget is independent of normal GET retries.
-        let response = self
-            .execute(
-                |cfg| async move { classify_readiness(default_api::ready(&cfg).await) },
-                0,
-                self.policy.ready_timeout_ms,
-                Fault::upstream,
-            )
-            .await;
+        let response = self.readiness(&self.research_circuit).await;
         let reachable = response.is_ok();
         (
             FinanceStatus {
@@ -478,6 +521,106 @@ mod tests {
         }
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn w17_both_circuits_use_existing_profile_defaults() {
+        for (profile, threshold, cooldown_ms) in [("cloudbox", 3, 10_000), ("stable", 5, 5_000)] {
+            let config = crate::config::Settings::load(std::path::Path::new("config"), |key| {
+                (key == "FERTILE_PROFILE").then(|| profile.to_owned())
+            })
+            .unwrap()
+            .finance;
+            assert_eq!(config.circuit_failure_threshold, threshold);
+            assert_eq!(config.circuit_open_ms, cooldown_ms);
+            let finance = Finance::new(&config).unwrap();
+            for (group, circuit) in [
+                ("market", &finance.market_circuit),
+                ("research", &finance.research_circuit),
+            ] {
+                for _ in 1..threshold {
+                    circuit.admit().unwrap().finish(false);
+                    assert_eq!(circuit.label(), "closed");
+                }
+                circuit.admit().unwrap().finish(false);
+                assert_eq!(circuit.label(), "open");
+                assert!(circuit.admit().is_none());
+
+                tokio::time::advance(Duration::from_millis(cooldown_ms - 1)).await;
+                assert!(
+                    circuit.admit().is_none(),
+                    "{profile}/{group} opened its trial too early"
+                );
+                tokio::time::advance(Duration::from_millis(1)).await;
+                let trial = circuit.admit().unwrap_or_else(|| {
+                    panic!("{profile}/{group} must admit a trial at {cooldown_ms} ms")
+                });
+                assert!(trial.is_trial);
+                assert_eq!(circuit.label(), "half_open");
+                assert!(circuit.admit().is_none());
+                trial.finish(true);
+                assert_eq!(circuit.label(), "closed");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn w17_open_group_only_blocks_its_own_calls() {
+        let mut config = crate::config::Settings::load(std::path::Path::new("config"), |_| None)
+            .unwrap()
+            .finance;
+        config.circuit_failure_threshold = 1;
+        config.max_retries = 0;
+        let market_failure = |_| async {
+            Err::<(), Error<()>>(Error::ResponseError(ResponseContent {
+                status: StatusCode::SERVICE_UNAVAILABLE,
+                content: String::new(),
+                entity: None,
+            }))
+        };
+        let research_failure = |_| async {
+            Err::<(), Error<()>>(Error::Io(std::io::Error::other("Synthetic failure")))
+        };
+
+        let finance = Finance::new(&config).unwrap();
+        let fault = finance.read_market(market_failure).await.err().unwrap();
+        assert_eq!(fault.detail.code, "finance_unavailable");
+        assert_eq!(finance.market_circuit_state(), "open");
+        assert!(
+            finance
+                .read(|_| async { Ok::<(), Error<()>>(()) })
+                .await
+                .is_ok()
+        );
+        assert_eq!(finance.circuit_state(), "closed");
+        assert!(
+            finance
+                .read_market::<(), (), _, _>(|_| async {
+                    panic!("the open market circuit must short-circuit the request");
+                })
+                .await
+                .is_err()
+        );
+        assert!(
+            finance
+                .open_stream::<()>(async |_| {
+                    panic!("the open market circuit must short-circuit stream establishment");
+                })
+                .await
+                .is_err_and(|fault| fault.detail.code == "finance_unavailable")
+        );
+
+        let finance = Finance::new(&config).unwrap();
+        let fault = finance.read(research_failure).await.err().unwrap();
+        assert_eq!(fault.detail.code, "finance_upstream_error");
+        assert_eq!(finance.circuit_state(), "open");
+        assert!(
+            finance
+                .read_market(|_| async { Ok::<(), Error<()>>(()) })
+                .await
+                .is_ok()
+        );
+        assert_eq!(finance.market_circuit_state(), "closed");
+    }
+
     #[tokio::test]
     async fn disabled_f16_snapshot_does_not_retry_or_trip_the_finance_circuit() {
         let mut config = crate::config::Settings::load(std::path::Path::new("config"), |_| None)
@@ -502,23 +645,23 @@ mod tests {
 
         for _ in 0..3 {
             let result = finance
-                .read(|_| snapshot_failure("market_read_source_unavailable"))
+                .read_market(|_| snapshot_failure("market_read_source_unavailable"))
                 .await;
             assert!(matches!(result, Ok(None)));
         }
         assert_eq!(attempts.get(), 3);
-        assert_eq!(finance.circuit_state(), "closed");
+        assert_eq!(finance.market_circuit_state(), "closed");
 
         for _ in 0..2 {
             let result = finance
-                .read(|_| snapshot_failure("service_unavailable"))
+                .read_market(|_| snapshot_failure("service_unavailable"))
                 .await;
             assert!(
                 matches!(result, Err(fault) if fault.status == StatusCode::SERVICE_UNAVAILABLE)
             );
         }
         assert_eq!(attempts.get(), 7);
-        assert_eq!(finance.circuit_state(), "open");
+        assert_eq!(finance.market_circuit_state(), "open");
     }
 
     #[tokio::test]

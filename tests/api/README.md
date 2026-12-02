@@ -34,6 +34,8 @@ W2a 的路由测试使用合成标的、临时管理员凭据和内存路由，�
 
 `cargo test --locked --offline --lib f10d_` 用固定时钟、合成合约 ID 和精确字符串验证期权流。随机回环端口上的 finance 替身核对两条专用路径和旧入口的窗口、分页、错误及响应原样转发。`f10d_verification_fixtures_match_contract_and_pagination` 在进程内用生成的 F10d 模型校验核验样本，覆盖条件解释对象、正常续页及超大偏移返回空页。其他进程内用例覆盖共享授权与节流、兼容错误、产品许可和 OpenAPI。所有数据来自测试代码中的确定性字面量。
 
+`cargo test --locked --offline --lib w17_` 验证两组熔断的 profile 默认值，以及期权故障后的回测与策略可达性。默认值用例推进暂停的单调时钟，验证 cloudbox 和 stable 的两组熔断器在冷却到期前 1 ms 仍拒绝请求，在到期时只放行一次半开试探，并在试探成功后关闭。进程内用例用合成响应验证双向隔离和期权流建立短路。HTTP 用例的 finance 替身使用随机回环端口，以固定合成 ID `42`、标的 `SYN-A.XTEST` 和策略 fixture 构造响应。用例核对期权重试次数、同组行情短路、回测和策略的实际转发，以及两次成功转发后行情组仍保持熔断。
+
 另执行 `cargo test --locked --offline --lib public_openapi_preserves_f1_composition_and_declares_restricted_reads`，核对旧 WAL 和投影的响应引用，以及 `Event`、`Message`、`SchemaVersion` 与基线 OpenAPI 的哈希。
 
 `cargo test --lib --locked websocket_` 的端到端用例使用两个随机回环端口运行 WebSocket 客户端、web 路由和合成 finance 替身，验证 101 升级、许可拒绝、注销后重连、额度占满、释放和慢端重置。fixture 用固定 F1 记录和临时管理员会话，finance 替身检查浏览器认证头和 Cookie 留在 web。`websocket_wire_handshake_rejects_unauthenticated_and_cross_origin_clients` 还通过进程内双向流发送真实握手请求，验证匿名和跨源请求在升级前分别收到 401 和 403，无需监听 socket。

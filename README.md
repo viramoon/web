@@ -14,6 +14,8 @@ W15 在管理员保存自选或盘口 focus 后，将去重的自选集合和当
 
 W16 在同一端口提供管理员专用的 F16 期权流 WebSocket、SSE 和恢复快照。客户端通过游标续传，收到 `reset_required` 时从快照恢复。重连重新鉴权，观察继续保留 finance 来源、许可、局部覆盖和精确数值。[期权流推送接口](docs/api.md#w16-期权流推送与续传) · [运行手册](RUNBOOK.md#w16-期权流推送)
 
+W17 为期权与行情请求独立维护 finance 熔断器。这组请求因连续失败而熔断时，回测与策略仍可访问 finance。两组沿用现有 profile 的熔断配置。[接口行为](docs/api.md#finance-路由组熔断) · [恢复操作](RUNBOOK.md#finance-转发及恢复)
+
 未设置 `WEB_PUBLIC_ORIGIN` 时，浏览器可通过带端口的 `http://127.0.0.1` 或 `http://localhost` 同源登录并访问 REST、SSE 和市场 WebSocket。远程 HTTPS 入口继续使用显式配置的 Origin。[会话配置](RUNBOOK.md#启用浏览器管理会话)
 
 W2b 提供管理员专用的 StrategyBundle 上传校验、编译预览、版本注册与选择、因子目录和报告。回测可以用上传文件或已登记版本提交，并可按原幂等键恢复作业。旧回测页面深链和完整的 `int64` 作业 ID 均可使用。匿名列表通过 finance F14 只分页读取公开作业，续页沿用上一页最后一个公开作业的整数 ID。[策略与研究](docs/api.md#策略与研究) · [回测分页](docs/api.md#作业与行情)

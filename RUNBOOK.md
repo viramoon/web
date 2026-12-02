@@ -122,7 +122,9 @@ migrate 是显式的部署步骤，连接失败会以错误退出。serve 即使
     curl -fsS http://127.0.0.1:8090/api/v1/backtests/sample | jq -S . > /tmp/web-sample.json
     diff -u /tmp/finance-sample.json /tmp/web-sample.json
 
-网页出现 502、503、504 时，先查 /api/v1/system/status 中的 finance.ok、latency_ms、circuit，再查 finance 的监听和 ready。熔断打开后等待对应 profile 的 circuit_open_ms，下一次访问会试探，成功后自动恢复。若请求为写操作，超时后先查作业状态，重交时沿用同一幂等键。
+网页出现 502、503、504 时，检查 `/api/v1/system/status` 中的 `finance.ok`、`latency_ms`、`circuit` 和 finance 的监听与 ready。`finance.circuit` 显示回测、策略与就绪探测组。期权或行情单独报错时，检查失败路由和 JSON 日志中 `group=market` 的 `finance circuit changed` 记录。回测、策略与就绪探测组的转换记录使用 `group=research`。
+
+熔断打开后等待对应 profile 的 `circuit_open_ms`，同组的下一次访问会试探，成功后自动恢复。cloudbox 为 3 次连续失败、冷却 10000 ms，stable 为 5 次、冷却 5000 ms。若请求为写操作，超时后先查作业状态，重交时沿用同一幂等键。[接口行为](docs/api.md#finance-路由组熔断)
 
 finance 契约升级时，从同一锁定提交导出 HTTP 和读流快照并生成客户端。W9 使用 F10d 的期权流读取，W15 使用 F15 的订阅需求，W16 使用 F16 的推送和恢复快照，W2b 的公开回测分页依赖 F14。回测继续通过现有 HTTP 接口提交和查询，F13 的回测 worker 由 finance 部署管理。[生成客户端说明](src/finance_client/README.md) · [契约版本](docs/api.md#finance-契约版本)
 

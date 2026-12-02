@@ -87,7 +87,7 @@ impl FlowQuery {
             FlowMode::Observed => {
                 state
                     .finance
-                    .read(|cfg| async move {
+                    .read_market(|cfg| async move {
                         market_options_flow_api::observations(
                             &cfg,
                             con_id,
@@ -103,7 +103,7 @@ impl FlowQuery {
             FlowMode::Verified => {
                 state
                     .finance
-                    .read(|cfg| async move {
+                    .read_market(|cfg| async move {
                         market_options_flow_api::verification(
                             &cfg,
                             con_id,

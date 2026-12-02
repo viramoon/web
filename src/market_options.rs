@@ -205,7 +205,7 @@ async fn chain(
     let limit = limited(query.limit, 500)?;
     let raw = state
         .finance
-        .read(|cfg| async move {
+        .read_market(|cfg| async move {
             lines::chain(
                 &cfg,
                 underlying_con_id,
@@ -232,7 +232,7 @@ async fn exposure(
     let scenario = query.finance_scenario()?;
     let raw = state
         .finance
-        .read(|cfg| async move {
+        .read_market(|cfg| async move {
             analytics::exposure(&cfg, underlying, query.as_of.map(timestamp), scenario).await
         })
         .await?;
@@ -255,7 +255,7 @@ async fn history(
     let limit = limited(query.limit, 50)?;
     let raw = state
         .finance
-        .read(|cfg| async move {
+        .read_market(|cfg| async move {
             analytics::history(&cfg, underlying_con_id, start, end, query.offset, limit).await
         })
         .await?;
@@ -270,7 +270,7 @@ async fn depth(
     let symbol = query.symbol.as_str();
     let raw = state
         .finance
-        .read(|cfg| async move { depth::book(&cfg, symbol).await })
+        .read_market(|cfg| async move { depth::book(&cfg, symbol).await })
         .await?;
     display(raw, "nasdaq-totalview")
 }
@@ -278,7 +278,7 @@ async fn depth(
 async fn budget(State(state): State<AppState>) -> Result<Json<Box<RawValue>>, OptionReadError> {
     let raw = state
         .finance
-        .read(|cfg| async move { lines::subscriptions(&cfg).await })
+        .read_market(|cfg| async move { lines::subscriptions(&cfg).await })
         .await?;
     display(raw, "opra")
 }
@@ -294,7 +294,7 @@ async fn coverage(
     }
     let raw = state
         .finance
-        .read(|cfg| async move {
+        .read_market(|cfg| async move {
             lines::coverage(&cfg, con_id, timestamp(query.start), timestamp(query.end)).await
         })
         .await?;
