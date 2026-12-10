@@ -234,8 +234,15 @@ async fn postgres_integration_migration_upgrades_existing_schema() {
             20261127074531,
             20261210000000,
             20261210000500,
+            20261210001000,
         ]
     );
+    let blog_table_exists: bool =
+        sqlx::query_scalar("SELECT to_regclass('blog.posts') IS NOT NULL")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert!(blog_table_exists);
     let components: Vec<(String, i32)> =
         sqlx::query_as("SELECT component, version FROM app.schema_info ORDER BY component")
             .fetch_all(&pool)
