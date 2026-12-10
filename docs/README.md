@@ -43,4 +43,5 @@ fertile 以 git submodule 引入 finance、web、frontend；agent 是独立仓�
 - [迁移约定](../migrations/README.md)
 - [API 验证设计](../tests/api/README.md)
 - [运行手册](../RUNBOOK.md)
+- [独立站点 watchdog 候选与交接手册](../ops/site-watchdog/README.md)
 - [服务设计清单](../service.yaml)

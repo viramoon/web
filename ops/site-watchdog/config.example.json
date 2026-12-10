@@ -1,0 +1,35 @@
+{
+  "root": "/home/box/projects/viramoon",
+  "processes": {
+    "node": {
+      "executable": "/path/to/node",
+      "argv": ["node", "app/server.js"],
+      "cwd": "."
+    },
+    "quic": {
+      "executable": "/path/to/cloudflared",
+      "argv": ["cloudflared", "--config", "/path/to/quic-config.yml", "tunnel", "run", "EXAMPLE-QUIC"],
+      "cwd": "."
+    },
+    "http2": {
+      "executable": "/path/to/cloudflared",
+      "argv": ["cloudflared", "--config", "/path/to/http2-config.yml", "tunnel", "run", "EXAMPLE-HTTP2"],
+      "cwd": "."
+    }
+  },
+  "checks": {
+    "local_health": "http://127.0.0.1:8080/healthz",
+    "quic_ready": "http://127.0.0.1:20241/ready",
+    "http2_ready": "http://127.0.0.1:20242/ready",
+    "public_apex": "https://viramoon.com/healthz",
+    "public_www": "https://www.viramoon.com/healthz"
+  },
+  "interval_seconds": 15,
+  "http_timeout_seconds": 3,
+  "startup_timeout_seconds": 5,
+  "failure_seconds": 300,
+  "recovery_seconds": 30,
+  "restart_window_seconds": 600,
+  "restart_limit": 3,
+  "restart_stagger_seconds": 15
+}

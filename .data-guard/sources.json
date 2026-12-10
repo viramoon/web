@@ -90,6 +90,36 @@
       "generator": "src/notifications/business/tests.rs",
       "seed": "固定合成 UTC、TEST.SYNTH 和十进制边界",
       "source": "运行 cargo test --locked --lib notifications::business。测试运行时通过固定字面量构造 WAL 收盘柱和作业状态，从随机回环端口读取并写入隔离 PostgreSQL。"
+    },
+    "ops/site-watchdog/README.md": {
+      "sha256": "d1232497d1e3fe7d0034247d6dd74ce8e3c2a75d4f203ab3c93ae88894c7d403",
+      "generator": "tests/test_site_watchdog.py",
+      "seed": "fixed",
+      "source": "手写的候选交接说明。运行 python3 -B -m unittest discover -s tests -p 'test_site_watchdog*.py'，以临时文件和替身验证恢复、锁、事件和投递。"
+    },
+    "ops/site-watchdog/config.example.json": {
+      "sha256": "e66c3742ea5cd64fcacfb3f9f150b5687a2847f32dfff7dec2b04f503e9936bc",
+      "generator": "tests/test_site_watchdog.py",
+      "seed": "fixed",
+      "source": "手写 JSON 配置模板。命令和配置文件路径是占位值。配置测试只解析模板，运行时测试以替身接收其中的固定探测目标。"
+    },
+    "ops/site-watchdog/watchdog.py": {
+      "sha256": "bb0577424a51b00422d0edc29bf4a1cedbb73b28cb3e6c20c1688721f1475bb8",
+      "generator": "tests/test_site_watchdog.py",
+      "seed": "fixed",
+      "source": "手写的独立守护源码。tests/test_site_watchdog.py 用固定时钟与临时 SQLite 生成状态、预算及故障与恢复记录。"
+    },
+    "ops/site-watchdog/watchdog_host.py": {
+      "sha256": "45d9413765f15a78400c5371fbd4ca83b51898ae4f682c44f80516fb06e155b8",
+      "generator": "tests/test_site_watchdog.py",
+      "seed": "fixed",
+      "source": "手写的 Linux 探测源码。tests/test_site_watchdog.py 生成合成 proc 文件树，以子进程桩验证健康探针，并启动仅写临时标记的本地替身。"
+    },
+    "ops/site-watchdog/watchdog_notify.py": {
+      "sha256": "362bb66de45b141d402bb8a7aac88e8511a6b9a1058c534e717c298c2b21b3a2",
+      "generator": "tests/test_site_watchdog_notify.py",
+      "seed": "fixed",
+      "source": "手写的 HTTPS 投递与重试源码。tests/test_site_watchdog_notify.py 使用临时配置及传输替身生成固定状态、合成请求与投递结果。"
     }
   }
 }
