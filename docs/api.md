@@ -42,6 +42,12 @@ web 合并后，frontend 用已合并的 web SHA 更新 `openapi/web.commit`、�
 
 GET /api/v1/backtests/sample 使用锁定版本的 finance 客户端转发回测摘要。pnl 始终是十进制字符串，原始精度与尾零保留。已有示例返回 200，缺失示例保留 finance 的 404 与错误结构。finance 连接失败或熔断打开时返回 503 / finance_unavailable，超时返回 504 / finance_timeout，无效响应或其他上游故障返回 502。所有错误均使用 error.code、error.message。
 
+## 只读账户组合
+
+`GET /api/v1/portfolio` 使用管理员 Bearer 或同源会话，管理员能力包含 `portfolio`。接口返回 `Cache-Control: no-store`，记录通用请求元信息；没有写方法。当前未接入授权账户来源，200 只返回 `state: disconnected` 和 `reason: account_source_unconfigured`。
+
+`state: available` 的快照契约包含已估值时刻、账户交易日、净权益、现金及保证金、当日及累计的已实现和未实现盈亏，以及按时间升序的净权益历史。持仓含带符号数量、成本、价格、市值、权重和盈亏，并按资产类别和行业提供敞口。账户金额、金额敞口和盈亏使用账户本位币；单价使用标的报价币。权重以账户权益百分比表示，方向由符号区分。不可用值以 `null` 表示，零保留为十进制零。期权 Greeks 属于可选数据，只有授权上游提供单合约值时才可附带。所有交易数值使用精确十进制字符串。
+
 ### finance 路由组熔断
 
 期权、行情 REST（含状态、WAL 与指标）、行情 WS、期权流的建立与恢复快照，以及订阅需求转发共享行情组熔断器。回测、策略、因子、作业事件源和就绪探测共享研究组熔断器。打开的熔断器只拒绝同组的 finance 请求，错误为 `503 finance_unavailable`。

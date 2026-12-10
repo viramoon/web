@@ -20,6 +20,7 @@ pub mod notifications;
 mod ops;
 pub use ops::publish_quality;
 mod option_flow_stream;
+mod portfolio;
 mod research;
 mod spa;
 pub mod telemetry;
@@ -340,6 +341,9 @@ async fn check_access(State(s): State<AppState>, req: Request, next: Next) -> Re
         (&Method::GET | &Method::HEAD, path) if is_market_rest(path) => {
             s.write_access.authorize_market_read(headers)
         }
+        (&Method::GET | &Method::HEAD, portfolio::PATH) => {
+            s.write_access.authorize_stream(headers, false)
+        }
         (&Method::GET | &Method::HEAD, path) if research::is_private(path) => {
             s.write_access.authorize_stream(headers, false)
         }
@@ -440,6 +444,7 @@ async fn request_controls(State(s): State<AppState>, mut req: Request, next: Nex
                 | "/api/v1/backtests/by-key"
                 | "/api/v1/admin/session"
                 | "/api/v1/me/capabilities"
+                | portfolio::PATH
         );
     let method = match *req.method() {
         Method::GET
@@ -527,6 +532,7 @@ fn router_with_market_preferences(
             post(auth::create_session).delete(auth::delete_session),
         )
         .route("/api/v1/me/capabilities", get(auth::capabilities))
+        .route(portfolio::PATH, get(portfolio::portfolio))
         .merge(integrations::routes())
         .merge(notification_http::routes())
         .merge(ops::routes())
@@ -577,6 +583,7 @@ fn with_controls(routes: Router<AppState>, s: AppState) -> Router {
         auth::create_session,
         auth::delete_session,
         auth::capabilities,
+        portfolio::portfolio,
         integrations::catalog,
         integrations::list,
         integrations::get_integration,
