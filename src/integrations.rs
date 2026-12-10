@@ -3,7 +3,7 @@ mod market_probe;
 pub(crate) mod store;
 
 use crate::{
-    AppState, ErrorBody, api_error, auth::Product, config, notifications::model::AttemptOutcome,
+    AppState, ErrorBody, api_error, auth::Product, config, delivery_attempt::AttemptOutcome,
 };
 use axum::{
     Json, Router,
@@ -181,20 +181,20 @@ impl Connector {
                 "Strategy File",
                 Product::Integrations,
                 FileValidation,
-                config.local_probes.available(self.id()),
+                local_probe::available(&config.local_probes, self.id()),
             ),
             Self::ResearchFile => (
                 "Research File",
                 Product::Integrations,
                 FileValidation,
-                config.local_probes.available(self.id()),
+                local_probe::available(&config.local_probes, self.id()),
             ),
             Self::Smtp => ("SMTP", Product::Notifications, TestEmail, true),
             Self::GoogleDrive => (
                 "Google Drive",
                 Product::Integrations,
                 EncryptedLocalRoundTrip,
-                config.local_probes.available(self.id()),
+                local_probe::available(&config.local_probes, self.id()),
             ),
         };
         let (settings_fields, profiles) = if self.symbols().is_empty() {

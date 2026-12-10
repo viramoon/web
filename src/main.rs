@@ -1,3 +1,4 @@
+use axum::Extension;
 use chrono::Utc;
 use std::{
     io::{self, Write},
@@ -13,7 +14,7 @@ use tokio::{
 };
 use web::{
     AppState, config::Settings, credentials::CredentialStore, database::Database, finance::Finance,
-    openapi, router_with_shutdown, telemetry,
+    openapi, publish_quality, router_with_shutdown, telemetry,
 };
 
 type Failure = (&'static str, Option<&'static str>);
@@ -74,9 +75,7 @@ async fn execute(command: Command<'_>) -> Result<(), Failure> {
     let s = Settings::load(&dir, |name| std::env::var(name).ok())
         .map_err(|_| ("configuration", None))?;
     if let Command::PublishQuality(inputs) = command {
-        return s
-            .ops
-            .publish_quality(inputs, &s.paths.static_root)
+        return publish_quality(&s.ops, inputs, &s.paths.static_root)
             .await
             .map_err(|reason| ("quality_publish", Some(reason)));
     }
@@ -135,6 +134,8 @@ async fn serve_or_migrate(s: Settings, migrate: bool) -> Result<(), &'static str
     let mut int = signal(SignalKind::interrupt()).map_err(|_| "shutdown_signals")?;
     let (shutdown, mut rx) = watch::channel(false);
     let monitor = tokio::spawn(db.clone().monitor(s.database.auto_migrate, rx.clone()));
+    let (notification_health, notification_monitor) =
+        web::notifications::worker::spawn_health_monitor(db.clone(), rx.clone());
     let state = AppState {
         config: Arc::new(s),
         db: db.clone(),
@@ -144,7 +145,8 @@ async fn serve_or_migrate(s: Settings, migrate: bool) -> Result<(), &'static str
         started_at: Utc::now(),
     };
     tracing::info!(%address, "listening");
-    let serving = axum::serve(listener, router_with_shutdown(state, rx.clone()))
+    let app = router_with_shutdown(state, rx.clone()).layer(Extension(notification_health));
+    let serving = axum::serve(listener, app)
         .with_graceful_shutdown(async move {
             let _ = rx.wait_for(|v| *v).await;
         })
@@ -169,6 +171,7 @@ async fn serve_or_migrate(s: Settings, migrate: bool) -> Result<(), &'static str
     shutdown.send_replace(true);
     monitor.abort();
     let _ = monitor.await;
+    let _ = notification_monitor.await;
     let _ = tokio::time::timeout_at(deadline, db.close()).await;
     tracing::info!("stopped");
     Ok(())

@@ -2,139 +2,48 @@ mod drive;
 mod files;
 
 use super::store::{Outcome, TestInput};
-use crate::config::ConfigError;
+use crate::config::{LocalProbeConfig, LocalProbeSlot};
 use rustix::fs::{MemfdFlags, memfd_create};
 use serde::{Deserialize, Serialize};
 use std::{
     fs::{File, OpenOptions, Permissions},
     io::{self, Seek, Write},
     os::unix::fs::{OpenOptionsExt, PermissionsExt},
-    path::{Component, Path, PathBuf},
+    path::Path,
     process::{ExitStatus, Stdio},
     time::Duration,
 };
 use tokio::{io::AsyncReadExt, process::Command, time::timeout};
 use utoipa::ToSchema;
 
-#[derive(Clone, Default, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct LocalProbeConfig {
-    strategy_compiler: Option<PathBuf>,
-    research_python: Option<PathBuf>,
-    rclone: Option<PathBuf>,
-    #[serde(default)]
-    primary: Slot,
-    #[serde(default)]
-    secondary: Slot,
-}
-
-#[derive(Clone, Default, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Slot {
-    strategy_file: Option<PathBuf>,
-    research_manifest: Option<PathBuf>,
-    drive_test_root: Option<PathBuf>,
-}
-
-impl LocalProbeConfig {
-    pub(crate) fn overlay(&mut self, get: &impl Fn(&str) -> Option<String>) {
-        for (key, path) in [
-            ("WEB_STRATEGY_COMPILER", &mut self.strategy_compiler),
-            ("WEB_RESEARCH_PYTHON", &mut self.research_python),
-            ("WEB_TEST_RCLONE", &mut self.rclone),
-        ] {
-            if let Some(value) = get(key) {
-                *path = Some(value.into());
-            }
-        }
-        for (prefix, slot) in [
-            ("WEB_INTEGRATION_PRIMARY", &mut self.primary),
-            ("WEB_INTEGRATION_SECONDARY", &mut self.secondary),
-        ] {
-            for (suffix, path) in [
-                ("STRATEGY_FILE", &mut slot.strategy_file),
-                ("RESEARCH_MANIFEST", &mut slot.research_manifest),
-                ("DRIVE_TEST_ROOT", &mut slot.drive_test_root),
-            ] {
-                if let Some(value) = get(&format!("{prefix}_{suffix}")) {
-                    *path = Some(value.into());
-                }
-            }
-        }
-    }
-
-    pub(crate) fn validate(&self, static_root: &Path) -> Result<(), ConfigError> {
-        for path in [
-            &self.strategy_compiler,
-            &self.research_python,
-            &self.rclone,
-            &self.primary.strategy_file,
-            &self.primary.research_manifest,
-            &self.primary.drive_test_root,
-            &self.secondary.strategy_file,
-            &self.secondary.research_manifest,
-            &self.secondary.drive_test_root,
-        ]
+pub(super) fn available(config: &LocalProbeConfig, connector: &str) -> bool {
+    [&config.primary, &config.secondary]
         .into_iter()
-        .flatten()
-        {
-            if !path.is_absolute()
-                || path == Path::new("/")
-                || path.components().any(|part| part == Component::ParentDir)
-            {
-                return Err("integration probe paths must be absolute and confined to the configured targets".into());
-            }
-        }
-        for slot in [&self.primary, &self.secondary] {
-            let paths = [
-                (slot.strategy_file.as_deref(), false),
-                (slot.research_manifest.as_deref(), false),
-                (slot.drive_test_root.as_deref(), true),
-            ];
-            for (path, directory) in paths {
-                if let Some(path) = path {
-                    let overlaps = |root: &Path, path: &Path| {
-                        path.starts_with(root) || (directory && root.starts_with(path))
-                    };
-                    if overlaps(static_root, path)
-                        || static_root
-                            .canonicalize()
-                            .ok()
-                            .zip(path.canonicalize().ok())
-                            .is_some_and(|(root, path)| overlaps(&root, &path))
-                    {
-                        return Err("integration probe files and test remote must be outside the static root".into());
-                    }
-                }
-            }
-        }
-        Ok(())
-    }
+        .any(|slot| target(config, connector, slot).is_some())
+}
 
-    pub(super) fn available(&self, connector: &str) -> bool {
-        [&self.primary, &self.secondary]
-            .into_iter()
-            .any(|slot| self.target(connector, slot).is_some())
-    }
-
-    fn target<'a>(&'a self, connector: &str, slot: &'a Slot) -> Option<Target<'a>> {
-        match connector {
-            "strategy_file" => Some(Target::Strategy(
-                self.strategy_compiler.as_deref()?,
-                slot.strategy_file.as_deref()?,
-            )),
-            "research_file" => Some(Target::Research(
-                self.research_python.as_deref()?,
-                slot.research_manifest.as_deref()?,
-            )),
-            "google_drive" => Some(Target::Drive(
-                self.rclone
-                    .as_deref()
-                    .unwrap_or_else(|| Path::new("/usr/bin/rclone")),
-                slot.drive_test_root.as_deref()?,
-            )),
-            _ => None,
-        }
+fn target<'a>(
+    config: &'a LocalProbeConfig,
+    connector: &str,
+    slot: &'a LocalProbeSlot,
+) -> Option<Target<'a>> {
+    match connector {
+        "strategy_file" => Some(Target::Strategy(
+            config.strategy_compiler.as_deref()?,
+            slot.strategy_file.as_deref()?,
+        )),
+        "research_file" => Some(Target::Research(
+            config.research_python.as_deref()?,
+            slot.research_manifest.as_deref()?,
+        )),
+        "google_drive" => Some(Target::Drive(
+            config
+                .rclone
+                .as_deref()
+                .unwrap_or_else(|| Path::new("/usr/bin/rclone")),
+            slot.drive_test_root.as_deref()?,
+        )),
+        _ => None,
     }
 }
 
@@ -195,7 +104,7 @@ pub(super) async fn test(config: &LocalProbeConfig, input: &TestInput) -> (Outco
             );
         }
     };
-    let Some(target) = config.target(&input.connector, slot) else {
+    let Some(target) = target(config, &input.connector, slot) else {
         return (
             Outcome::Unavailable,
             LocalEvidence::from_result(LocalProbeResult::NotConfigured),

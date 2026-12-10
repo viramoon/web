@@ -1,5 +1,5 @@
 use super::{Settings, TestEvidence};
-use crate::{database::Database, notifications::model::AttemptOutcome};
+use crate::{database::Database, delivery_attempt::AttemptOutcome};
 use chrono::{DateTime, Utc};
 use serde::Serialize;
 use serde_json::Value;

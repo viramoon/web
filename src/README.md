@@ -4,11 +4,11 @@
 
 [finance_client](finance_client/README.md) 从 finance OpenAPI 生成；[static](static/README.md) 托管 frontend 产物；[openapi](openapi/README.md) 汇总导出。启动组装见 [startup](startup/README.md)，请求日志见 [telemetry](telemetry/README.md)，不在 handler 混入配置和连接池初始化。请求流与依赖方向见 [架构](../docs/architecture.md)。
 
-数据库生命周期见 database.rs，finance 探测见 finance.rs。
+数据库生命周期见 [database.rs](database.rs)，finance 探测见 [finance.rs](finance.rs)。数据库报出就绪状态后，通知 worker 独立缓存通知健康，HTTP 入口读取当前就绪周期的两项状态。[L2b Rust 核心依赖](../docs/architecture.md#l2b-rust-核心依赖)
 
 [integrations.rs](integrations.rs) 管理集成 catalog 和 HTTP 契约，[store.rs](integrations/store.rs) 负责版本、测试、启停与审计事务，[credentials.rs](credentials.rs) 封装和持久化密文。
 
-[market_probe.rs](integrations/market_probe.rs) 校验本机行情所有者的只读证据，[local_probe.rs](integrations/local_probe.rs) 运行文件和本机加密检查，[ops.rs](ops.rs) 读取 T2b 备份状态及 F3 缺口快照。
+[market_probe.rs](integrations/market_probe.rs) 校验本机行情所有者的只读证据，[local_probe.rs](integrations/local_probe.rs) 运行文件和本机加密检查，[ops.rs](ops.rs) 读取 T2b 备份状态及 F3 缺口快照。本机探测与运维参数由 [config](config.rs) 解析和校验。
 
 [market_reads.rs](market_reads.rs) 连接 F10a 只读契约，[market_options.rs](market_options.rs) 转发 F10c 期权、场所深度与券商线路读取，[market_options/flow.rs](market_options/flow.rs) 转发 F10d 期权流观察和历史核验，[watchlists.rs](watchlists.rs) 保存自选，[events.rs](events.rs) 处理运维 SSE，[market_stream.rs](market_stream.rs) 提供类型化行情回放及受保护的 WS 路径。
 

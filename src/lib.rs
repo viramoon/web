@@ -4,6 +4,7 @@ mod circuit;
 pub mod config;
 pub mod credentials;
 pub mod database;
+mod delivery_attempt;
 mod events;
 pub mod finance;
 mod integrations;
@@ -17,6 +18,7 @@ pub mod market_stream;
 mod market_types;
 pub mod notifications;
 mod ops;
+pub use ops::publish_quality;
 mod option_flow_stream;
 mod research;
 mod spa;
@@ -158,12 +160,15 @@ async fn live() -> Json<Health> {
 }
 
 #[utoipa::path(get, path="/healthz/ready", responses((status=200, body=Health),(status=503, body=Health)))]
-async fn ready(State(s): State<AppState>) -> (StatusCode, Json<Health>) {
+async fn ready(
+    State(s): State<AppState>,
+    notification_health: Option<Extension<worker::HealthSnapshot>>,
+) -> (StatusCode, Json<Health>) {
     let ((finance, _), static_ok) = tokio::join!(
         s.finance.probe(),
         spa::available(&s.config.paths.static_root)
     );
-    let db = s.db.status();
+    let (db, _) = backend_snapshot(&s.db, notification_health);
     let checks = vec![
         Check {
             name: "database".into(),
@@ -198,7 +203,10 @@ async fn ready(State(s): State<AppState>) -> (StatusCode, Json<Health>) {
 }
 
 #[utoipa::path(get, path="/api/v1/system/status", responses((status=200, body=SystemStatus)))]
-async fn status(State(s): State<AppState>) -> Json<SystemStatus> {
+async fn status(
+    State(s): State<AppState>,
+    notification_health: Option<Extension<worker::HealthSnapshot>>,
+) -> Json<SystemStatus> {
     let (mut finance, reachable) = s.finance.probe().await;
     let market = if reachable {
         market::read(&s.finance).await.ok()
@@ -206,7 +214,7 @@ async fn status(State(s): State<AppState>) -> Json<SystemStatus> {
         None
     };
     finance.circuit = s.finance.circuit_state().into();
-    let (database, notifications) = s.db.status_snapshot();
+    let (database, notifications) = backend_snapshot(&s.db, notification_health);
     Json(SystemStatus {
         web: WebStatus {
             version: env!("CARGO_PKG_VERSION").into(),
@@ -218,6 +226,17 @@ async fn status(State(s): State<AppState>) -> Json<SystemStatus> {
         market: market::MarketSummary::from_status(market),
         notifications,
     })
+}
+
+fn backend_snapshot(
+    db: &Database,
+    notifications: Option<Extension<worker::HealthSnapshot>>,
+) -> (DbStatus, worker::NotificationHealth) {
+    let database = db.status();
+    match notifications {
+        Some(Extension(snapshot)) => snapshot.for_database(&database),
+        None => (database, worker::NotificationHealth::default()),
+    }
 }
 
 #[utoipa::path(get, path = "/api/v1/backtests/sample",

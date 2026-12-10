@@ -157,75 +157,73 @@ impl Inputs {
     }
 }
 
-impl OpsConfig {
-    /// Publish a snapshot from the deployment-approved local F3 WAL streams.
-    pub async fn publish_quality(
-        &self,
-        config_path: &Path,
-        static_root: &Path,
-    ) -> Result<(), &'static str> {
-        self.validate(static_root)
-            .map_err(|_| "invalid operations status configuration")?;
-        if !valid_path(config_path) {
-            return Err("quality input configuration requires an absolute file path");
-        }
-        let (inputs, _) = read_snapshot::<Inputs>(config_path, INPUTS_MAX_BYTES)
-            .filter(|(inputs, _)| inputs.valid())
-            .ok_or("invalid quality input configuration")?;
-        let status = self
-            .quality_status_file
-            .as_deref()
-            .ok_or("WEB_QUALITY_STATUS_FILE is required to publish a snapshot")?;
-        let parent = status
-            .parent()
-            .expect("validated absolute status file")
-            .canonicalize()
-            .map_err(|_| "quality status directory is unavailable")?;
-        if static_root
-            .canonicalize()
-            .is_ok_and(|root| parent.starts_with(root))
-        {
-            return Err("quality status directory must be outside the static root");
-        }
-        let status = parent.join(status.file_name().expect("validated status file name"));
-        if config_path.canonicalize().ok().as_ref() == Some(&status) {
-            return Err("quality input and output files must be distinct");
-        }
-        let directory =
-            File::open(&parent).map_err(|_| "quality status directory is unavailable")?;
-        // The lock also serializes sampling, so an earlier observation cannot overwrite a newer one.
-        flock(&directory, FlockOperation::NonBlockingLockExclusive)
-            .map_err(|_| "could not lock the quality status directory")?;
-        match fs::symlink_metadata(&status) {
-            Ok(metadata) if metadata.is_file() => {}
-            Err(error) if error.kind() == ErrorKind::NotFound => {}
-            _ => return Err("quality status output requires a regular file"),
-        }
-
-        let snapshot = timeout(SAMPLE_TIMEOUT, inputs.snapshot())
-            .await
-            .map_err(|_| "F3 quality sampling deadline exceeded")??;
-        let encoded = serde_json::to_vec(&snapshot)
-            .map_err(|_| "could not encode the F3 quality snapshot")?;
-        if encoded.len() as u64 > QUALITY_MAX_BYTES {
-            return Err("the aggregate quality snapshot exceeds the size limit");
-        }
-        let mut pending = tempfile::NamedTempFile::new_in(&parent)
-            .map_err(|_| "could not prepare the quality snapshot")?;
-        pending
-            .as_file()
-            .set_permissions(fs::Permissions::from_mode(0o600))
-            .map_err(|_| "could not set quality snapshot permissions")?;
-        pending
-            .write_all(&encoded)
-            .and_then(|_| pending.as_file().sync_all())
-            .map_err(|_| "could not write the quality snapshot")?;
-        pending
-            .persist(status)
-            .map_err(|_| "could not publish the quality snapshot")?;
-        directory
-            .sync_all()
-            .map_err(|_| "could not sync the quality status directory")?;
-        Ok(())
+/// Publish a snapshot from the deployment-approved local F3 WAL streams.
+pub async fn publish_quality(
+    config: &OpsConfig,
+    config_path: &Path,
+    static_root: &Path,
+) -> Result<(), &'static str> {
+    config
+        .validate(static_root)
+        .map_err(|_| "invalid operations status configuration")?;
+    if !valid_path(config_path) {
+        return Err("quality input configuration requires an absolute file path");
     }
+    let (inputs, _) = read_snapshot::<Inputs>(config_path, INPUTS_MAX_BYTES)
+        .filter(|(inputs, _)| inputs.valid())
+        .ok_or("invalid quality input configuration")?;
+    let status = config
+        .quality_status_file
+        .as_deref()
+        .ok_or("WEB_QUALITY_STATUS_FILE is required to publish a snapshot")?;
+    let parent = status
+        .parent()
+        .expect("validated absolute status file")
+        .canonicalize()
+        .map_err(|_| "quality status directory is unavailable")?;
+    if static_root
+        .canonicalize()
+        .is_ok_and(|root| parent.starts_with(root))
+    {
+        return Err("quality status directory must be outside the static root");
+    }
+    let status = parent.join(status.file_name().expect("validated status file name"));
+    if config_path.canonicalize().ok().as_ref() == Some(&status) {
+        return Err("quality input and output files must be distinct");
+    }
+    let directory = File::open(&parent).map_err(|_| "quality status directory is unavailable")?;
+    // The lock also serializes sampling, so an earlier observation cannot overwrite a newer one.
+    flock(&directory, FlockOperation::NonBlockingLockExclusive)
+        .map_err(|_| "could not lock the quality status directory")?;
+    match fs::symlink_metadata(&status) {
+        Ok(metadata) if metadata.is_file() => {}
+        Err(error) if error.kind() == ErrorKind::NotFound => {}
+        _ => return Err("quality status output requires a regular file"),
+    }
+
+    let snapshot = timeout(SAMPLE_TIMEOUT, inputs.snapshot())
+        .await
+        .map_err(|_| "F3 quality sampling deadline exceeded")??;
+    let encoded =
+        serde_json::to_vec(&snapshot).map_err(|_| "could not encode the F3 quality snapshot")?;
+    if encoded.len() as u64 > QUALITY_MAX_BYTES {
+        return Err("the aggregate quality snapshot exceeds the size limit");
+    }
+    let mut pending = tempfile::NamedTempFile::new_in(&parent)
+        .map_err(|_| "could not prepare the quality snapshot")?;
+    pending
+        .as_file()
+        .set_permissions(fs::Permissions::from_mode(0o600))
+        .map_err(|_| "could not set quality snapshot permissions")?;
+    pending
+        .write_all(&encoded)
+        .and_then(|_| pending.as_file().sync_all())
+        .map_err(|_| "could not write the quality snapshot")?;
+    pending
+        .persist(status)
+        .map_err(|_| "could not publish the quality snapshot")?;
+    directory
+        .sync_all()
+        .map_err(|_| "could not sync the quality status directory")?;
+    Ok(())
 }
