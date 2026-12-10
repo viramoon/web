@@ -130,8 +130,11 @@ Cookie 使用 `HttpOnly; Secure; SameSite=Strict; Path=/`，作用域为当前�
 | `GET /quality/finance-gaps` | finance F3 授权产品的缺口、覆盖和分页。按源、产品及可选频道、标的和窗口筛选。F10a 接受 UTC Unix 纳秒的半开窗口 `[from_ts, to_ts)`。 |
 | `GET /market/instruments` | 从 finance 行情状态分页读取已观测的标的。可按来源筛选。 |
 | `GET /market/bars`、`/market/trades`、`/market/derivatives` | 分别读取已提交的 bar、成交和永续上下文。保留 F1 数据与更正信封。 |
+| `GET /market/chart` | 管理员读取 finance 已发布的图表投影和版本化指标。先核对当前产品的展示与本地留存许可，再校验返回的序列及许可。 |
 | `GET /market/book`、`/market/quotes` | 对指定来源、产品、标的和频道按快照与连续增量还原盘口，可由同一盘口取得最佳买卖档。 |
 | `GET /indicators`、`/indicators/values` | 列出 WAL bar 支持的 `close` 和 `volume` 数列，按 `indicator` 读取对应十进制文本。 |
+
+图表投影请求包含 `instrument_id`、`source`、`product`、原生 `timeframe`（如 `1m`、`1h` 和 `1d`）、发布方的 `adjustment` 以及 UTC `start`（含）和 `end`（不含）。可传 `include_provisional`、`limit`（1–1000）和 URL 编码的 `indicators` JSON 数组，每项含 `use` 版本标识及 `params`。响应保留 finance 的 `series`、`provenance`、`coverage` 和 `next_start`。每根 K 线的 OHLCV 与指标值沿用精确十进制字符串，指标列按请求顺序返回，并保留预热与缺值状态。缺少投影返回 404。投影存在而缺少完整指标前缀时返回 422；可去掉指标请求以单独读取 K 线，或使用原有 WAL 读取。
 
 直接查询保留 finance 的许可标签、源和产品、`as_of`、部分覆盖、可空字段、精确十进制值及大整数文本。WAL 和投影事件需通过本机记录与显示许可检查。既有 `GET /quality/gaps` 从 web 的获准质量快照读取。
 
