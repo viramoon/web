@@ -1,7 +1,10 @@
 use super::*;
 
 fn dates(from: &str, until: &str) -> MarketCalendar {
-    build(query_day(from).unwrap(), query_day(until).unwrap())
+    build(
+        query_day(from).ok().expect("valid start date"),
+        query_day(until).ok().expect("valid end date"),
+    )
 }
 
 fn unique(events: &[MarketEvent], kind: Kind) -> &MarketEvent {
