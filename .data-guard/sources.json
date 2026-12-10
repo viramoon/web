@@ -26,7 +26,7 @@
       "source": "运行 cargo test --lib --locked --offline websocket_。通过随机数字回环端口投递固定 F1 快照和 WAL 位置，验证两种回环 Host 的浏览器会话升级、许可、续接、重置与额度。"
     },
     "tests/api/database.rs": {
-      "sha256": "4f0f0bbf488196a27877ba515c22aca76eaaee429bdf7b78d6640d4fd288690c",
+      "sha256": "d0e25e82e269382566cc8ff353732c8b8233d01d58e1417020c1d6b9f060b414",
       "generator": "tests/api/postgres.rs",
       "seed": "fixed",
       "source": "运行 cargo test --test api --locked --offline postgres_integration_migration_upgrades_existing_schema。隔离 PostgreSQL 由版本化 SQL 和固定的 schema 标识构造。 postgres_outage_and_recovery_same_web_process 在同一隔离库验证断连、通知健康记录缺失和恢复。"

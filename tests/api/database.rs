@@ -233,6 +233,7 @@ async fn postgres_integration_migration_upgrades_existing_schema() {
             20261127040000,
             20261127074531,
             20261210000000,
+            20261210000500,
         ]
     );
     let components: Vec<(String, i32)> =
@@ -241,6 +242,14 @@ async fn postgres_integration_migration_upgrades_existing_schema() {
             .await
             .unwrap();
     assert_eq!(components, vec![("fixture".into(), 9), ("web".into(), 1)]);
+    let calendar_tables_ready: bool = sqlx::query_scalar(
+        "SELECT to_regclass('app.market_calendar_external') IS NOT NULL
+           AND to_regclass('app.market_calendar_budget') IS NOT NULL",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(calendar_tables_ready);
     let tables: Vec<String> = sqlx::query_scalar(
         "SELECT tablename FROM pg_tables
          WHERE schemaname = 'app' AND starts_with(tablename, 'integration_') ORDER BY tablename",
