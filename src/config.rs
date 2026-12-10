@@ -1,7 +1,9 @@
+pub(crate) mod business_alerts;
 mod local_probes;
 mod operations;
 
 use axum::http::HeaderValue;
+pub use business_alerts::BusinessAlertConfig;
 pub use local_probes::LocalProbeConfig;
 pub(crate) use local_probes::LocalProbeSlot;
 pub use operations::OpsConfig;
@@ -34,6 +36,8 @@ pub struct Settings {
     pub local_probes: LocalProbeConfig,
     #[serde(default)]
     pub ops: OpsConfig,
+    #[serde(default)]
+    pub business_alerts: BusinessAlertConfig,
 }
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -213,6 +217,7 @@ impl Settings {
         }
         self.local_probes.validate(&self.paths.static_root)?;
         self.ops.validate(&self.paths.static_root)?;
+        self.business_alerts.validate()?;
         for ms in [
             api.request_timeout_ms,
             api.shutdown_timeout_ms,

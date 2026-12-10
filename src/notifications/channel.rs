@@ -719,6 +719,14 @@ fn condition_description(condition: Condition) -> &'static str {
         Condition::BacktestCompleted => "Backtest completed",
         Condition::BackupSucceeded => "Backup completed",
         Condition::MarketAnomaly => "Market anomaly detected",
+        Condition::PriceBreakout => "Closing price crossed above its threshold",
+        Condition::PriceBreakdown => "Closing price crossed below its threshold",
+        Condition::RapidPriceMove => "Large short-term price move detected",
+        Condition::VolumeSpike => "Short-term volume spike detected",
+        Condition::OptionPremiumSpike => "Large option premium signal detected",
+        Condition::GammaFlipTouch => "Underlying reached the gamma flip interval",
+        Condition::CallWallTouch => "Underlying reached the positive gamma wall",
+        Condition::PutWallTouch => "Underlying reached the negative gamma wall",
         Condition::SmtpUnavailable => "Email channel unavailable",
     }
 }

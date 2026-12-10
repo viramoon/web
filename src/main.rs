@@ -144,6 +144,12 @@ async fn serve_or_migrate(s: Settings, migrate: bool) -> Result<(), &'static str
         credential_store,
         started_at: Utc::now(),
     };
+    let business_alerts = state.config.business_alerts.enabled().then(|| {
+        tokio::spawn(web::notifications::business::monitor(
+            state.clone(),
+            rx.clone(),
+        ))
+    });
     tracing::info!(%address, "listening");
     let app = router_with_shutdown(state, rx.clone()).layer(Extension(notification_health));
     let serving = axum::serve(listener, app)
@@ -169,6 +175,10 @@ async fn serve_or_migrate(s: Settings, migrate: bool) -> Result<(), &'static str
         }
     };
     shutdown.send_replace(true);
+    if let Some(task) = business_alerts {
+        task.abort();
+        let _ = task.await;
+    }
     monitor.abort();
     let _ = monitor.await;
     let _ = notification_monitor.await;
