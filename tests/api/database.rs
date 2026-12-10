@@ -232,6 +232,7 @@ async fn postgres_integration_migration_upgrades_existing_schema() {
             20261127030000,
             20261127040000,
             20261127074531,
+            20261210000000,
         ]
     );
     let components: Vec<(String, i32)> =
