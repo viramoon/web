@@ -119,6 +119,24 @@ Cookie 使用 `HttpOnly; Secure; SameSite=Strict; Path=/`，作用域为当前�
 
 ## 行情、自选与推送
 
+### 确定性市场日历
+
+`GET /api/v1/market/calendar?from=YYYY-MM-DD&until=YYYY-MM-DD` 使用现有受限行情读取授权，响应使用 `Cache-Control: no-store`。参数是 UTC 日界的半开区间，范围为 2007 至 2100 年且单次最多 93 天。区间事件与查询相交即返回，时点事件须在区间内。参数无效时返回 `400 market_query_invalid`。
+
+响应包含按起始时刻和稳定 ID 排序的 `events`。各项包含事件种类及市场范围、用于显示的标题、UTC 起止时刻、来源时区、影响级别、适用标的和出处。空标的列表表示适用于所标市场。只有核验的公布时段标记为 `official`，依规则生成的提示标记为 `rule_derived`。区间末端排除。
+
+| 范围 | 输出与覆盖边界 |
+| --- | --- |
+| NYSE 美股 | 2026 至 2028 年全天休市、13:00 美东早收盘及已核验交易日的常规时点。早收盘日省略常规 15:50、16:00 和 16:15 时点。 |
+| 美元固定收益 | 2026 至 2027 年 SIFMA 建议休市而 NYSE 开市的日期。范围限 SIFMA 指定市场。 |
+| 常规盘中参考 | 09:30 开盘、按伦敦 16:30 换算的欧洲收盘参考、NYSE 15:50 收盘竞价失衡时段、16:00 收盘及适用期权 16:15 收盘参考。欧洲参考时点未核验当地节假日或临时变更。 |
+| 月度及季度期权 | 2026 至 2027 年第三个周五及季度集中到期提示。第三个周五适逢 Cboe 常规休市时，按此前最近的 Cboe 营业日推导。 |
+| VIX | 标准月度 VX 按次月第三个周五之前 30 天的周三推导。该周三或对应周五逢 Cboe 休市时，改用此前最近的营业日。确认例外所需日历缺失的月份不出结果。时点是到期合约交易结束参考。 |
+| 夏令时与季末年末 | 按美东规则计算夏令时切换和三个当地日之前的 09:00 提醒。季末、年末各取已覆盖的最后三个 NYSE 交易日。 |
+| 永续资金时点 | 自 2026 年起按当前规则展示 Hyperliquid 每小时和 Binance 式 UTC 00:00、08:00、16:00。单一合约实际结算以平台为准。 |
+
+`coverage` 分市场列出日历或规则的支持区间及来源。交易所日历未覆盖的日期不推定开市、休市或到期例外。服务运行时只使用固定核验的日历日期和 IANA 时区规则，无需实时行情、账户、远程日历或 AI 请求。[NYSE](https://www.nyse.com/trade/hours-calendars) · [SIFMA](https://www.sifma.org/resources/general/holiday-schedule) · [Cboe 期权日历](https://www.cboe.com/about/hours/us-options/) · [Cboe VX 规格](https://www.cboe.com/tradable_products/vix/vix_futures/specifications/) · [美国夏令时](https://www.nist.gov/pml/time-and-frequency-division/popular-links/daylight-saving-time-dst) · [Hyperliquid](https://hyperliquid.gitbook.io/hyperliquid-docs/trading/funding) · [Binance](https://www.binance.com/en/support/faq/detail/360033525031)
+
 以下路径使用 `/api/v1` 前缀。W2a 读取与流只允许管理员会话或 bearer，响应含 `Cache-Control: no-store`。浏览器会话的跨源请求被拒绝，WebSocket 会话握手还要求明确的同源 `Origin`。REST 行情和自选读取每分钟共享 120 次额度，超额返回 429 和 `Retry-After`。自选和 focus 写入沿用 W1 写额度，浏览器会话必须提供同源 `Origin` 和 `X-CSRF-Token`。
 
 | 路径 | F10a 读取语义 |

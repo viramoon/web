@@ -15,6 +15,7 @@ libc = "0.2"
 axum = { version = "0.8", features = ["ws"] }
 base64 = "0.22"
 chrono = { version = "0.4", features = ["serde"] }
+chrono-tz = "0.10"
 openssl = "0.10"
 percent-encoding = "2"
 reqwest = { version = "0.13", default-features = false, features = ["json", "query", "native-tls"] }

@@ -1,6 +1,7 @@
 use crate::{
     AppState, api_error,
     finance::{Fault, Finance},
+    market_calendar::{CALENDAR, calendar},
     market_types::parse_u64,
 };
 use axum::{
@@ -34,13 +35,14 @@ pub(crate) fn routes() -> Router<AppState> {
         .route(WATERMARKS, get(watermarks))
         .route(FINANCE_GAPS, get(gaps))
         .route(CHART, get(chart::read))
+        .route(CALENDAR, get(calendar))
         .merge(views::routes())
 }
 
 pub(crate) fn is_private(path: &str) -> bool {
     matches!(
         path,
-        PRODUCTS | WAL | PROJECTION | WATERMARKS | FINANCE_GAPS | CHART
+        PRODUCTS | WAL | PROJECTION | WATERMARKS | FINANCE_GAPS | CHART | CALENDAR
     ) || views::is_private(path)
 }
 

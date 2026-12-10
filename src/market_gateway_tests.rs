@@ -125,6 +125,7 @@ async fn market_gateway_blocks_anonymous_routes_and_cache_bypass() {
         "/api/v1/market/watermarks",
         "/api/v1/quality/finance-gaps",
         "/api/v1/market/instruments",
+        "/api/v1/market/calendar",
         "/api/v1/market/bars",
         "/api/v1/market/quotes",
         "/api/v1/market/book",
@@ -160,6 +161,48 @@ async fn market_gateway_blocks_anonymous_routes_and_cache_bypass() {
         let response = send(&app, Request::put(path), Body::empty()).await;
         assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
         assert_no_store(&response);
+    }
+}
+
+#[tokio::test]
+async fn market_calendar_checks_ranges_and_keeps_authorized_results_private() {
+    let (app, admin, _fixture, _) = test_app();
+    let url = "/api/v1/market/calendar";
+    let valid = send(
+        &app,
+        Request::get(format!("{url}?from=2026-11-27&until=2026-11-28"))
+            .header(header::AUTHORIZATION, admin.clone()),
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(valid.status(), StatusCode::OK);
+    assert_no_store(&valid);
+    let bytes = to_bytes(valid.into_body(), 64 * 1024).await.unwrap();
+    let body: Value = serde_json::from_slice(&bytes).unwrap();
+    assert!(body["events"].as_array().unwrap().iter().any(|event| {
+        event["kind"] == "equity_early_close"
+            && event["status"] == "official"
+            && event["starts_at"] == "2026-11-27T18:00:00Z"
+    }));
+
+    for query in [
+        "from=2026-11-27&until=2026-11-27",
+        "from=2026-01-01&until=2026-12-31",
+        "from=2026-02-30&until=2026-03-02",
+        "from=2026-11-27&until=2026-11-28&extra=true",
+    ] {
+        let response = send(
+            &app,
+            Request::get(format!("{url}?{query}")).header(header::AUTHORIZATION, admin.clone()),
+            Body::empty(),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{query}");
+        assert_no_store(&response);
+        assert_eq!(
+            response_json(response).await["error"]["code"],
+            "market_query_invalid"
+        );
     }
 }
 

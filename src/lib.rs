@@ -9,6 +9,8 @@ mod events;
 pub mod finance;
 mod integrations;
 mod market;
+mod market_calendar;
+mod market_event;
 #[cfg(test)]
 mod market_gateway_tests;
 mod market_options;
@@ -635,6 +637,7 @@ pub fn openapi() -> serde_json::Value {
     spec.merge(watchlists::WatchlistApi::openapi());
     spec.merge(market_options::MarketOptionsApi::openapi());
     spec.merge(market_preferences::MarketPreferencesApi::openapi());
+    spec.merge(market_calendar::MarketCalendarApi::openapi());
     spec.merge(market_stream::MarketStreamApi::openapi());
     spec.merge(option_flow_stream::OptionFlowStreamApi::openapi());
     spec.merge(events::EventsApi::openapi());
