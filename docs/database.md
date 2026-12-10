@@ -6,7 +6,7 @@ web 拥有 `app`（业务）和 `blog`（博客）两个 PostgreSQL schema。初
 
 服务启动时先监听 HTTP。后台从连接池获取连接，检查 `app.schema_info` 的 web 版本、`blog` schema、`app.integration_configs`、`app.notification_health`、`app.market_watchlists`、`app.notification_silences`，以及 `app.notification_outbox` 的 `replaces_id`、`integration_test_id` 和 `smtp_snapshot_id` 列。缺少迁移、标记不匹配或连接中断时 live 仍为 200，ready 为 503。探测失败从 250ms 退避至最多 4s，恢复后每秒检查一次。`acquire_timeout_ms` 限制池内等待时间，`connect_timeout_ms` 限制获取可用连接（包括新建和重连）与执行探测语句各自的时间。`/api/v1/system/status` 的 `database.ok` 和 `latency_ms` 为最近一次探测结果，失败时延迟为空。数据库连接串不写入 HTTP 响应。
 
-数据库就绪后，后台轮询同时刷新通知健康快照。读取失败时，快照中的通知状态为 `unavailable`，数据库就绪继续按连接和迁移探测判定。`/api/v1/system/status` 直接读取后台发布的快照，避免请求等待数据库连接或查询。
+数据库后台探测只发布连接和 schema 就绪状态。独立的通知健康任务据此跟进，读取上限为两秒。首次就绪或重连后，`/healthz/ready` 和 `/api/v1/system/status` 使用本轮首次通知读取结束后的快照。读取失败时通知状态为 `unavailable`，数据库仍按连接和迁移探测判定。数据库失去就绪状态时，HTTP 响应立即丢弃上一个就绪周期的通知缓存。两条 HTTP 路径都读取缓存，无需等待数据库连接或查询。[数据库探测](../src/database.rs) · [通知健康任务](../src/notifications/worker.rs)
 
 ## 集成配置与审计
 

@@ -20,6 +20,27 @@ frontend 不独立运行，由配置指定的静态目录提供资源，按 fert
 
 契约从代码导出，见 [api.md](api.md)；数据库 schema 与迁移见 [database.md](database.md)。部署与发版唯一入口是 fertile deploy/ 和 docs/release.md，web service.yaml 记录组件接口与配置。
 
+## L2b Rust 核心依赖
+
+行依赖列，`■` 为对角线，空白表示无直接依赖。每个生产 Rust 文件对同一目标域的直接引用计一次，排除测试。`openapi` 列包含 HTTP 契约共用的错误类型与构造函数。`main.rs` 和 `lib.rs` 的服务组装、契约汇总及 `AppState` 注入在矩阵之外。
+
+| 生产域 | 1. openapi | 2. auth | 3. ops | 4. config | 5. database | 6. finance | 7. integrations | 8. notifications |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| 1. openapi | ■ | | | | | | | |
+| 2. auth | 1 | ■ | | 1 | | | | |
+| 3. ops | 2 | | ■ | 1 | | | | |
+| 4. config | | 已移除 | 已移除 | ■ | | | 已移除 | |
+| 5. database | | | | | ■ | | | 已移除 |
+| 6. finance | 1 | | | 1 | | ■ | | |
+| 7. integrations | 1 | 1 | | 2 | 1 | 1 | ■ | 已移除 |
+| 8. notifications | 2 | | | 1 | 5 | | 1 | ■ |
+
+原审查标记的 `config → integrations` 和 `database → notifications` 上三角边已经消失。`config → ops` 同时移除，`ops → config` 在原列序中位于上三角，是运维读取纯配置的单向依赖。配置保存本机探测参数、运维参数和会话 Origin 校验。运行时的文件探测留在 integrations，F3 快照发布留在 ops。数据库仅发布就绪状态，通知 worker 轮询通知健康，由 HTTP 层读取同一数据库就绪周期内的缓存。[配置](../src/config.rs) · [数据库就绪与通知健康](database.md)
+
+核对 `9bab406` 时另见两个生产环。`config → auth` 来自会话 Origin 验证调用，迁入配置后仅保留 `auth → config`。`integrations → notifications` 来自 SMTP 投递尝试类型，移动共享值类型后仅保留 `notifications → integrations` 的 SMTP 候选结算。`finance → config` 也是生产依赖，适配器直接读取 finance 配置和配置错误类型。以上八域无生产环。[认证](../src/auth.rs) · [投递结果](../src/delivery_attempt.rs) · [候选结算](../src/notifications/worker/store.rs) · [finance](../src/finance.rs)
+
+按依赖在前的顺序重排为 `openapi`、`config`、`database`、`auth`、`ops`、`finance`、`integrations`、`notifications` 后，所有计数均落在下三角。
+
 ## W2 契约来源
 
 W2a 使用从 [finance 来源提交](../openapi/finance.commit) 生成的客户端，浏览器可访问管理员专用的 WAL、投影、产品和质量读取。现有系统与行情状态保持原权限，W2b 接入 F10b 的策略编译、版本登记、因子报告与幂等队列。W8 使用独立路径接入 F10c 场所深度和券商预算。W9 按 F10d 分别查询期权流观察和已有历史核验，并校验两类产品及覆盖的展示许可。[契约版本](api.md#finance-契约版本)

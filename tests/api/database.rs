@@ -112,17 +112,43 @@ async fn postgres_outage_and_recovery_same_web_process() {
     let before = expect_http(&client, &format!("{base}/api/v1/system/status"), 200).await;
     let started = &before["web"]["started_at"];
     assert!(started.is_string());
+    assert_eq!(before["notifications"]["state"], "idle");
     pg.stop();
     expect_http(&client, &format!("{base}/healthz/live"), 200).await;
     expect_http(&client, &format!("{base}/healthz/ready"), 503).await;
     let down = expect_http(&client, &format!("{base}/api/v1/system/status"), 200).await;
     assert_eq!(down["database"]["ok"], false);
+    assert_eq!(down["notifications"]["state"], "unavailable");
     pg.start();
     expect_http(&client, &format!("{base}/healthz/ready"), 200).await;
     let up = expect_http(&client, &format!("{base}/api/v1/system/status"), 200).await;
     assert_eq!(&up["web"]["started_at"], started);
     assert_eq!(up["database"]["ok"], true);
     assert!(up["database"]["latency_ms"].is_number());
+    assert_eq!(up["notifications"]["state"], "idle");
+
+    // The schema is ready even when the notification health row cannot be read.
+    checked(pg.client("psql").args([
+        "-XAt",
+        "-d",
+        "web_test_db",
+        "-c",
+        "DELETE FROM app.notification_health",
+    ]));
+    let status_url = format!("{base}/api/v1/system/status");
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let status = expect_http(&client, &status_url, 200).await;
+            assert_eq!(status["database"]["ok"], true);
+            if status["notifications"]["state"] == "unavailable" {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("notification health did not become unavailable");
+    expect_http(&client, &format!("{base}/healthz/ready"), 200).await;
     assert!(server.0.try_wait().unwrap().is_none());
     eprintln!("same web pid {pid}, postgres outage and recovery verified");
 }

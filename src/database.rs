@@ -1,4 +1,3 @@
-use crate::notifications::worker::{self, NotificationHealth};
 use serde::Serialize;
 use sqlx::{PgPool, Postgres, pool::PoolConnection, postgres::PgPoolOptions};
 use std::time::{Duration, Instant};
@@ -12,13 +11,16 @@ use utoipa::ToSchema;
 pub struct DbStatus {
     pub ok: bool,
     pub latency_ms: Option<u64>,
+    // Background consumers use this to reject samples from before a disconnect.
+    #[serde(skip)]
+    pub(crate) generation: u64,
 }
 
 #[derive(Clone)]
 pub struct Database {
     pool: PgPool,
     connect_timeout: Duration,
-    status: watch::Sender<(DbStatus, NotificationHealth)>,
+    status: watch::Sender<DbStatus>,
     #[cfg(test)]
     stall_connections: bool,
 }
@@ -109,11 +111,11 @@ impl Database {
     }
 
     pub fn status(&self) -> DbStatus {
-        self.status.borrow().0.clone()
+        self.status.borrow().clone()
     }
 
-    pub(crate) fn status_snapshot(&self) -> (DbStatus, NotificationHealth) {
-        self.status.borrow().clone()
+    pub(crate) fn status_updates(&self) -> watch::Receiver<DbStatus> {
+        self.status.subscribe()
     }
 
     pub async fn monitor(self, auto_migrate: bool, mut shutdown: watch::Receiver<bool>) {
@@ -134,18 +136,17 @@ impl Database {
                     Ok(false) => Err("required schemas or migrations missing"),
                     Err(_) => Err("database or schema metadata unavailable"),
                 }?;
-                let readiness = DbStatus {
+                Ok::<_, &str>(DbStatus {
                     ok: true,
                     latency_ms: Some(start.elapsed().as_millis() as u64),
-                };
-                // System status reads this snapshot without a database round trip.
-                Ok::<_, &str>((readiness, worker::health(&self).await))
+                    ..DbStatus::default()
+                })
             };
             let result = tokio::select! {
                 res = probe => res,
                 _ = shutdown.wait_for(|v| *v) => break,
             };
-            let (probe, status) = match result {
+            let (probe, mut status) = match result {
                 Ok(status) => (Ok(()), status),
                 Err(reason) => (Err(reason), Default::default()),
             };
@@ -157,6 +158,10 @@ impl Database {
                 }
                 previous_probe = Some(probe);
             }
+            let previous = self.status();
+            status.generation = previous
+                .generation
+                .wrapping_add(u64::from(previous.ok != ok));
             self.status.send_replace(status);
             migrate = auto_migrate && !ok;
             let interval = if ok {

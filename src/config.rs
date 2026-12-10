@@ -1,3 +1,10 @@
+mod local_probes;
+mod operations;
+
+use axum::http::HeaderValue;
+pub use local_probes::LocalProbeConfig;
+pub(crate) use local_probes::LocalProbeSlot;
+pub use operations::OpsConfig;
 use serde::Deserialize;
 use serde_yaml::Value;
 use std::{
@@ -24,9 +31,9 @@ pub struct Settings {
     #[serde(default)]
     pub binance_probes_enabled: bool,
     #[serde(default)]
-    pub local_probes: crate::integrations::local_probe::LocalProbeConfig,
+    pub local_probes: LocalProbeConfig,
     #[serde(default)]
-    pub ops: crate::ops::OpsConfig,
+    pub ops: OpsConfig,
 }
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -77,6 +84,28 @@ pub struct SecurityConfig {
 
 fn session_ttl_seconds() -> u64 {
     900
+}
+
+pub(crate) fn session_origin(
+    origin: Option<&str>,
+    ttl: Duration,
+) -> Result<Option<HeaderValue>, ConfigError> {
+    if !(1..=900).contains(&ttl.as_secs()) || ttl.subsec_nanos() != 0 {
+        return Err("session lifetime must be between 1 and 900 whole seconds".into());
+    }
+    origin
+        .map(|origin| {
+            let url = Url::parse(origin).map_err(|_| "invalid administrator session origin")?;
+            if url.scheme() != "https" || url.origin().ascii_serialization() != origin {
+                return Err("administrator session origin must be a canonical HTTPS origin".into());
+            }
+            Ok(HeaderValue::from_str(origin)?)
+        })
+        .transpose()
+}
+
+pub fn validate_session_settings(origin: Option<&str>, ttl: Duration) -> Result<(), ConfigError> {
+    session_origin(origin, ttl).map(|_| ())
 }
 
 #[derive(Clone, Default, Deserialize)]
@@ -170,7 +199,7 @@ impl Settings {
         {
             return Err("security requires an absolute secret path, a positive request limit and a window between 1ms and one day".into());
         }
-        crate::auth::validate_session_settings(
+        validate_session_settings(
             self.security.public_origin.as_deref(),
             self.admin_session_ttl(),
         )?;
@@ -233,6 +262,34 @@ impl Settings {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn session_configuration_requires_canonical_origin_and_short_lifetime() {
+        for invalid in [
+            "http://web.example.test",
+            "https://web.example.test/",
+            "https://web.example.test:443",
+            "https://web.example.test/path",
+            "https://web.example.test?query",
+            "https://web.example.test#fragment",
+            "https://user@web.example.test",
+            "https://WEB.example.test",
+            "null",
+        ] {
+            assert!(validate_session_settings(Some(invalid), Duration::from_secs(300)).is_err());
+        }
+        assert!(
+            validate_session_settings(Some("https://web.example.test"), Duration::from_secs(900))
+                .is_ok()
+        );
+        for invalid in [
+            Duration::ZERO,
+            Duration::from_millis(1_500),
+            Duration::from_secs(901),
+        ] {
+            assert!(validate_session_settings(Some("https://web.example.test"), invalid).is_err());
+        }
+    }
+
     #[test]
     fn profile_and_env_merge_then_validate() {
         let d = tempfile::tempdir().unwrap();

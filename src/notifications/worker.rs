@@ -5,7 +5,10 @@ mod store;
 #[cfg(test)]
 mod snapshot_recovery_tests;
 
-use crate::{config::ConfigError, database::Database};
+use crate::{
+    config::ConfigError,
+    database::{Database, DbStatus},
+};
 use chrono::{DateTime, NaiveTime, TimeDelta, Utc};
 use serde::Serialize;
 use std::time::Duration;
@@ -188,6 +191,52 @@ pub async fn health(db: &Database) -> NotificationHealth {
         .ok()
         .and_then(Result::ok)
         .unwrap_or_default()
+}
+
+/// A cached notification read associated with one database readiness generation.
+#[derive(Clone)]
+pub struct HealthSnapshot(watch::Receiver<(DbStatus, NotificationHealth)>);
+
+impl HealthSnapshot {
+    pub(crate) fn for_database(&self, database: &DbStatus) -> (DbStatus, NotificationHealth) {
+        let current = self.0.borrow();
+        if database.ok && current.0.generation == database.generation {
+            current.clone()
+        } else {
+            Default::default()
+        }
+    }
+}
+
+pub fn spawn_health_monitor(
+    db: Database,
+    mut shutdown: watch::Receiver<bool>,
+) -> (HealthSnapshot, tokio::task::JoinHandle<()>) {
+    let mut database = db.status_updates();
+    let (publisher, snapshot) = watch::channel(Default::default());
+    let monitor = tokio::spawn(async move {
+        while !*shutdown.borrow() {
+            let status = database.borrow_and_update().clone();
+            let notification = if status.ok {
+                tokio::select! {
+                    biased;
+                    () = async { let _ = shutdown.wait_for(|stopping| *stopping).await; } => break,
+                    () = async {
+                        let _ = database.wait_for(|next| next.generation != status.generation).await;
+                    } => continue,
+                    value = health(&db) => value,
+                }
+            } else {
+                NotificationHealth::default()
+            };
+            publisher.send_replace((status, notification));
+            tokio::select! {
+                () = async { let _ = shutdown.wait_for(|stopping| *stopping).await; } => break,
+                update = database.changed() => if update.is_err() { break; },
+            }
+        }
+    });
+    (HealthSnapshot(snapshot), monitor)
 }
 
 pub async fn smtp_idle_reason(
