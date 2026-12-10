@@ -1,5 +1,6 @@
 pub mod auth;
 mod backtests;
+mod blog;
 pub mod calendar_ai;
 mod circuit;
 pub mod config;
@@ -449,6 +450,8 @@ async fn request_controls(State(s): State<AppState>, mut req: Request, next: Nex
                 | "/api/v1/admin/session"
                 | "/api/v1/me/capabilities"
                 | portfolio::PATH
+                | blog::POSTS
+                | blog::POST
         );
     let method = match *req.method() {
         Method::GET
@@ -529,6 +532,7 @@ fn router_with_market_preferences(
         .route("/api/v1/backtests/{id}", get(backtests::detail))
         .route("/api/v1/backtests/by-key", get(backtests::by_key))
         .route("/api/v1/backtests/datasets", get(backtests::datasets))
+        .merge(blog::routes())
         .merge(research::routes())
         .route("/api/v1/market/status", get(market::status))
         .route(
@@ -637,6 +641,7 @@ pub struct WebApi;
 
 pub fn openapi() -> serde_json::Value {
     let mut spec = WebApi::openapi();
+    spec.merge(blog::BlogApi::openapi());
     spec.merge(watchlists::WatchlistApi::openapi());
     spec.merge(market_options::MarketOptionsApi::openapi());
     spec.merge(market_preferences::MarketPreferencesApi::openapi());

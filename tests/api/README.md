@@ -2,6 +2,8 @@
 
 `cargo test --locked` 运行 Rust 单元测试与 PostgreSQL 集成测试。以普通用户运行，将用于 `initdb`、`pg_ctl`、`psql` 的 PostgreSQL bin 目录加入 PATH。数据库测试启动独占的临时 Unix socket 实例，退出时停库，覆盖空库和已初始化 schema、断开时的 live / ready、同一 web 进程恢复就绪，以及集成配置启用、失败回退、并发、审计与脱敏。
 
+`cargo test --locked --test api blog::` 以一次性 PostgreSQL 和实际 HTTP 进程验证博客迁移、空页、固定时间排序、分页、纯文本正文、草稿及计划发布的隐藏、撤下后的无缓存读取和数据库断开。文章是测试中生成的合成内容，测试还核对公开 OpenAPI 只包含读取操作。
+
 短期会话、Cookie、Origin/CSRF、鉴权顺序及日志脱敏可以离线运行 `cargo test --locked --lib w1_http_tests`。凭据封装测试使用临时生成的 RSA 密钥，可通过 `cargo test --locked --lib credentials::tests` 单独运行。
 
 告警集成测试使用独立 PostgreSQL Unix socket、固定 UTC 时间和合成不透明 UUID，覆盖事件/outbox 原子性、重放去重、管理员 API、发送结果与策略。发送端用进程内替身。SMTP 参数及超时测试用临时进程替身，覆盖传输结果归类、稳定 Message-ID、凭据文件和固定模板，执行 `cargo test --locked --lib notifications::channel` 可在不启动 PostgreSQL 的情况下运行。

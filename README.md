@@ -6,6 +6,8 @@ fertile 的后端网关与 submodule。使用 axum 提供浏览器 API、通过 
 
 W2a 提供管理员专用的 F10a 行情读取与 WAL 视图、PostgreSQL 自选、盘口 focus 和运维 SSE。市场 WebSocket 在同一服务端口提供授权的有界 WAL 回放、共享订阅额度和重置帧。见 [行情、自选与推送](docs/api.md#行情自选与推送)。
 
+个人博客的列表和详情公开读取已到发布时间的文章。正文以纯文本交付，发布由运维在 PostgreSQL 中维护。 [博客接口](docs/api.md#博客)
+
 管理员可通过 web 读取期权链、场所深度、GEX/wall/0DTE、历史期权链、券商预算及覆盖。W9 接通 F10d，按已确认的券商合约和时间窗查询实时观察线索和已有历史逐笔核验，保留产品许可、覆盖与证据水位。WAL 与投影 REST 沿用 1.0 和 2.0 契约，市场 WebSocket 使用 1.0 数据帧。[契约版本](docs/api.md#finance-契约版本) · [期权流读取](docs/api.md#w9-期权流观察与历史核验)
 
 W14 将 finance 契约来源前移至 `7b874d7`，包含 F14 回测可见性筛选与 FCI2 同步 Parquet 读取修复。重新导出的 HTTP 快照及读流产物与前一版本逐字节一致。[契约来源与下游升级顺序](docs/api.md#finance-契约版本)

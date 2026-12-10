@@ -1,6 +1,6 @@
 # sqlx 数据库迁移约定
 
-PostgreSQL 的 `app`（业务、Webhook 幂等记录）与 `blog`（博客）schema 都归 web 管理，finance 不管理业务数据库。迁移命名为 `<YYYYMMDDHHMMSS>_<描述>.sql`，按时间顺序、唯一时间戳追加。
+PostgreSQL 的 `app`（业务、Webhook 幂等记录）与 `blog`（博客）schema 都归 web 管理，finance 不管理业务数据库。迁移命名为 `<YYYYMMDDHHMMSS>_<描述>.sql`，按时间顺序、唯一时间戳追加。`20261210001000` 创建博客文章表和已发布索引，迁移完成后数据库就绪检查包含 `blog.posts`。 [文章维护](../RUNBOOK.md#维护博客文章)
 
 已应用迁移只增不改，禁止删除、重写历史迁移或手改数据库绕过流程。每次变更在 PR 写前向迁移、迁移前备份、兼容窗口、回退 / 补偿方案和验证。含新增迁移的发布回退时，先恢复迁移前备份到独立库和数据根，再启动旧发布。[回退操作](../RUNBOOK.md#含新增迁移的发布回退)
 
