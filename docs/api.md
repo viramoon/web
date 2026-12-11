@@ -175,6 +175,7 @@ Cookie 使用 `HttpOnly; Secure; SameSite=Strict; Path=/`，作用域为当前�
 | `GET /market/instruments` | 从 finance 行情状态分页读取已观测的标的。可按来源筛选。 |
 | `GET /market/bars`、`/market/trades`、`/market/derivatives` | 分别读取已提交的 bar、成交和永续上下文。保留 F1 数据与更正信封。 |
 | `GET /market/chart` | 管理员读取 finance 已发布的图表投影和版本化指标。先核对当前产品的展示与本地留存许可，再校验返回的序列及许可。 |
+| `GET /market/chart/indicators` | 管理员读取 finance 图表指标目录，包含版本、参数规则和默认值、输入、输出及绘图位置。目录内容与标的和周期无关，指标值通过 `/market/chart` 按来源查询。 |
 | `GET /market/book`、`/market/quotes` | 对指定来源、产品、标的和频道按快照与连续增量还原盘口，可由同一盘口取得最佳买卖档。 |
 | `GET /indicators`、`/indicators/values` | 列出 WAL bar 支持的 `close` 和 `volume` 数列，按 `indicator` 读取对应十进制文本。 |
 

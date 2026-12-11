@@ -78,6 +78,39 @@ async fn chart_proxies_projection_and_exact_indicator_values() {
 }
 
 #[tokio::test]
+async fn chart_catalog_proxies_versioned_indicator_metadata() {
+    let expected = json!({
+        "definitions": [{
+            "id": "indicator.sma@1.0.0",
+            "label": "SMA",
+            "description": "Simple moving average",
+            "parameters": [{"name": "period", "rule": {"type": "period", "min": 1, "max": 2520}}],
+            "defaults": {"period": 20},
+            "pane": "price",
+            "inputs": ["close"],
+            "outputs": ["value"],
+            "unit": "quote_currency_per_base_unit",
+            "warmup": "period - 1",
+            "seed": null,
+            "ddof": null,
+            "reset": null,
+            "missing_bar": "Skip absent bars",
+            "price_basis": "Use one price basis",
+            "rounding": "Round once",
+            "decimal_places": 12
+        }]
+    });
+    let fixture = Fixture::start(vec![Exchange::ok(
+        UPSTREAM_CHART_INDICATORS.to_owned(),
+        expected.clone(),
+    )])
+    .await;
+    let actual = fixture.get_json(CHART_INDICATORS, StatusCode::OK).await;
+    assert_eq!(actual, expected);
+    fixture.upstream_expectations_met();
+}
+
+#[tokio::test]
 async fn chart_requires_display_and_matching_projection_scope() {
     let query = query();
     let client = format!("{CHART}?{query}");
@@ -149,6 +182,28 @@ fn chart_openapi_reuses_exact_finance_response_schema() {
     let finance: Value =
         serde_json::from_str(include_str!("../../../openapi/finance.openapi.json")).unwrap();
     for name in ["ChartBars", "BarProvenance", "ChartValue", "ProjectedBar"] {
+        assert_eq!(
+            spec["components"]["schemas"][name],
+            finance["components"]["schemas"][name]
+        );
+    }
+
+    let catalog = &spec["paths"][CHART_INDICATORS]["get"];
+    assert_eq!(catalog["operationId"], "marketChartIndicators");
+    assert_eq!(
+        catalog["responses"]["200"]["content"]["application/json"]["schema"]["$ref"],
+        "#/components/schemas/IndicatorCatalog"
+    );
+    assert_eq!(catalog["security"], operation["security"]);
+    for name in [
+        "IndicatorCatalog",
+        "IndicatorDefault",
+        "IndicatorDefinition",
+        "IndicatorPane",
+        "IndicatorParameter",
+        "ParameterRule",
+    ] {
+        assert!(finance["components"]["schemas"][name].is_object());
         assert_eq!(
             spec["components"]["schemas"][name],
             finance["components"]["schemas"][name]

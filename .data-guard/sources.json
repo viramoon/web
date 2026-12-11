@@ -8,10 +8,10 @@
       "source": "运行 cargo test --locked --offline market_reads。在进程内用固定十进制、F1 信封和虚构标的生成 HTTP 响应，覆盖 WAL、投影、许可、缺口、focus 盘口和未知值。 W6 用相同固定值构造混合版本 WAL，包含资金费率、持仓量和控制帧。 使用同一组固定十进制与缺省交易所时间验证历史期权事件在旧展示边界的拒绝。 W15 的 focus 用固定槽位计数的 F15 替身接收，之后继续验证合成盘口。"
     },
     "src/market_reads/tests/chart.rs": {
-      "sha256": "03679c171d7e530e1d1f5a39a44c521759840016127cd76e638e3d96a5d0618d",
+      "sha256": "f1b8af221f3623fa9dfa70e05e061e57de956a816a80354fe64c7beb1cf2582d",
       "generator": "src/market_reads/tests/synthetic.rs",
       "seed": "fixed",
-      "source": "运行 cargo test --locked market_reads::tests::chart。该测试用固定时钟、虚构标的、合成 OHLCV 和固定十进制指标值构造图表投影，覆盖授权、查询和精度校验。"
+      "source": "运行 cargo test --locked market_reads::tests::chart。该测试用固定时钟、虚构标的、合成 OHLCV 和固定十进制指标值构造图表投影。用固定 SMA 参数和输出元数据构造指标目录，覆盖授权、查询和精度校验。"
     },
     "src/market_stream/replay/tests.rs": {
       "sha256": "9854b024eb2cdd8a4154cfa385836021945ef215a532fb1d0d7fb7dd054a074a",
@@ -50,10 +50,10 @@
       "source": "运行 cargo test --locked --offline --lib f10c_。期权、深度、敞口、历史、预算、覆盖和版本 3.0 的证据都在测试运行时构造。"
     },
     "openapi/finance.openapi.json": {
-      "sha256": "cf73ed7cf05cf953ee9a4725254086aa840865e88dfadf0bf61ec348fe02d556",
+      "sha256": "8761755ea2fe9b172e523855226ae51440d3e0f030e818cf8ca78f6efd5222bb",
       "generator": "scripts/gen-finance-client.sh",
-      "seed": "finance d5e35f916dc76cf673c5b2f8005a99770973265b",
-      "source": "运行 scripts/gen-finance-client.sh from-finance LOCAL_FINANCE d5e35f916dc76cf673c5b2f8005a99770973265b。finance-api 从 handler 和类型紧凑导出 HTTP 契约，保留原有合成示例并加入回测复盘路由和模型。"
+      "seed": "openapi/finance.commit 记录的 Finance 提交",
+      "source": "运行 scripts/gen-finance-client.sh from-finance LOCAL_FINANCE SHA，其中 SHA 取自 openapi/finance.commit。finance-api 从 handler 和类型紧凑导出 HTTP 契约，包含指标目录、逐笔与跨市场分析以及回测复盘路由和模型。"
     },
     "openapi/finance.option-flow-stream-examples.json": {
       "sha256": "ccaa760e1b7f854a9a612df0053d4660f73592839bb5100241a84b3d77399450",
