@@ -158,7 +158,7 @@ impl Jobs {
         let cursor = self.cursor;
         let Ok(page) = state
             .finance
-            .read(|cfg| async move { jobs_api::list(&cfg, Some(limit), cursor, None).await })
+            .list_backtests(Some(limit), cursor, None, false)
             .await
         else {
             return;

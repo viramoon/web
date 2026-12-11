@@ -175,9 +175,9 @@ impl Jobs {
                 }
                 tokio::time::timeout(
                     timeout,
-                    state.finance.read(|cfg| async move {
-                        jobs_api::list(&cfg, Some(discovery_limit), cursor, None).await
-                    }),
+                    state
+                        .finance
+                        .list_backtests(Some(discovery_limit), cursor, None, false),
                 )
                 .await
                 .ok()?

@@ -38,17 +38,25 @@ fn market_view_preserves_f10a_partial_window_and_rejects_untrustworthy_positions
     let durable_through = "9007199254740998";
     let valid = window_page(durable_through, through, Some(position), &[position]);
     let (metadata, records) =
-        checked_window(id.clone(), after.into(), Some(durable_through), 1, valid)
+        checked_window(id.clone(), after.into(), Some(durable_through), 2, valid)
             .ok()
             .unwrap();
     assert_eq!(metadata.coverage.after, after);
     assert_eq!(metadata.coverage.through, durable_through);
     assert_eq!(metadata.coverage.durable_through, through);
     assert_eq!(metadata.coverage.next_after.as_deref(), Some(position));
+    assert_eq!(metadata.coverage.scanned_records, 1);
     assert_eq!(records[0].position, position);
-    let hole = window_page(through, through, Some(position), &["9007199254740995"]);
-    let result = checked_window(id, after.into(), Some(through), 1, hole);
-    assert!(matches!(result, Err(MarketReadError::InvalidResponse)));
+
+    for invalid in [
+        window_page(through, through, Some(position), &["9007199254740995"]),
+        window_page(through, through, Some("9007199254740995"), &[position]),
+        window_page(through, through, None, &[position]),
+        window_page(through, through, Some(after), &[]),
+    ] {
+        let result = checked_window(id.clone(), after.into(), Some(through), 2, invalid);
+        assert!(matches!(result, Err(MarketReadError::InvalidResponse)));
+    }
 }
 
 #[test]

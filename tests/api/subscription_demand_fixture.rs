@@ -40,14 +40,18 @@ pub(crate) fn subscription_status(request: &Value, state: &str) -> Value {
     let demand = if state == "disabled" {
         json!({"watchlist": [], "depth_focus": null})
     } else {
-        request.clone()
+        json!({"watchlist": request["watchlist"], "depth_focus": request["depth_focus"]})
     };
-    json!({
+    let mut response = json!({
         "state": state,
         "demand": demand,
         "budget": null,
         "depth_budget": {"pinned_slots": 2, "page_focus_slots": 1, "access": null}
-    })
+    });
+    if request["allow_partial"] == true {
+        response["rejections"] = json!({"watchlist": [], "depth_focus": false});
+    }
+    response
 }
 
 pub(crate) fn upstream_error_body() -> Value {

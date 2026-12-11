@@ -28,6 +28,7 @@ use tower::ServiceExt;
 
 mod chart;
 mod flow;
+mod indexed_partitions;
 mod options;
 mod synthetic;
 use synthetic::*;
@@ -633,6 +634,40 @@ async fn browser_market_views_query_real_f10a_data_and_keep_exact_values() {
     assert_eq!(book["coverage"]["through"], "5");
     assert_eq!(book["state"], "unknown");
     assert_eq!(book["bids"], Value::Null);
+    fixture.upstream_expectations_met();
+}
+
+#[tokio::test]
+async fn quotes_fold_a_snapshot_and_delta_across_a_short_wal_page() {
+    let rows = wal_rows(vec![book_snapshot(), book_delta()]);
+    let mut first = rows.clone();
+    first["records"] = json!([rows["records"][0]]);
+    first["next_after"] = json!("1");
+    let mut second = rows.clone();
+    second["records"] = json!([rows["records"][1]]);
+    let fixture = Fixture::start(vec![
+        Exchange::ok(
+            format!("{WAL}?source={SOURCE}&product={PRODUCT}&after=0&through=2&limit=2"),
+            first,
+        ),
+        Exchange::ok(
+            format!("{WAL}?source={SOURCE}&product={PRODUCT}&after=1&through=2&limit=1"),
+            second,
+        ),
+    ])
+    .await;
+    let quote = fixture
+        .get_json(
+            &format!("/api/v1/market/quotes?source={SOURCE}&product={PRODUCT}&channel=fixture&instrument_id={INSTRUMENT}&after=0&through=2&limit=2"),
+            StatusCode::OK,
+        )
+        .await;
+    assert_eq!(quote["state"], "observed");
+    assert_eq!(quote["bid"]["price"], "99.9");
+    assert_eq!(quote["observation"]["position"], "2");
+    assert_eq!(quote["coverage"]["after"], "0");
+    assert_eq!(quote["coverage"]["scanned_records"], 2);
+    assert_eq!(quote["coverage"]["next_after"], Value::Null);
     fixture.upstream_expectations_met();
 }
 

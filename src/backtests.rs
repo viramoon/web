@@ -117,6 +117,7 @@ impl BundleSubmission {
 pub(crate) struct ListQuery {
     limit: Option<u32>,
     cursor: Option<i64>,
+    include_summary: Option<bool>,
 }
 
 impl ListQuery {
@@ -263,7 +264,8 @@ fn detail_response(job: models::Job, administrator: bool) -> Response {
     description = "Anonymous readers see DemoStrategy and SmaCrossover jobs. Administrators can read the full queue. A non-null next_cursor is the last returned job id and indicates another visible job.",
     security((), ("adminBearer" = []), ("adminSession" = [])),
     params(("limit" = Option<u32>, Query, description="1..100, default 20"),
-        ("cursor" = Option<i64>, Query, description="Exclusive last id in ascending order")),
+        ("cursor" = Option<i64>, Query, description="Exclusive last id in ascending order"),
+        ("include_summary" = Option<bool>, Query, description="Defaults to true. Set false to return null summaries in the list.")),
     responses((status=200,body=ref("#/components/schemas/Page")),(status=422,body=ErrorBody),
     (status=502,body=ErrorBody),(status=503,body=ErrorBody),(status=504,body=ErrorBody)))]
 pub(crate) async fn list(
@@ -278,9 +280,12 @@ pub(crate) async fn list(
     let administrator = s.write_access.authorize_stream(&headers, false).is_ok();
     list_page(query, administrator, |query, visibility| async move {
         s.finance
-            .read(|cfg| async move {
-                jobs_api::list(&cfg, query.limit, query.cursor, visibility).await
-            })
+            .list_backtests(
+                query.limit,
+                query.cursor,
+                visibility,
+                query.include_summary != Some(false),
+            )
             .await
     })
     .await

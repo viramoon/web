@@ -36,6 +36,7 @@ fn one_job_query(cursor: Option<i64>) -> ListQuery {
     ListQuery {
         limit: Some(1),
         cursor,
+        include_summary: None,
     }
 }
 
@@ -71,6 +72,7 @@ fn finance_page(
 async fn response_page(jobs: &[(bool, models::Job)], query: ListQuery, admin: bool) -> Value {
     let result = list_page(query, admin, |sent, visibility| {
         assert_eq!((sent.limit, sent.cursor), (query.limit, query.cursor));
+        assert_eq!(sent.include_summary, query.include_summary);
         assert_eq!(
             visibility,
             if admin {
@@ -122,6 +124,7 @@ async fn public_backtest_page_rejects_invalid_upstream_continuations() {
     let query = ListQuery {
         limit: Some(2),
         cursor: Some(11),
+        include_summary: None,
     };
     for bad_page in [
         page(vec![bundle(11)], Some(11)),
@@ -297,8 +300,14 @@ fn openapi_preserves_the_baseline_numeric_cursor_contract() {
     let spec = crate::openapi();
     let operation = &spec["paths"]["/api/v1/backtests"]["get"];
     let parameters = operation["parameters"].as_array().unwrap();
-    assert_eq!(parameters.len(), 2);
+    assert_eq!(parameters.len(), 3);
     assert!(parameters.iter().all(|p| p["name"] != "visibility"));
+    let include_summary = parameters
+        .iter()
+        .find(|p| p["name"] == "include_summary")
+        .unwrap();
+    assert_eq!(include_summary["schema"], json!({"type":"boolean"}));
+    assert_eq!(include_summary["required"], false);
     let cursor = parameters.iter().find(|p| p["name"] == "cursor").unwrap();
     assert_eq!(
         cursor["schema"],
@@ -420,9 +429,14 @@ async fn full_width_cursors_return_the_same_public_pages_with_or_without_private
             ),
             (Some(last), json!({"items":[], "next_cursor":null})),
         ] {
-            let query = one_job_query(cursor);
-            assert!(query.valid());
-            assert_eq!(response_page(jobs, query, false).await, expected);
+            for include_summary in [None, Some(false)] {
+                let query = ListQuery {
+                    include_summary,
+                    ..one_job_query(cursor)
+                };
+                assert!(query.valid());
+                assert_eq!(response_page(jobs, query, false).await, expected);
+            }
         }
     }
     let admin = response_page(&mixed, one_job_query(Some(last - 2)), true).await;
@@ -442,6 +456,7 @@ async fn bounded_mixed_pages_cannot_distinguish_a_private_tail_from_a_later_publ
         let query = ListQuery {
             limit: Some(limit),
             cursor,
+            include_summary: None,
         };
         assert_eq!(
             finance_page(&private_tail, query, None),

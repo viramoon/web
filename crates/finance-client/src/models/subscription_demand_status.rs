@@ -21,6 +21,9 @@ pub struct SubscriptionDemandStatus {
     pub demand: Box<models::SubscriptionDemand>,
     #[serde(rename = "depth_budget")]
     pub depth_budget: Box<models::DepthSubscriptionBudget>,
+    /// Registry rejections from an `allow_partial` PUT, even when the owner is disabled.
+    #[serde(rename = "rejections", skip_serializing_if = "Option::is_none")]
+    pub rejections: Option<Box<models::SubscriptionDemandRejections>>,
     #[serde(rename = "state")]
     pub state: models::SubscriptionDemandState,
 }
@@ -40,6 +43,7 @@ impl SubscriptionDemandStatus {
             },
             demand: Box::new(demand),
             depth_budget: Box::new(depth_budget),
+            rejections: None,
             state,
         }
     }

@@ -13,6 +13,9 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SubscriptionDemandRequest {
+    /// Apply eligible watchlist items independently and retain the last focus on rejection.
+    #[serde(rename = "allow_partial", skip_serializing_if = "Option::is_none")]
+    pub allow_partial: Option<bool>,
     /// F1 ID eligible for Nasdaq TotalView. Omission or null clears the page focus.
     #[serde(
         rename = "depth_focus",
@@ -29,6 +32,7 @@ pub struct SubscriptionDemandRequest {
 impl SubscriptionDemandRequest {
     pub fn new() -> SubscriptionDemandRequest {
         SubscriptionDemandRequest {
+            allow_partial: None,
             depth_focus: None,
             watchlist: None,
         }

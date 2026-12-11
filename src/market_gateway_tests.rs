@@ -122,6 +122,8 @@ async fn market_gateway_blocks_anonymous_routes_and_cache_bypass() {
         "/api/v1/market/products",
         "/api/v1/market/wal",
         "/api/v1/market/projection/latest",
+        "/api/v1/market/projection/market-partitions",
+        "/api/v1/market/projection/market-partition-records",
         "/api/v1/market/watermarks",
         "/api/v1/quality/finance-gaps",
         "/api/v1/market/instruments",

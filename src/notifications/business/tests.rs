@@ -81,11 +81,13 @@ async fn finance_observations_reuse_alert_outbox_and_remain_idempotent_across_po
             get(move |Query(query): Query<HashMap<String, String>>| {
                 let after: usize = query["after"].parse().unwrap();
                 let through: usize = query["through"].parse().unwrap();
-                let page = rows[after..through].to_vec();
+                let end = (after + 1).min(through);
+                let page = rows[after..end].to_vec();
+                let next_after = (end < through).then(|| end.to_string());
                 async move {
                     Json(
                         json!({"access":policy(true),"as_of":now,"through":through.to_string(),
-                "durable_through":through.to_string(),"next_after":null,"records":page}),
+                "durable_through":through.to_string(),"next_after":next_after,"records":page}),
                     )
                 }
             }),
@@ -178,11 +180,12 @@ async fn finance_observations_reuse_alert_outbox_and_remain_idempotent_across_po
 
     round.store(1, Ordering::SeqCst);
     bars.poll(&state, &rules, &watches.market, now).await;
+    bars.poll(&state, &rules, &watches.market, now).await;
     jobs.poll(&state, &rules, watches.backtests_created_after, now)
         .await;
-    market::Bars::default()
-        .poll(&state, &rules, &watches.market, now)
-        .await;
+    let mut repeated = market::Bars::default();
+    repeated.poll(&state, &rules, &watches.market, now).await;
+    repeated.poll(&state, &rules, &watches.market, now).await;
     let alerts = store::list_alerts(&state.db, 100, None, false)
         .await
         .unwrap();

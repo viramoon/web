@@ -16,6 +16,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 mod chart;
+mod partitions;
 mod views;
 
 const PRODUCTS: &str = "/api/v1/market/products";
@@ -39,6 +40,7 @@ pub(crate) fn routes() -> Router<AppState> {
         .route(CHART, get(chart::read))
         .route(CHART_INDICATORS, get(chart::catalog))
         .route(CALENDAR, get(calendar))
+        .merge(partitions::routes())
         .merge(views::routes())
 }
 
@@ -53,7 +55,8 @@ pub(crate) fn is_private(path: &str) -> bool {
             | CHART
             | CHART_INDICATORS
             | CALENDAR
-    ) || views::is_private(path)
+    ) || partitions::is_private(path)
+        || views::is_private(path)
 }
 
 pub(crate) enum MarketReadError {
@@ -240,6 +243,33 @@ struct WalQuery {
     limit: Option<u64>,
 }
 
+pub(crate) fn checked_wal_page_end(
+    page: &models::MarketWalPage,
+    after: u64,
+    through: Option<u64>,
+    limit: u64,
+) -> Option<u64> {
+    let cutoff = parse_u64(&page.through)?;
+    let durable = parse_u64(&page.durable_through)?;
+    let remaining = cutoff.checked_sub(after)?;
+    let count = u64::try_from(page.records.len()).ok()?;
+    if cutoff > durable
+        || cutoff != through.unwrap_or(durable)
+        || count > remaining.min(limit)
+        || (count == 0 && remaining > 0)
+    {
+        return None;
+    }
+    let end = after + count;
+    (page.next_after == (end < cutoff).then(|| end.to_string())
+        && page
+            .records
+            .iter()
+            .zip(after..end)
+            .all(|(record, previous)| parse_u64(&record.position) == Some(previous + 1)))
+    .then_some(end)
+}
+
 pub(crate) async fn wal_page(
     finance: &Finance,
     source: &str,
@@ -385,6 +415,7 @@ async fn gaps(
 
 pub(crate) fn register_openapi(spec: &mut Value, upstream: &Value) {
     views::register_openapi(spec);
+    partitions::register_openapi(spec, upstream);
     for (path, source, operation_id) in [
         (PRODUCTS, PRODUCTS, "marketProducts"),
         (WAL, WAL, "marketWal"),

@@ -1,5 +1,6 @@
 use axum::Extension;
 use chrono::Utc;
+use serde_json::{Value, json};
 use std::{
     io::{self, Write},
     path::{Path, PathBuf},
@@ -14,7 +15,7 @@ use tokio::{
 };
 use web::{
     AppState, config::Settings, credentials::CredentialStore, database::Database, finance::Finance,
-    openapi, publish_quality, router_with_shutdown, telemetry,
+    openapi, publish_quality, router_with_market_reconciliation, telemetry,
 };
 
 type Failure = (&'static str, Option<&'static str>);
@@ -40,12 +41,48 @@ fn main() -> ExitCode {
     }
 }
 
+fn share_generic_openapi_errors(spec: &mut Value) {
+    let response = json!({
+        "description": "",
+        "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ErrorBody"}}}
+    });
+    let reference = json!({"$ref": "#/components/responses/Error"});
+    for path in spec["paths"]
+        .as_object_mut()
+        .expect("OpenAPI paths")
+        .values_mut()
+    {
+        for operation in path
+            .as_object_mut()
+            .expect("OpenAPI path item")
+            .values_mut()
+        {
+            let Some(responses) = operation
+                .get_mut("responses")
+                .and_then(Value::as_object_mut)
+            else {
+                continue;
+            };
+            for value in responses.values_mut() {
+                if *value == response {
+                    value.clone_from(&reference);
+                }
+            }
+        }
+    }
+    let component = &mut spec["components"]["responses"]["Error"];
+    assert!(component.is_null(), "OpenAPI response name already used");
+    *component = response;
+}
+
 fn run() -> Result<(), Failure> {
     let args = std::env::args_os().skip(1).collect::<Vec<_>>();
     if args == ["export-openapi"] {
         let mut output = io::stdout().lock();
         // Keep the combined browser contract within the repository's data guard size limit.
-        serde_json::to_writer(&mut output, &openapi()).map_err(|_| ("openapi_export", None))?;
+        let mut spec = openapi();
+        share_generic_openapi_errors(&mut spec);
+        serde_json::to_writer(&mut output, &spec).map_err(|_| ("openapi_export", None))?;
         writeln!(output).map_err(|_| ("openapi_export", None))?;
         return Ok(());
     }
@@ -156,7 +193,8 @@ async fn serve_or_migrate(s: Settings, migrate: bool) -> Result<(), &'static str
         ))
     });
     tracing::info!(%address, "listening");
-    let app = router_with_shutdown(state, rx.clone()).layer(Extension(notification_health));
+    let app =
+        router_with_market_reconciliation(state, rx.clone()).layer(Extension(notification_health));
     let serving = axum::serve(listener, app)
         .with_graceful_shutdown(async move {
             let _ = rx.wait_for(|v| *v).await;
@@ -192,4 +230,37 @@ async fn serve_or_migrate(s: Settings, migrate: bool) -> Result<(), &'static str
     let _ = tokio::time::timeout_at(deadline, db.close()).await;
     tracing::info!("stopped");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn openapi_shares_only_generic_errors() {
+        let generic = json!({
+            "description": "",
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ErrorBody"}}}
+        });
+        let mut too_large = generic.clone();
+        too_large["description"] = json!("Request exceeds the body limit");
+        let mut limited = generic.clone();
+        limited["headers"] = json!({"Retry-After": {"schema": {"type": "integer"}}});
+        let mut spec = json!({"paths": {"/test": {"get": {"responses": {
+            "400": generic,
+            "401": generic,
+            "413": too_large,
+            "429": limited,
+        }}}}});
+
+        share_generic_openapi_errors(&mut spec);
+
+        assert_eq!(spec["components"]["responses"]["Error"], generic);
+        let responses = &spec["paths"]["/test"]["get"]["responses"];
+        let reference = json!({"$ref": "#/components/responses/Error"});
+        assert_eq!(responses["400"], reference);
+        assert_eq!(responses["401"], reference);
+        assert_eq!(responses["413"], too_large);
+        assert_eq!(responses["429"], limited);
+    }
 }
