@@ -283,13 +283,19 @@ fn generic_anomaly(candidates: impl Iterator<Item = bool>, watch: &Watch) -> Opt
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::BusinessAlertConfig;
 
     #[test]
     fn alerts_on_exact_crossings_and_ratios_without_rounded_products() {
         let watch: Watch = serde_yaml::from_str(
             "source: synthetic\nproduct: test\ninstrument: TEST.SYNTH\nchannel: bars-1m\nbar_seconds: 60\nabove: '101'\nbelow: '99'\nmove_basis_points: 100\nvolume_multiple: 2\n",
         ).unwrap();
-        validate(std::slice::from_ref(&watch)).unwrap();
+        BusinessAlertConfig {
+            market: vec![watch.clone()],
+            ..BusinessAlertConfig::default()
+        }
+        .validate()
+        .unwrap();
         let make_bar = |close, volume| Bar {
             opened: DateTime::UNIX_EPOCH,
             close: positive(close).unwrap(),
