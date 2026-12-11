@@ -127,6 +127,7 @@ async fn market_gateway_blocks_anonymous_routes_and_cache_bypass() {
         "/api/v1/market/instruments",
         "/api/v1/market/calendar",
         "/api/v1/market/bars",
+        "/api/v1/market/chart/indicators",
         "/api/v1/market/quotes",
         "/api/v1/market/book",
         "/api/v1/market/trades",

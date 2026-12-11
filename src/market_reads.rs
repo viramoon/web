@@ -26,6 +26,8 @@ const FINANCE_GAPS: &str = "/api/v1/quality/finance-gaps";
 const UPSTREAM_GAPS: &str = "/api/v1/quality/gaps";
 const CHART: &str = "/api/v1/market/chart";
 const UPSTREAM_CHART: &str = "/api/v1/market/bars";
+const CHART_INDICATORS: &str = "/api/v1/market/chart/indicators";
+const UPSTREAM_CHART_INDICATORS: &str = "/api/v1/indicators";
 
 pub(crate) fn routes() -> Router<AppState> {
     Router::new()
@@ -35,6 +37,7 @@ pub(crate) fn routes() -> Router<AppState> {
         .route(WATERMARKS, get(watermarks))
         .route(FINANCE_GAPS, get(gaps))
         .route(CHART, get(chart::read))
+        .route(CHART_INDICATORS, get(chart::catalog))
         .route(CALENDAR, get(calendar))
         .merge(views::routes())
 }
@@ -42,7 +45,14 @@ pub(crate) fn routes() -> Router<AppState> {
 pub(crate) fn is_private(path: &str) -> bool {
     matches!(
         path,
-        PRODUCTS | WAL | PROJECTION | WATERMARKS | FINANCE_GAPS | CHART | CALENDAR
+        PRODUCTS
+            | WAL
+            | PROJECTION
+            | WATERMARKS
+            | FINANCE_GAPS
+            | CHART
+            | CHART_INDICATORS
+            | CALENDAR
     ) || views::is_private(path)
 }
 
@@ -382,6 +392,11 @@ pub(crate) fn register_openapi(spec: &mut Value, upstream: &Value) {
         (WATERMARKS, WATERMARKS, "marketWatermarks"),
         (FINANCE_GAPS, UPSTREAM_GAPS, "marketFinanceGaps"),
         (CHART, UPSTREAM_CHART, "marketChart"),
+        (
+            CHART_INDICATORS,
+            UPSTREAM_CHART_INDICATORS,
+            "marketChartIndicators",
+        ),
     ] {
         register_read_operation(spec, upstream, path, source, operation_id);
     }
@@ -416,6 +431,11 @@ pub(crate) fn register_openapi(spec: &mut Value, upstream: &Value) {
         "Gap",
         "GapCause",
         "Heartbeat",
+        "IndicatorCatalog",
+        "IndicatorDefault",
+        "IndicatorDefinition",
+        "IndicatorPane",
+        "IndicatorParameter",
         "IndicatorRequest",
         "InstrumentId",
         "MarketMessage",
@@ -426,6 +446,7 @@ pub(crate) fn register_openapi(spec: &mut Value, upstream: &Value) {
         "Message",
         "NonEmptyText",
         "OpenInterest",
+        "ParameterRule",
         "PerpetualContext",
         "ProductPolicy",
         "ProjectedBar",

@@ -22,6 +22,8 @@ pub struct IndicatorDefinition {
     pub ddof: Option<Option<u32>>,
     #[serde(rename = "decimal_places")]
     pub decimal_places: u32,
+    #[serde(rename = "defaults")]
+    pub defaults: std::collections::HashMap<String, models::IndicatorDefault>,
     #[serde(rename = "description")]
     pub description: String,
     /// Stable component identifier with an explicit algorithm version.
@@ -29,10 +31,14 @@ pub struct IndicatorDefinition {
     pub id: String,
     #[serde(rename = "inputs")]
     pub inputs: Vec<String>,
+    #[serde(rename = "label")]
+    pub label: String,
     #[serde(rename = "missing_bar")]
     pub missing_bar: String,
     #[serde(rename = "outputs")]
     pub outputs: Vec<String>,
+    #[serde(rename = "pane")]
+    pub pane: models::IndicatorPane,
     #[serde(rename = "parameters")]
     pub parameters: Vec<models::IndicatorParameter>,
     #[serde(rename = "price_basis")]
@@ -63,11 +69,14 @@ pub struct IndicatorDefinition {
 impl IndicatorDefinition {
     pub fn new(
         decimal_places: u32,
+        defaults: std::collections::HashMap<String, models::IndicatorDefault>,
         description: String,
         id: String,
         inputs: Vec<String>,
+        label: String,
         missing_bar: String,
         outputs: Vec<String>,
+        pane: models::IndicatorPane,
         parameters: Vec<models::IndicatorParameter>,
         price_basis: String,
         rounding: String,
@@ -77,11 +86,14 @@ impl IndicatorDefinition {
         IndicatorDefinition {
             ddof: None,
             decimal_places,
+            defaults,
             description,
             id,
             inputs,
+            label,
             missing_bar,
             outputs,
+            pane,
             parameters,
             price_basis,
             reset: None,

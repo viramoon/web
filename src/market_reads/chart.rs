@@ -8,8 +8,22 @@ use axum::{
     extract::{Query, State, rejection::QueryRejection},
 };
 use chrono::{DateTime, SecondsFormat, Utc};
-use finance_client::{apis::bars_api, models::ChartBars};
+use finance_client::{
+    apis::bars_api,
+    models::{ChartBars, IndicatorCatalog},
+};
 use serde::Deserialize;
+
+pub(super) async fn catalog(
+    State(state): State<AppState>,
+) -> Result<Json<IndicatorCatalog>, MarketReadError> {
+    state
+        .finance
+        .read_market(|cfg| async move { bars_api::catalog(&cfg).await })
+        .await
+        .map(Json)
+        .map_err(Into::into)
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
