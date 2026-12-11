@@ -31,6 +31,14 @@ pub struct BacktestSummary {
         skip_serializing_if = "Option::is_none"
     )]
     pub research: Option<Option<Box<models::ResearchReport>>>,
+    /// Indicates that a separate audited review artifact was committed with this job.
+    #[serde(
+        rename = "review_schema",
+        default,
+        with = "::serde_with::rust::double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub review_schema: Option<Option<models::ReviewSchema>>,
     #[serde(rename = "run_id")]
     pub run_id: String,
     /// Immutable inputs, versions, cutoff, and economics for a StrategyBundle run.
@@ -69,6 +77,7 @@ impl BacktestSummary {
             instrument,
             pnl,
             research: None,
+            review_schema: None,
             run_id,
             run_manifest: None,
             start,

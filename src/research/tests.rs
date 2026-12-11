@@ -20,6 +20,8 @@ use std::{
 use tower::ServiceExt;
 use uuid::Uuid;
 
+mod backtest_review;
+
 const JOBS: &str = "/api/v1/backtests";
 const KEY_LOOKUP: &str = "/api/v1/backtests/by-key";
 const ORIGIN: &str = "https://web.example.test";
