@@ -53,12 +53,27 @@ async fn finance_observations_reuse_alert_outbox_and_remain_idempotent_across_po
         wal_row(3, now - TimeDelta::seconds(5), "99", "10"),
     ];
     let jobs_created = (now - TimeDelta::minutes(10)).to_rfc3339();
-    let job = Job {
-        id: 1,
+    let original = Job {
+        id: 3,
         status: JobStatus::Running,
         created_at: jobs_created,
         ..Default::default()
     };
+    // The response can include jobs created after the monitor took its poll timestamp.
+    let racing = Job {
+        id: 1,
+        created_at: (now + TimeDelta::milliseconds(1)).to_rfc3339(),
+        ..original.clone()
+    };
+    let initial_jobs = [
+        racing.clone(),
+        Job {
+            id: 2,
+            status: JobStatus::Succeeded,
+            ..racing
+        },
+        original,
+    ];
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     let app = Router::new()
@@ -95,21 +110,28 @@ async fn finance_observations_reuse_alert_outbox_and_remain_idempotent_across_po
         .route(
             "/api/v1/backtests",
             get({
-                let job = job.clone();
+                let jobs = initial_jobs.clone();
                 move |Query(query): Query<HashMap<String, String>>| {
-                    let included = !query.contains_key("cursor");
-                    let items: Vec<_> = included.then_some(job.clone()).into_iter().collect();
-                    async move { Json(json!({"items":items,"next_cursor":null})) }
+                    let after = query
+                        .get("cursor")
+                        .map_or(0, |cursor| cursor.parse().unwrap());
+                    let mut remaining = jobs.iter().filter(|job| job.id > after);
+                    let items: Vec<_> = remaining.by_ref().take(2).cloned().collect();
+                    let next = remaining.next().map(|_| items.last().unwrap().id);
+                    async move { Json(json!({"items":items,"next_cursor":next})) }
                 }
             }),
         )
         .route(
             "/api/v1/backtests/{id}",
             get(move |Path(id): Path<i64>| {
-                assert_eq!(id, 1);
                 let job = Job {
                     status: JobStatus::Succeeded,
-                    ..job.clone()
+                    ..initial_jobs
+                        .iter()
+                        .find(|job| job.id == id)
+                        .unwrap()
+                        .clone()
                 };
                 async move { Json(job) }
             }),
@@ -171,6 +193,8 @@ async fn finance_observations_reuse_alert_outbox_and_remain_idempotent_across_po
     bars.poll(&state, &rules, &watches.market, now).await;
     jobs.poll(&state, &rules, watches.backtests_created_after, now)
         .await;
+    jobs.poll(&state, &rules, watches.backtests_created_after, now)
+        .await;
     assert!(
         store::list_alerts(&state.db, 100, None, false)
             .await
@@ -215,5 +239,32 @@ async fn finance_observations_reuse_alert_outbox_and_remain_idempotent_across_po
         })
         .unwrap();
     assert_eq!(recovery.deliveries[0].kind, DeliveryKind::Recovery);
+
+    let later = now + TimeDelta::minutes(1);
+    // One live poll confirms the two retained jobs. A restarted poller reads both
+    // pages and their active details again without creating duplicate alerts.
+    let mut restarted = Jobs::default();
+    for (poller, rounds) in [(&mut jobs, 1), (&mut restarted, 3)] {
+        for _ in 0..rounds {
+            poller
+                .poll(&state, &rules, watches.backtests_created_after, later)
+                .await;
+        }
+        let completions: Vec<_> = store::list_alerts(&state.db, 100, None, false)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|alert| alert.condition == Condition::BacktestCompleted)
+            .collect();
+        assert_eq!(completions.len(), 3);
+        assert_eq!(
+            completions
+                .iter()
+                .filter(|alert| alert.observed_at == later)
+                .count(),
+            2
+        );
+        assert!(completions.iter().all(|alert| alert.duplicate_count == 0));
+    }
     upstream.abort();
 }
