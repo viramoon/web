@@ -1,5 +1,6 @@
 pub mod auth;
 mod backtests;
+pub mod calendar_ai;
 mod circuit;
 pub mod config;
 pub mod credentials;
@@ -313,6 +314,7 @@ fn read_product(path: &str) -> Option<auth::Product> {
 fn is_market_rest(path: &str) -> bool {
     market_options::is_private(path)
         || market_reads::is_private(path)
+        || path == calendar_ai::PATH
         || matches!(
             path,
             watchlists::WATCHLIST
@@ -542,6 +544,7 @@ fn router_with_market_preferences(
         .merge(market_options::routes())
         .merge(market_preferences::routes())
         .merge(market_reads::routes())
+        .merge(calendar_ai::routes())
         .merge(market_stream::routes())
         .merge(option_flow_stream::routes())
         .merge(events::routes())
@@ -669,6 +672,7 @@ pub fn openapi() -> serde_json::Value {
     market_reads::register_openapi(&mut spec, &upstream);
     market_options::register_openapi(&mut spec, &upstream);
     research::register_openapi(&mut spec, &upstream);
+    calendar_ai::register_openapi(&mut spec);
     let schemas = upstream["components"]["schemas"]
         .as_object()
         .expect("finance schemas");

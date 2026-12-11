@@ -136,6 +136,11 @@ async fn serve_or_migrate(s: Settings, migrate: bool) -> Result<(), &'static str
     let monitor = tokio::spawn(db.clone().monitor(s.database.auto_migrate, rx.clone()));
     let (notification_health, notification_monitor) =
         web::notifications::worker::spawn_health_monitor(db.clone(), rx.clone());
+    let calendar = tokio::spawn(web::calendar_ai::run(
+        db.clone(),
+        s.calendar_provider.clone(),
+        rx.clone(),
+    ));
     let state = AppState {
         config: Arc::new(s),
         db: db.clone(),
@@ -182,6 +187,8 @@ async fn serve_or_migrate(s: Settings, migrate: bool) -> Result<(), &'static str
     monitor.abort();
     let _ = monitor.await;
     let _ = notification_monitor.await;
+    calendar.abort();
+    let _ = calendar.await;
     let _ = tokio::time::timeout_at(deadline, db.close()).await;
     tracing::info!("stopped");
     Ok(())

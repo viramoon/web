@@ -1,9 +1,12 @@
 pub(crate) mod business_alerts;
+mod calendar_provider;
 mod local_probes;
 mod operations;
 
 use axum::http::HeaderValue;
 pub use business_alerts::BusinessAlertConfig;
+pub use calendar_provider::CalendarProviderSettings;
+pub(crate) use calendar_provider::MONTHLY_LIMIT as CALENDAR_MONTHLY_LIMIT;
 pub use local_probes::LocalProbeConfig;
 pub(crate) use local_probes::LocalProbeSlot;
 pub use operations::OpsConfig;
@@ -38,6 +41,8 @@ pub struct Settings {
     pub ops: OpsConfig,
     #[serde(default)]
     pub business_alerts: BusinessAlertConfig,
+    #[serde(skip)]
+    pub calendar_provider: CalendarProviderSettings,
 }
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -185,6 +190,7 @@ impl Settings {
         }
         cfg.local_probes.overlay(&get);
         cfg.ops.overlay(&get);
+        cfg.calendar_provider = CalendarProviderSettings::load(&get);
         cfg.validate()?;
         Ok(cfg)
     }
