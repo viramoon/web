@@ -72,10 +72,11 @@ pub enum Product {
     RestrictedMarketData,
     Notifications,
     StrategyResearch,
+    Portfolio,
 }
 
 impl Product {
-    pub(crate) const ALL: [Self; 8] = [
+    pub(crate) const ALL: [Self; 9] = [
         Self::System,
         Self::Backtests,
         Self::MarketStatus,
@@ -84,6 +85,7 @@ impl Product {
         Self::RestrictedMarketData,
         Self::Notifications,
         Self::StrategyResearch,
+        Self::Portfolio,
     ];
 
     fn readable_by(self, subject: Subject) -> bool {
@@ -93,7 +95,8 @@ impl Product {
             | Self::Integrations
             | Self::RestrictedMarketData
             | Self::Notifications
-            | Self::StrategyResearch => matches!(subject, Subject::Admin),
+            | Self::StrategyResearch
+            | Self::Portfolio => matches!(subject, Subject::Admin),
         }
     }
 }
