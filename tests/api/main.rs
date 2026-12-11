@@ -1,3 +1,4 @@
+mod blog;
 mod database;
 mod integrations;
 mod notifications;

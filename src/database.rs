@@ -96,6 +96,7 @@ impl Database {
                     AND to_regclass('app.notification_health') IS NOT NULL
                     AND to_regclass('app.market_watchlists') IS NOT NULL
                     AND to_regclass('app.notification_silences') IS NOT NULL
+                    AND to_regclass('blog.posts') IS NOT NULL
                     AND (
                         SELECT count(*) FROM pg_catalog.pg_attribute
                         WHERE attrelid = to_regclass('app.notification_outbox')

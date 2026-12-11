@@ -54,6 +54,17 @@ GET /api/v1/backtests/sample 使用锁定版本的 finance 客户端转发回测
 
 `/api/v1/system/status` 的 `finance.circuit` 显示研究组的 `closed`、`open` 或 `half_open`。`/healthz/ready` 的 finance 探测使用研究组且只尝试一次。系统状态中的 `market` 在探测可达后读取行情组。行情组不可用时，`market.state` 为 `unavailable`。仍可读取 web 和数据库状态。
 
+## 博客
+
+| 方法与路径 | 请求及响应 |
+| --- | --- |
+| `GET /api/v1/blog/posts` | 公开读取文章页。`limit` 默认为 20，范围 1 至 100。`offset` 默认为 0，范围 0 至 10000。返回 `{items, next_offset}`。 |
+| `GET /api/v1/blog/posts/{slug}` | 公开读取一篇文章，返回列表字段及纯文本 `body`。 |
+
+每条列表记录包含 `slug`、`title`、`summary`、`author` 和 UTC RFC3339 `published_at`，按发布时间降序及 slug 升序排列。下一页传回 `next_offset`，到达末页或偏移上限后为 `null`。发布或撤下文章可能移动后续页。slug 最长 80 字符，使用小写 ASCII 字母、数字及分隔词段的单连字符。
+
+列表和详情只读取已发布且已到发布时间的记录。草稿、计划发布、撤下和不存在的详情都返回 `404 blog_post_not_found`。非法分页返回 `422 invalid_blog_pagination`，数据库不可用返回 `503 blog_unavailable`。响应带 `Cache-Control: no-store`。渲染正文时保留换行并按文本显示。运维通过受控 PostgreSQL 角色维护文章。 [发布与撤下](../RUNBOOK.md#维护博客文章)
+
 ## 作业与行情
 
 | 方法与路径 | 请求及响应 |

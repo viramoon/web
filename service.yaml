@@ -114,6 +114,15 @@ strategy_research:
     anonymous_finance_visibility: legacy
     anonymous_cursor: last_visible_job_id_int64
   interface: docs/api.md#策略与研究
+blog:
+  table: blog.posts
+  migration: "20261210001000"
+  public_list: /api/v1/blog/posts
+  public_detail: /api/v1/blog/posts/{slug}
+  body_format: plain_text
+  cache_control: no-store
+  publication: authorized_postgresql_operator
+  instructions: RUNBOOK.md#维护博客文章
 maintenance:
   publish_quality:
     command: web publish-quality INPUTS

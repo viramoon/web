@@ -29,6 +29,12 @@ migrate 是显式的部署步骤，连接失败会以错误退出。serve 即使
     curl -i http://127.0.0.1:8090/healthz/ready
     curl -fsS http://127.0.0.1:8090/api/v1/system/status
 
+## 维护博客文章
+
+执行 `web migrate` 后，由已有权限的运维人员连接已核对的目标数据库。使用私有工作文件和受控 PostgreSQL 会话，凭据沿用数据库运维配置，正文留在授权存储中。初次写入 `blog.posts` 时填写 `slug`、`title`、`summary`、`author` 和 `body`，采用默认的 `draft` 状态，`published_at` 留空。核对正文和作者后再发布。
+
+发布时在同一事务内将该行状态改为 `published`，并写入 `CURRENT_TIMESTAMP` 或指定的带时区发布时间。撤下时将状态改为 `draft`，同时将 `published_at` 设为 `NULL`。每次仅更新已确认的 slug，提交前检查影响行数。提交后通过公开列表和详情核对结果。未来发布的文章在约定时刻后才可见，已撤下的详情返回 404。列表和详情均使用 `no-store`。 [数据库约定](docs/database.md#博客文章) · [博客接口](docs/api.md#博客)
+
 ## 故障定位与回滚
 
 | 现象 | 诊断与恢复 |

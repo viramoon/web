@@ -1,5 +1,3 @@
 # 博客模块
 
-管理文章、内容状态与相关业务规则，持久化归 PostgreSQL blog schema。入口注册在 routes/blog，数据库迁移由 migrations 统一管理，不在此目录散落独立迁移。
-
-TBD：文章模型、发布权限、内容渲染和缓存策略，待博客需求 issue 确定。本次无内容管理实现。
+本模块通过 `blog.posts` 提供公开只读列表及详情并导出 OpenAPI。公开查询以数据库时钟筛选已到期发布记录。正文按纯文本返回，缓存策略为 `no-store`。文章由获准的运维人员在 PostgreSQL 中维护。 [接口](../../docs/api.md#博客) · [维护流程](../../RUNBOOK.md#维护博客文章)
