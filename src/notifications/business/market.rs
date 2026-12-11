@@ -16,6 +16,7 @@ use crate::notifications::model::Condition;
 use crate::{
     AppState,
     config::business_alerts::{BASIS_POINTS, MarketWatch as Watch, positive},
+    market_reads::{checked_wal_page_end, event_version_matches},
     market_types::parse_u64,
 };
 
@@ -203,19 +204,15 @@ async fn read(
         })
         .await
         .ok()?;
+    let end = checked_wal_page_end(&page, after, Some(page_end), PAGE_SIZE)?;
     if !permitted(&page.access, &watch.source, &watch.product)
         || !page.access.record_local
         || page.access.license != progress.license
-        || parse_u64(&page.through)? != page_end
-        || parse_u64(&page.durable_through)? < page_end
-        || page.next_after.is_some()
-        || page.records.len() as u64 != page_end - after
-        || page.records.iter().enumerate().any(|(index, row)| {
-            parse_u64(&row.position) != Some(after + index as u64 + 1)
-                || row.event.source != watch.source
+        || page.records.iter().any(|row| {
+            row.event.source != watch.source
                 || row.event.product != watch.product
                 || row.event.license != progress.license
-                || !crate::market_reads::event_version_matches(&row.event)
+                || !event_version_matches(&row.event)
         })
     {
         return None;
@@ -263,7 +260,7 @@ async fn read(
         }
         progress.previous = Some(current);
     }
-    progress.position = Some(page_end);
+    progress.position = Some(end);
     Some(progress)
 }
 

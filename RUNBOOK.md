@@ -203,9 +203,9 @@ W14 引入的 finance 提交 `7b874d7` 包含 F14 公开回测筛选与 FCI2 的
 
 ## W15 自选与深度订阅需求
 
-先部署包含 F15 的 finance，再切换 web。使用现有 `FINANCE_BASE_URL`、进程、端口和自选表。finance 行情所有者默认关闭，合法写入会返回 `X-Finance-Subscription-State: disabled`。采集启用由 finance 部署负责，使用已授权的 IBKR paper 只读账户与产品配置。`enabled` 表示所有者已接收需求，实际行情覆盖通过预算和场所深度接口观察。[订阅需求接口](docs/api.md#w15-订阅需求转发)
+先部署支持 F15 `allow_partial` 的 finance，再切换 web。使用现有 `FINANCE_BASE_URL`、进程、端口和自选表。finance 行情所有者默认关闭，合法写入会返回 `X-Finance-Subscription-State: disabled`。采集启用由 finance 部署负责，使用已授权的 IBKR paper 只读账户与产品配置。`enabled` 表示所有者已接收合格需求，实际行情覆盖通过预算和场所深度接口观察。[订阅需求接口](docs/api.md#w15-订阅需求转发)
 
-写入报错后先 GET 对应的 web 自选或 focus，确认已保存的选择与自选 revision。`400 subscription_demand_invalid` 时检查所有自选中的 F1 ID 和当前 focus 的 TotalView 资格。超时后，运维可在受控内网通过 finance 的 `GET /api/v1/market/subscriptions/demand` 核对所有者状态。恢复后用当前 revision 提交自选或重新设置 focus，即可发送完整需求。finance 重启或重新启用所有者后同样通过下一次管理员写入重送。web 重启后需重新选定进程内的 focus。[错误和重送语义](docs/api.md#w15-订阅需求转发)
+写入报错后先 GET 对应的 web 自选或焦点，核对已保存的自选 revision 与最近确认的焦点。自选中的 `unsupported_instrument_ids` 指出未进入订阅需求的标的。若收到 `400 unsupported_depth_focus`，可检查所选标的的 TotalView 资格。超时后，运维可在受控内网通过 finance 的 `GET /api/v1/market/subscriptions/demand` 核对所有者状态。web 后台定期提交最新需求，可在 finance 恢复或重启后重新同步。web 重启后需重新选定进程内的焦点。[错误和重送语义](docs/api.md#w15-订阅需求转发)
 
 ## W16 期权流推送
 

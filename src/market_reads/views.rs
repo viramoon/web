@@ -2,7 +2,9 @@
 
 mod book;
 
-use super::{MarketReadError, check_display, parsed, product_watermarks, wal_page};
+use super::{
+    MarketReadError, check_display, checked_wal_page_end, parsed, product_watermarks, wal_page,
+};
 use crate::{
     AppState, ErrorBody, market,
     market_types::{InstrumentId, ProductToken, parse_u64},
@@ -264,7 +266,43 @@ async fn read_window(
         Some(u64::from(limit)),
     )
     .await?;
-    checked_window(id.clone(), after, cutoff.as_deref(), limit, page)
+    let (mut metadata, mut records) =
+        checked_window(id.clone(), after, cutoff.as_deref(), limit, page)?;
+    let in_partition = |record: &models::WalRecord| {
+        record.event.instrument_id == id.as_str()
+            && query
+                .channel
+                .as_ref()
+                .is_none_or(|channel| record.event.channel == channel.as_str())
+    };
+    records.retain(in_partition);
+    // Fill one bounded view when finance splits the requested range by bytes.
+    while let Some(after) = metadata.coverage.next_after.clone() {
+        let remaining = limit - metadata.coverage.scanned_records as u16;
+        if remaining == 0 {
+            break;
+        }
+        let cutoff = Some(metadata.coverage.through.as_str());
+        let page = wal_page(
+            &state.finance,
+            query.source.as_str(),
+            query.product.as_str(),
+            Some(&after),
+            cutoff,
+            Some(u64::from(remaining)),
+        )
+        .await?;
+        let (next, page) = checked_window(id.clone(), after, cutoff, remaining, page)?;
+        if next.access != metadata.access {
+            return Err(MarketReadError::InvalidResponse);
+        }
+        metadata.as_of = next.as_of;
+        metadata.coverage.durable_through = next.coverage.durable_through;
+        metadata.coverage.next_after = next.coverage.next_after;
+        metadata.coverage.scanned_records += next.coverage.scanned_records;
+        records.extend(page.into_iter().filter(in_partition));
+    }
+    Ok((metadata, records))
 }
 
 fn checked_window(
@@ -275,28 +313,13 @@ fn checked_window(
     page: models::MarketWalPage,
 ) -> Result<(MarketViewMetadata, Vec<models::WalRecord>), MarketReadError> {
     let number = |text: &str| parse_u64(text).ok_or(MarketReadError::InvalidResponse);
-    let start = number(&after)?;
-    let cutoff = number(&page.through)?;
-    let durable = number(&page.durable_through)?;
-    let count = cutoff
-        .checked_sub(start)
-        .ok_or(MarketReadError::InvalidResponse)?
-        .min(u64::from(limit));
-    let end = start + count;
-    let positions_match = page
-        .records
-        .iter()
-        .zip(start..end)
-        .all(|(record, previous)| parse_u64(&record.position) == Some(previous + 1));
-    if cutoff > durable
-        || fixed_cutoff.is_some_and(|expected| expected != page.through)
-        || (fixed_cutoff.is_none() && cutoff != durable)
-        || page.records.len() as u64 != count
-        || !positions_match
-        || page.next_after != (end < cutoff).then(|| end.to_string())
-    {
-        return Err(MarketReadError::InvalidResponse);
-    }
+    checked_wal_page_end(
+        &page,
+        number(&after)?,
+        fixed_cutoff.map(number).transpose()?,
+        u64::from(limit),
+    )
+    .ok_or(MarketReadError::InvalidResponse)?;
     let metadata = MarketViewMetadata {
         as_of: page.as_of,
         access: *page.access,

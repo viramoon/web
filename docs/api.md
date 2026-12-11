@@ -18,6 +18,8 @@ OpenAPI 由 handler 注解和输出类型生成。执行下列命令可在不启
 
 CI 对同一提交导出两次，并与仓库中的[快照](../openapi/web.openapi.json)逐字节比对。正式集成时将本提交的生成物交给 fertile/contracts/web.openapi.json，再由 frontend 使用 Hey API 生成客户端。生成物只能经导出流程更新。
 
+导出时使用 OpenAPI 的 `components.responses.Error` 表示重复的通用错误响应，保留各操作的状态码、专用说明和响应头。
+
 本仓 CI 在临时目录校验导出内容，校验结果只显示状态。web 导出使用排序键和紧凑 JSON，保留上游 JSON Schema 关键字并符合 WG 的 256 KiB 文件上限。OpenAPI 中的 example、examples 和生成客户端的样例须登记合成来源。生成快照与客户端仍使用各自的既有导出和再生成流程。
 
 ## finance 契约版本
@@ -78,7 +80,9 @@ POST 写入关闭返回 403，鉴权失败返回 401，超过 token 的滑动窗
 
 作业列表、详情、提交和按键查询返回 `Cache-Control: no-store`。
 
-Web 从当前请求的管理员身份决定列表范围。匿名请求和无效凭据使用 finance 的 `visibility=legacy`，只列出 `DemoStrategy`、`SmaCrossover`。管理员读取完整队列。浏览器可传的分页参数为 `limit` 和 `cursor`。
+Web 从当前请求的管理员身份决定列表范围。匿名请求和无效凭据使用 finance 的 `visibility=legacy`，只列出 `DemoStrategy`、`SmaCrossover`。管理员读取完整队列。浏览器可传 `limit`、`cursor` 和 `include_summary`。`include_summary` 默认 `true`，设为 `false` 时每条作业的 `summary` 为 `null`。浏览器可打开作业详情读取完整报告。后台事件和通知的列表轮询也请求 `include_summary=false`。
+
+滚动升级期间，旧版 finance 若因新增查询参数返回 `422 invalid_request` 和 `Invalid pagination`，web 会省略该参数重查一次，并在返回轻量页之前清空报告字段。
 
 `cursor` 接受从 0 到 `9223372036854775807` 的任意整数。finance 在可见作业中按 `id > cursor` 升序查询。还有可见作业时，`next_cursor` 等于本页最后一个作业的 ID，末页为 `null`。相同公开作业之间、之前或之后的私有记录均不改变匿名页的内容与游标。
 
@@ -170,6 +174,8 @@ Cookie 使用 `HttpOnly; Secure; SameSite=Strict; Path=/`，作用域为当前�
 | `GET /market/products` | 分页查询可记录产品和许可。来源可筛选。 |
 | `GET /market/wal` | 以 `source` 和 `product` 读取已提交 WAL。使用 `after` 排除已读位置，使用 `through` 固定翻页上界。 |
 | `GET /market/projection/latest` | 按 `source`、`product`、`channel`、`instrument_id`、`epoch` 和 `seq` 精确读取投影事件或修订。 |
+| `GET /market/projection/market-partitions` | 按产品分页读取已投影的标的和通道，返回覆盖时间、最新位置、快照位置与当前投影水位。 |
+| `GET /market/projection/market-partition-records` | 按标的和通道读取有界记录，使用 `through` 固定投影水位、`next_before` 向前翻页。 |
 | `GET /market/watermarks` | 按源和产品读取 WAL 与投影水位。 |
 | `GET /quality/finance-gaps` | finance F3 授权产品的缺口、覆盖和分页。按源、产品及可选频道、标的和窗口筛选。F10a 接受 UTC Unix 纳秒的半开窗口 `[from_ts, to_ts)`。 |
 | `GET /market/instruments` | 从 finance 行情状态分页读取已观测的标的。可按来源筛选。 |
@@ -184,6 +190,8 @@ Cookie 使用 `HttpOnly; Secure; SameSite=Strict; Path=/`，作用域为当前�
 直接查询保留 finance 的许可标签、源和产品、`as_of`、部分覆盖、可空字段、精确十进制值及大整数文本。WAL 和投影事件需通过本机记录与显示许可检查。既有 `GET /quality/gaps` 从 web 的获准质量快照读取。
 
 WAL 视图使用 `source`、`product` 和 F1 `instrument_id`。盘口和报价还须指定 `channel`。视图每页最多扫描 128 条 WAL 记录，响应给出实际覆盖和继续游标。历史列表可用带时区的半开区间 `[from, until)` 筛选 bar 的开盘时间或事件的交易所时间，`as_of` 按首次可用时间筛选。盘口状态为 `observed`、`snapshot_required` 或 `unknown`，失同步后盘口及最佳档为空。报价为所选频道的观察。它的时效以观测时间与 WAL 覆盖为准。
+
+finance 可因字节上限提前返回 WAL 页。直读 WAL 时沿实际 `next_after` 续读并固定 `through`。派生视图在本次扫描条数上限内读取后续短页，再用已校验的连续记录重建盘口和报价或筛选历史。`scanned_records` 统计过滤前的记录，匹配结果为空时也可能有下一页。
 
 自选用 `GET /watchlists/{id}` 读取，用 `PUT /watchlists/{id}` 以 `{revision, instrument_ids}` 替换有序列表。未保存的自选返回 revision 0 和空列表。每次保存增加 revision，陈旧 revision 返回 409。web 接受最多 64 个不重复的 F1 标的 ID 并校验语法，finance 注册表验证见 [W15](#w15-订阅需求转发)。
 
@@ -201,11 +209,11 @@ WAL 视图使用 `source`、`product` 和 F1 `instrument_id`。盘口和报价�
 
 ## W15 订阅需求转发
 
-管理员调用 `PUT /api/v1/watchlists/{id}` 或 `PUT /api/v1/market/depth-focus` 时，web 先保存选择，再用生成的客户端调用 finance `PUT /api/v1/market/subscriptions/demand`。同一个 web 进程串行处理两类写入。每次提交包含全部已保存自选列表的去重、排序并集 `watchlist`，以及进程内当前 `depth_focus`。清空最后一组自选时发送空数组，清除 focus 时发送 `null`。finance 用部署注册表校验完整快照。PUT 沿用管理员鉴权、浏览器同源与 CSRF 校验及 `Cache-Control: no-store`。
+管理员调用 `PUT /api/v1/watchlists/{id}` 或 `PUT /api/v1/market/depth-focus` 时，web 用生成客户端调用 finance `PUT /api/v1/market/subscriptions/demand` 的 `allow_partial` 模式。自选继续以 revision 校验后存入 PostgreSQL。每次转发包含已保存自选的去重排序并集与当前焦点请求。finance 独立校验每个自选标的和深度焦点，并可接纳同一次请求中合格的部分。清空最后一组自选时发送空数组，清除焦点时发送 `null`。PUT 沿用管理员鉴权、浏览器同源与 CSRF 校验及 `Cache-Control: no-store`。
 
-两个 PUT 的 200 响应沿用各自的 JSON，并新增 `X-Finance-Subscription-State`。`enabled` 表示 finance 行情所有者已接收需求，实际覆盖请查预算和深度。`disabled` 表示采集关闭，web 已保存选择，finance 未接纳需求。
+两个 PUT 的 200 响应带 `X-Finance-Subscription-State`。`enabled` 表示 finance 行情所有者已接收合格需求，实际覆盖请查预算和深度。`disabled` 表示采集关闭。未登记标的仍保存供展示和编辑。自选响应的 `unsupported_instrument_ids` 在最近一次注册表判定拒绝该组部分标的时列出这些标的。焦点由注册表确认后才更新，拒绝时返回 `400 unsupported_depth_focus` 并保留已确认焦点。
 
-finance 的 `200` 和合法的 F15 状态正文共同确认转发结果。上游重定向和其他 2xx 即使携带合法状态正文也返回 `502 finance_invalid_response`，转发只向原请求地址发出。finance 拒绝快照时，web 返回固定的 `400 subscription_demand_invalid`。连接失败或熔断返回 503，超时返回 504。错误沿用 `error.code` 和 `error.message`，上游正文与浏览器凭据不外传。转发错误保留本地已保存的列表、revision 和 focus。客户端应先 GET 当前值，再用最新 revision 或已确认的 focus 重送。web 每次写入至多发送一次 finance PUT，finance 重启后的下一次管理员写入也会提交完整快照。[恢复操作](../RUNBOOK.md#w15-自选与深度订阅需求)
+finance 的 `200` 和合法的部分接纳正文共同确认转发结果。收到完整的 `400 subscription_demand_invalid` 时，web 回退到旧版严格请求，以兼容仍在运行的旧版 finance。上游重定向和其他 2xx 即使携带合法状态正文也返回 `502 finance_invalid_response`。连接失败或熔断返回 503，超时返回 504。错误沿用 `error.code` 和 `error.message`，上游正文与浏览器凭据不外传。转发错误保留已保存的列表和 revision，焦点 GET 返回最近确认值。客户端应先 GET 当前值。web 将交互写入和每 15 秒一次的后台协调串行处理，读取数据库最新自选。上次转发超时或取消后，web 先向 finance 查询已接收的需求。最新需求已经生效时直接确认，仍有差异时提交最新需求。进程运行期间暂未确认的焦点也可随后协调，finance 重启后会收到当前快照。[恢复操作](../RUNBOOK.md#w15-自选与深度订阅需求)
 
 ## W8 期权、场所深度与券商线路
 

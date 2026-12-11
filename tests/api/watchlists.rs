@@ -6,11 +6,19 @@ use axum::{
     Json, Router,
     body::{Body, to_bytes},
     http::{HeaderMap, Method, Request, StatusCode, header},
-    routing::put,
+    routing::{get, put},
 };
 use serde_json::{Value, json};
-use std::{io::Write, path::Path, sync::Arc, time::Duration};
-use tokio::sync::{Notify, mpsc};
+use std::{
+    io::Write,
+    path::Path,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
+use tokio::sync::{Notify, mpsc, watch};
 use tower::ServiceExt;
 use uuid::Uuid;
 use web::{AppState, auth::WriteAccess, config::Settings, database::Database, finance::Finance};
@@ -152,7 +160,7 @@ async fn market_demand_forwards_the_current_union_and_focus_in_serial_order() {
                 assert!(!headers.contains_key(header::ORIGIN));
                 assert!(!headers.contains_key("x-csrf-token"));
                 captured.send(body.clone()).unwrap();
-                if body == json!({"watchlist": ["SYN-A.XTEST", "SYN-B.XTEST"], "depth_focus": null})
+                if body == json!({"allow_partial": true, "watchlist": ["SYN-A.XTEST", "SYN-B.XTEST"], "depth_focus": null})
                 {
                     wait_for_release.notified().await;
                 }
@@ -187,7 +195,7 @@ async fn market_demand_forwards_the_current_union_and_focus_in_serial_order() {
     let first = next_request(&mut requests).await;
     assert_eq!(
         first,
-        json!({"watchlist": ["SYN-A.XTEST", "SYN-B.XTEST"], "depth_focus": null})
+        json!({"allow_partial": true, "watchlist": ["SYN-A.XTEST", "SYN-B.XTEST"], "depth_focus": null})
     );
 
     let focus = market_request(
@@ -225,7 +233,7 @@ async fn market_demand_forwards_the_current_union_and_focus_in_serial_order() {
     assert_eq!(selection, json!({"instrument_id": "SYN-C.XTEST"}));
     assert_eq!(
         next_request(&mut requests).await,
-        json!({"watchlist": ["SYN-A.XTEST", "SYN-B.XTEST"], "depth_focus": "SYN-C.XTEST"})
+        json!({"allow_partial": true, "watchlist": ["SYN-A.XTEST", "SYN-B.XTEST"], "depth_focus": "SYN-C.XTEST"})
     );
 
     let (status, _, _) = market_request(
@@ -239,7 +247,7 @@ async fn market_demand_forwards_the_current_union_and_focus_in_serial_order() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(
         next_request(&mut requests).await,
-        json!({"watchlist": ["SYN-A.XTEST"], "depth_focus": "SYN-C.XTEST"})
+        json!({"allow_partial": true, "watchlist": ["SYN-A.XTEST"], "depth_focus": "SYN-C.XTEST"})
     );
     let (status, _, _) = market_request(
         &app,
@@ -252,7 +260,7 @@ async fn market_demand_forwards_the_current_union_and_focus_in_serial_order() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(
         next_request(&mut requests).await,
-        json!({"watchlist": ["SYN-A.XTEST"], "depth_focus": null})
+        json!({"allow_partial": true, "watchlist": ["SYN-A.XTEST"], "depth_focus": null})
     );
     assert!(requests.try_recv().is_err());
 }
@@ -287,7 +295,7 @@ async fn market_demand_keeps_saved_preferences_and_sanitizes_finance_errors() {
     );
     assert_eq!(
         requests.try_recv().unwrap(),
-        json!({"watchlist": ["UNREGISTERED.XTEST"], "depth_focus": null})
+        json!({"allow_partial": true, "watchlist": ["UNREGISTERED.XTEST"], "depth_focus": null})
     );
     assert_eq!(
         read_watchlist(&web::router(state), &auth).await,
@@ -316,14 +324,14 @@ async fn market_demand_keeps_saved_preferences_and_sanitizes_finance_errors() {
     );
     assert_eq!(
         requests.try_recv().unwrap(),
-        json!({"watchlist": ["UNREGISTERED.XTEST"], "depth_focus": "SYN-C.XTEST"})
+        json!({"allow_partial": true, "watchlist": ["UNREGISTERED.XTEST"], "depth_focus": "SYN-C.XTEST"})
     );
     assert!(requests.try_recv().is_err());
     assert_eq!(
         market_request(&app, Some(&auth), Method::GET, FOCUS, None)
             .await
             .2,
-        json!({"instrument_id": "SYN-C.XTEST"})
+        json!({"instrument_id": null})
     );
 
     let (status, _, error) = market_request(
@@ -338,18 +346,18 @@ async fn market_demand_keeps_saved_preferences_and_sanitizes_finance_errors() {
     assert_eq!(
         error,
         json!({"error": {"code": "finance_timeout", "message":
-        "Web market preferences were saved. Check subscription demand before retrying"}})
+        "Check saved market preferences and subscription demand before retrying"}})
     );
     assert_eq!(
         requests.try_recv().unwrap(),
-        json!({"watchlist": ["UNREGISTERED.XTEST"], "depth_focus": "SYN-TIMEOUT.XTEST"})
+        json!({"allow_partial": true, "watchlist": ["UNREGISTERED.XTEST"], "depth_focus": "SYN-TIMEOUT.XTEST"})
     );
     assert!(requests.try_recv().is_err());
     assert_eq!(
         market_request(&app, Some(&auth), Method::GET, FOCUS, None)
             .await
             .2,
-        json!({"instrument_id": "SYN-TIMEOUT.XTEST"})
+        json!({"instrument_id": null})
     );
 }
 
@@ -357,6 +365,313 @@ async fn read_watchlist(app: &Router, auth: &str) -> Value {
     let (status, _, body) = market_request(app, Some(auth), Method::GET, DEFAULT, None).await;
     assert_eq!(status, StatusCode::OK);
     body
+}
+
+#[tokio::test]
+async fn rejected_watchlist_items_and_focus_do_not_block_eligible_changes() {
+    let confirmed = Arc::new(tokio::sync::Mutex::new(Value::Null));
+    let remote_focus = confirmed.clone();
+    let (captured, mut requests) = mpsc::unbounded_channel();
+    let finance = DemandStub::start(Router::new().route(
+        PATH,
+        put(move |Json(body): Json<Value>| {
+            let confirmed = confirmed.clone();
+            let captured = captured.clone();
+            async move {
+                assert_eq!(body["allow_partial"], true);
+                let mut focus = confirmed.lock().await;
+                let mut response = subscription_status(&body, "enabled");
+                let ids = body["watchlist"].as_array().unwrap();
+                let (rejected, accepted): (Vec<_>, Vec<_>) =
+                    ids.iter().partition(|id| *id == "UNREGISTERED.XTEST");
+                let rejects_focus = body["depth_focus"] == "NO-DEPTH.XTEST";
+                if !rejects_focus {
+                    *focus = body["depth_focus"].clone();
+                }
+                response["demand"] = json!({"watchlist": accepted, "depth_focus": *focus});
+                response["rejections"] =
+                    json!({"watchlist": rejected, "depth_focus": rejects_focus});
+                captured.send(response["demand"].clone()).unwrap();
+                Json(response)
+            }
+        }),
+    ))
+    .await;
+    let (state, auth, _cluster, _fixture) = gateway(&finance).await;
+    let app = web::router(state);
+    let (status, saved) = request(
+        &app,
+        &auth,
+        Method::PUT,
+        "default",
+        Some(json!({
+            "revision": 0, "instrument_ids": ["UNREGISTERED.XTEST", "SYN-A.XTEST"]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(saved["revision"], 1);
+    assert_eq!(
+        saved["instrument_ids"],
+        json!(["UNREGISTERED.XTEST", "SYN-A.XTEST"])
+    );
+    assert_eq!(
+        saved["unsupported_instrument_ids"],
+        json!(["UNREGISTERED.XTEST"])
+    );
+    assert_eq!(read_watchlist(&app, &auth).await, saved);
+    assert_eq!(
+        next_request(&mut requests).await["watchlist"],
+        json!(["SYN-A.XTEST"])
+    );
+
+    let (status, named) = request(
+        &app,
+        &auth,
+        Method::PUT,
+        "second",
+        Some(json!({
+            "revision": 0, "instrument_ids": ["SYN-B.XTEST"]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(named.get("unsupported_instrument_ids").is_none());
+    assert_eq!(
+        next_request(&mut requests).await["watchlist"],
+        json!(["SYN-A.XTEST", "SYN-B.XTEST"])
+    );
+
+    let focus = |id| Some(json!({"action": "set", "instrument_id": id}));
+    assert_eq!(
+        market_request(&app, Some(&auth), Method::PUT, FOCUS, focus("SYN-D.XTEST"))
+            .await
+            .0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        next_request(&mut requests).await["depth_focus"],
+        "SYN-D.XTEST"
+    );
+    let (status, _, rejection) = market_request(
+        &app,
+        Some(&auth),
+        Method::PUT,
+        FOCUS,
+        focus("NO-DEPTH.XTEST"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(rejection["error"]["code"], "unsupported_depth_focus");
+    assert_eq!(
+        next_request(&mut requests).await["depth_focus"],
+        "SYN-D.XTEST"
+    );
+    assert_eq!(
+        market_request(&app, Some(&auth), Method::GET, FOCUS, None)
+            .await
+            .2,
+        json!({"instrument_id": "SYN-D.XTEST"})
+    );
+
+    // The remote owner can restart before the next background reconciliation.
+    *remote_focus.lock().await = Value::Null;
+    assert_eq!(
+        market_request(
+            &app,
+            Some(&auth),
+            Method::PUT,
+            FOCUS,
+            focus("NO-DEPTH.XTEST")
+        )
+        .await
+        .0,
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        next_request(&mut requests).await["depth_focus"],
+        Value::Null
+    );
+    assert_eq!(
+        market_request(&app, Some(&auth), Method::GET, FOCUS, None)
+            .await
+            .2,
+        json!({"instrument_id": "SYN-D.XTEST"})
+    );
+
+    let (status, _) = request(
+        &app,
+        &auth,
+        Method::PUT,
+        "second",
+        Some(json!({
+            "revision": 1, "instrument_ids": ["SYN-C.XTEST"]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        next_request(&mut requests).await,
+        json!({
+            "watchlist": ["SYN-A.XTEST", "SYN-C.XTEST"], "depth_focus": "SYN-D.XTEST"
+        })
+    );
+}
+
+#[tokio::test]
+async fn legacy_finance_validates_and_applies_the_strict_fallback() {
+    let (captured, mut requests) = mpsc::unbounded_channel();
+    let finance = DemandStub::start(Router::new().route(
+        PATH,
+        put(move |Json(body): Json<Value>| async move {
+            captured.send(body.clone()).unwrap();
+            if body.get("allow_partial").is_some() {
+                (StatusCode::BAD_REQUEST, Json(json!({"error": {
+                    "code": "subscription_demand_invalid", "message": "Invalid subscription demand"
+                }})))
+            } else {
+                (StatusCode::OK, Json(subscription_status(&body, "enabled")))
+            }
+        }),
+    )).await;
+    let (state, auth, _cluster, _fixture) = gateway(&finance).await;
+    let app = web::router(state);
+    let (status, headers, saved) = market_request(
+        &app,
+        Some(&auth),
+        Method::PUT,
+        DEFAULT,
+        Some(json!({"revision": 0, "instrument_ids": ["SYN-A.XTEST"]})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(headers[DEMAND_STATE], "enabled");
+    assert_eq!(
+        saved,
+        json!({"id": "default", "revision": 1, "instrument_ids": ["SYN-A.XTEST"]})
+    );
+    assert_eq!(
+        next_request(&mut requests).await,
+        json!({"allow_partial": true, "watchlist": ["SYN-A.XTEST"], "depth_focus": null})
+    );
+    assert_eq!(
+        next_request(&mut requests).await,
+        json!({"watchlist": ["SYN-A.XTEST"], "depth_focus": null})
+    );
+    assert!(requests.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn a_timed_out_demand_is_read_back_before_a_duplicate_write() {
+    let (captured, mut requests) = mpsc::unbounded_channel();
+    let capture_put = captured.clone();
+    let demand = json!({"watchlist": ["SYN-A.XTEST"], "depth_focus": null});
+    let finance = DemandStub::start(
+        Router::new().route(
+            PATH,
+            get(move || async move {
+                captured.send(json!("GET")).unwrap();
+                Json(subscription_status(&demand, "enabled"))
+            })
+            .put(move |Json(body): Json<Value>| async move {
+                capture_put.send(body).unwrap();
+                (StatusCode::GATEWAY_TIMEOUT, Json(upstream_error_body()))
+            }),
+        ),
+    )
+    .await;
+    let (state, auth, _cluster, _fixture) = gateway(&finance).await;
+    let app = web::router(state);
+    for (revision, expected_status) in [(0, StatusCode::GATEWAY_TIMEOUT), (1, StatusCode::OK)] {
+        assert_eq!(
+            request(
+                &app,
+                &auth,
+                Method::PUT,
+                "default",
+                Some(json!({
+                    "revision": revision, "instrument_ids": ["SYN-A.XTEST"]
+                }))
+            )
+            .await
+            .0,
+            expected_status
+        );
+    }
+    assert_eq!(
+        next_request(&mut requests).await,
+        json!({
+            "allow_partial": true, "watchlist": ["SYN-A.XTEST"], "depth_focus": null
+        })
+    );
+    assert_eq!(next_request(&mut requests).await, "GET");
+    assert!(requests.try_recv().is_err());
+    assert_eq!(read_watchlist(&app, &auth).await["revision"], 2);
+}
+
+#[tokio::test]
+async fn background_reconciliation_reads_latest_saved_empty_demand_after_restart() {
+    let recovering = Arc::new(AtomicBool::new(true));
+    let upstream_recovering = recovering.clone();
+    let (captured, mut requests) = mpsc::unbounded_channel();
+    let finance = DemandStub::start(Router::new().route(
+        PATH,
+        put(move |Json(body): Json<Value>| {
+            let recovering = upstream_recovering.clone();
+            let captured = captured.clone();
+            async move {
+                captured.send(body.clone()).unwrap();
+                if recovering.load(Ordering::Relaxed) {
+                    (StatusCode::SERVICE_UNAVAILABLE, Json(upstream_error_body()))
+                } else {
+                    (StatusCode::OK, Json(subscription_status(&body, "enabled")))
+                }
+            }
+        }),
+    ))
+    .await;
+    let (state, auth, _cluster, _fixture) = gateway(&finance).await;
+    let app = web::router(state.clone());
+    for (revision, ids) in [(0, vec!["SYN-A.XTEST"]), (1, vec![])] {
+        let (status, _) = request(
+            &app,
+            &auth,
+            Method::PUT,
+            "default",
+            Some(json!({
+                "revision": revision, "instrument_ids": ids
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(next_request(&mut requests).await["watchlist"], json!(ids));
+    }
+    assert_eq!(
+        read_watchlist(&app, &auth).await,
+        json!({
+            "id": "default", "revision": 2, "instrument_ids": []
+        })
+    );
+    drop(app);
+    recovering.store(false, Ordering::Relaxed);
+    let (shutdown, receiver) = watch::channel(false);
+    let monitor = tokio::spawn(state.db.clone().monitor(false, receiver.clone()));
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !state.db.status().ok {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let _app = web::router_with_market_reconciliation(state, receiver);
+    assert_eq!(
+        next_request(&mut requests).await,
+        json!({
+            "allow_partial": true, "watchlist": [], "depth_focus": null
+        })
+    );
+    shutdown.send_replace(true);
+    monitor.await.unwrap();
 }
 
 #[tokio::test]
@@ -405,14 +720,14 @@ async fn market_demand_rejects_unexpected_status_with_a_valid_success_body() {
             (
                 DEFAULT,
                 json!({"revision": revision, "instrument_ids": [instrument]}),
-                json!({"watchlist": [instrument], "depth_focus": previous_focus}),
+                json!({"allow_partial": true, "watchlist": [instrument], "depth_focus": previous_focus}),
                 json!({"id": "default", "revision": revision + 1, "instrument_ids": [instrument]}),
             ),
             (
                 FOCUS,
                 json!({"action": "set", "instrument_id": focus}),
-                json!({"watchlist": [instrument], "depth_focus": focus}),
-                json!({"instrument_id": focus}),
+                json!({"allow_partial": true, "watchlist": [instrument], "depth_focus": focus}),
+                json!({"instrument_id": null}),
             ),
         ];
         for (path, change, demand, saved) in cases {
@@ -450,13 +765,13 @@ async fn market_demand_propagates_disabled_and_rejects_anonymous_writes() {
         (
             DEFAULT,
             json!({"revision": 0, "instrument_ids": ["SYN-A.XTEST"]}),
-            json!({"watchlist": ["SYN-A.XTEST"], "depth_focus": null}),
+            json!({"allow_partial": true, "watchlist": ["SYN-A.XTEST"], "depth_focus": null}),
             json!({"id": "default", "revision": 1, "instrument_ids": ["SYN-A.XTEST"]}),
         ),
         (
             FOCUS,
             json!({"action": "set", "instrument_id": "SYN-B.XTEST"}),
-            json!({"watchlist": ["SYN-A.XTEST"], "depth_focus": "SYN-B.XTEST"}),
+            json!({"allow_partial": true, "watchlist": ["SYN-A.XTEST"], "depth_focus": "SYN-B.XTEST"}),
             json!({"instrument_id": "SYN-B.XTEST"}),
         ),
     ];

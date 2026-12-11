@@ -13,7 +13,7 @@ use finance_client::{
         Error,
         configuration::Configuration,
         default_api::{self, ReadyError},
-        market_options_demand_api::{self, PutSubscriptionDemandError},
+        jobs_api, market_options_demand_api,
         option_flow_stream_api::{self, SnapshotError},
     },
     models,
@@ -138,7 +138,7 @@ impl Fault {
         }
     }
 
-    fn subscription_demand(error: Error<PutSubscriptionDemandError>) -> Self {
+    fn subscription_demand<E>(error: Error<E>) -> Self {
         match error {
             Error::ResponseError(response) if response.status == StatusCode::BAD_REQUEST => {
                 Self::new(
@@ -278,6 +278,48 @@ impl Finance {
         .await
     }
 
+    pub(crate) async fn list_backtests(
+        &self,
+        limit: Option<u32>,
+        cursor: Option<i64>,
+        visibility: Option<models::BacktestVisibility>,
+        include_summary: bool,
+    ) -> Result<models::Page, Fault> {
+        let summary_filter = (!include_summary).then_some(false);
+        let response = self
+            .read(|cfg| async move {
+                jobs_api::list(&cfg, limit, cursor, visibility, summary_filter).await
+            })
+            .await;
+        if include_summary {
+            return response;
+        }
+
+        let mut page = match response {
+            // Older finance binaries reject unknown pagination fields. Retry
+            // that specific rejection once during mixed-version deployment.
+            Err(fault)
+                if fault.status == StatusCode::UNPROCESSABLE_ENTITY
+                    && fault.detail.code == "invalid_request"
+                    && fault.detail.message == "Invalid pagination" =>
+            {
+                self.execute(
+                    &self.research_circuit,
+                    |cfg| async move { jobs_api::list(&cfg, limit, cursor, visibility, None).await },
+                    0,
+                    self.policy.request_timeout_ms,
+                    Fault::upstream,
+                )
+                .await?
+            }
+            result => result?,
+        };
+        for job in &mut page.items {
+            job.summary = Some(None);
+        }
+        Ok(page)
+    }
+
     pub(crate) async fn read_market<T, E, F, Fut>(&self, call: F) -> Result<T, Fault>
     where
         F: Fn(Arc<Configuration>) -> Fut,
@@ -293,30 +335,60 @@ impl Finance {
         .await
     }
 
+    pub(crate) async fn get_subscription_demand(
+        &self,
+    ) -> Result<models::SubscriptionDemandStatus, Fault> {
+        self.execute(
+            &self.market_circuit,
+            |cfg| async move { market_options_demand_api::get_subscription_demand(&cfg).await },
+            0,
+            self.policy.request_timeout_ms,
+            Fault::subscription_demand,
+        )
+        .await
+    }
+
     pub(crate) async fn put_subscription_demand(
         &self,
         watchlist: Vec<String>,
         depth_focus: Option<String>,
-    ) -> Result<models::SubscriptionDemandState, Fault> {
+    ) -> Result<(models::SubscriptionDemandStatus, bool), Fault> {
         let request = models::SubscriptionDemandRequest {
+            allow_partial: Some(true),
             watchlist: Some(watchlist),
             depth_focus: Some(depth_focus),
         };
         self.execute(
             &self.market_circuit,
             |cfg| {
-                let request = request.clone();
-                async move { market_options_demand_api::put_subscription_demand(&cfg, request).await }
+                let mut request = request.clone();
+                async move {
+                    let partial =
+                        market_options_demand_api::put_subscription_demand(&cfg, request.clone())
+                            .await;
+                    // An older producer rejects the unknown partial-mode field before any write.
+                    // A completed validation error is the only safe compatibility fallback.
+                    if matches!(&partial, Err(Error::ResponseError(response))
+                        if response.status == StatusCode::BAD_REQUEST
+                            && serde_json::from_str::<models::ErrorBody>(&response.content)
+                                .is_ok_and(|body| body.error.code == "subscription_demand_invalid"))
+                    {
+                        request.allow_partial = None;
+                        return market_options_demand_api::put_subscription_demand(&cfg, request)
+                            .await
+                            .map(|status| (status, false));
+                    }
+                    partial.map(|status| (status, true))
+                }
             },
             0,
             self.policy.request_timeout_ms,
             Fault::subscription_demand,
         )
         .await
-        .map(|status| status.state)
         .map_err(|fault| {
             fault.with_timeout_hint(
-                "Web market preferences were saved. Check subscription demand before retrying",
+                "Check saved market preferences and subscription demand before retrying",
             )
         })
     }
@@ -493,7 +565,9 @@ mod tests {
     use super::*;
     use crate::test_subscription_demand::upstream_error_body;
     use axum::body::to_bytes;
-    use finance_client::apis::ResponseContent;
+    use finance_client::apis::{
+        ResponseContent, market_options_demand_api::PutSubscriptionDemandError,
+    };
     use serde_json::json;
 
     #[test]
@@ -507,11 +581,13 @@ mod tests {
             (503, 503, "finance_unavailable", true),
             (504, 504, "finance_timeout", true),
         ] {
-            let error = Fault::subscription_demand(Error::ResponseError(ResponseContent {
-                status: StatusCode::from_u16(upstream).unwrap(),
-                content: upstream_error_body().to_string(),
-                entity: None,
-            }));
+            let error = Fault::subscription_demand::<PutSubscriptionDemandError>(
+                Error::ResponseError(ResponseContent {
+                    status: StatusCode::from_u16(upstream).unwrap(),
+                    content: upstream_error_body().to_string(),
+                    entity: None,
+                }),
+            );
             assert_eq!(error.status.as_u16(), status);
             assert_eq!(error.detail.code, code);
             assert!(!error.detail.message.contains("fixture"));

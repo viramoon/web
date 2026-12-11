@@ -2,10 +2,10 @@
   "version": 1,
   "fixtures": {
     "src/market_reads/tests.rs": {
-      "sha256": "77c03a96f4d5dfb15ce5b90438de67a2844b6906e5680fdf592fb58312fb5e6a",
+      "sha256": "44ef3b41128f1ceb0440e67f129c55114996214a074edd02f9d729778d97b058",
       "generator": "src/market_reads/tests/synthetic.rs",
       "seed": "fixed",
-      "source": "运行 cargo test --locked --offline market_reads。在进程内用固定十进制、F1 信封和虚构标的生成 HTTP 响应，覆盖 WAL、投影、许可、缺口、focus 盘口和未知值。 W6 用相同固定值构造混合版本 WAL，包含资金费率、持仓量和控制帧。 使用同一组固定十进制与缺省交易所时间验证历史期权事件在旧展示边界的拒绝。 W15 的 focus 用固定槽位计数的 F15 替身接收，之后继续验证合成盘口。"
+      "source": "运行 cargo test --locked --offline market_reads。在进程内用固定十进制、F1 信封和虚构标的生成 HTTP 响应，覆盖 WAL、投影、许可、缺口、focus 盘口和未知值。 W6 用相同固定值构造混合版本 WAL，包含资金费率、持仓量和控制帧。 使用同一组固定十进制与缺省交易所时间验证历史期权事件在旧展示边界的拒绝。 W15 的 focus 用固定槽位计数的 F15 替身接收，之后继续验证合成盘口。 补充分页只读查询的固定连续短页测试，并用相同替身验证按分区读取。"
     },
     "src/market_reads/tests/chart.rs": {
       "sha256": "f1b8af221f3623fa9dfa70e05e061e57de956a816a80354fe64c7beb1cf2582d",
@@ -50,10 +50,10 @@
       "source": "运行 cargo test --locked --offline --lib f10c_。期权、深度、敞口、历史、预算、覆盖和版本 3.0 的证据都在测试运行时构造。"
     },
     "openapi/finance.openapi.json": {
-      "sha256": "8761755ea2fe9b172e523855226ae51440d3e0f030e818cf8ca78f6efd5222bb",
+      "sha256": "3416f672779f9473f5926a3ad564c8166e508e8f89ac74b44ced5f76d38cb288",
       "generator": "scripts/gen-finance-client.sh",
       "seed": "openapi/finance.commit 记录的 Finance 提交",
-      "source": "运行 scripts/gen-finance-client.sh from-finance LOCAL_FINANCE SHA，其中 SHA 取自 openapi/finance.commit。finance-api 从 handler 和类型紧凑导出 HTTP 契约，包含指标目录、逐笔与跨市场分析以及回测复盘路由和模型。"
+      "source": "运行 scripts/gen-finance-client.sh from-finance LOCAL_FINANCE SHA，其中 SHA 取自 openapi/finance.commit。finance-api 从 handler 和类型紧凑导出 HTTP 契约，包含指标目录、逐笔与跨市场分析、索引行情分区查询、回测轻量列表与复盘，以及自选订阅的部分接受结果。"
     },
     "openapi/finance.option-flow-stream-examples.json": {
       "sha256": "ccaa760e1b7f854a9a612df0053d4660f73592839bb5100241a84b3d77399450",
@@ -68,22 +68,22 @@
       "source": "运行 cargo test --locked --offline --lib f10d_。测试代码以固定字面量在内存中构造观察、核验、预算和覆盖响应，使用随机回环端口上的替身验证转发。"
     },
     "tests/api/watchlists.rs": {
-      "sha256": "02a96276ab6e34c158fd452f4e25f026039f918a7958d8adeebc314b11753f13",
+      "sha256": "18890545a95d33739b7bf23af78cab4653b84b01e0ed821c0df0960d6a1e0c2e",
       "generator": "tests/api/subscription_demand_fixture.rs",
       "seed": "SYN-*.XTEST、UNREGISTERED.XTEST、固定深度槽位 2 和 1",
-      "source": "运行 cargo test --locked --offline --test api market_demand_，由随机回环端口的 F15 替身按测试请求生成接收或关闭状态。自选列表及测试凭据在临时目录或临时数据库生成。 替身也用合法的合成状态正文模拟 302 和 201。"
+      "source": "运行 cargo test --locked --offline --test api market_demand_，由随机回环端口的 F15 替身按测试请求生成接收或关闭状态。自选列表及测试凭据在临时目录或临时数据库生成。 替身也用合法的合成状态正文模拟 302 和 201。 使用同一组固定标的验证无效标的隔离、超时后同步、恢复空列表和关闭的采集器。"
     },
     "src/finance.rs": {
-      "sha256": "dbd6bb304130ffb964f404821686941a409b53d8aa11fc2b9356a4b58283b747",
+      "sha256": "fc7ab27ffb4a3f685a61d0ed5cac97ec99656dde68dbf4d863f9e1cadc3c89dc",
       "generator": "tests/api/subscription_demand_fixture.rs",
       "seed": "固定的合成错误包络和 HTTP 状态",
       "source": "运行 cargo test --locked --offline --lib subscription_demand_errors。共享 F15 替身生成固定错误正文，测试验证状态映射和错误字段脱敏。运行 cargo test --locked --offline --lib finance::tests::w17_，源码用固定的 503 和进程内 I/O 错误验证路由组隔离。"
     },
     "src/notifications/business/tests.rs": {
-      "sha256": "c114edc39d9a64d2bf9f17e8ffa0555b0d39659565a4cf9ce80a74ed941ad974",
+      "sha256": "ed1c1f590c75f851db4b62876bf8c68dd41e25515d2cf7271b29729d0389e4f2",
       "generator": "src/notifications/business/tests/synthetic.rs",
       "seed": "固定合成 UTC、TEST.SYNTH 和十进制边界",
-      "source": "运行 cargo test --locked --lib notifications::business。测试运行时通过固定字面量构造 WAL 收盘柱和作业状态，从随机回环端口读取并写入隔离 PostgreSQL。"
+      "source": "运行 cargo test --locked --lib notifications::business。测试运行时通过固定字面量构造 WAL 收盘柱和作业状态，从随机回环端口读取并写入隔离 PostgreSQL。 行情替身按固定游标投递连续短页，验证告警与补读。"
     },
     "src/notifications/business/tests/synthetic.rs": {
       "sha256": "320fcbe3e18af379208545193ad43e5670049583bcbe3ac7a1afb0a1d3d1cc15",

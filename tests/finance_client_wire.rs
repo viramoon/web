@@ -10,6 +10,7 @@ use serde_json::{Value, json};
 #[test]
 fn subscription_demand_models_keep_explicit_clear_and_disabled_state() {
     let request = SubscriptionDemandRequest {
+        allow_partial: None,
         watchlist: Some(vec![]),
         depth_focus: Some(None),
     };

@@ -26,6 +26,10 @@ struct Watchlist {
     revision: i64,
     #[schema(max_items = 64)]
     instrument_ids: Vec<InstrumentId>,
+    /// Items still saved for display that the finance registry most recently rejected.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false, max_items = 64)]
+    unsupported_instrument_ids: Option<Vec<InstrumentId>>,
 }
 
 #[derive(Deserialize, ToSchema)]
@@ -82,6 +86,7 @@ pub(crate) async fn demand_ids(db: &Database) -> Result<Vec<String>, Response> {
         (status = 429, body = ErrorBody), (status = 503, body = ErrorBody)))]
 async fn read(
     State(state): State<AppState>,
+    Extension(preferences): Extension<Arc<MarketPreferences>>,
     Path(id): Path<String>,
 ) -> Result<Json<Watchlist>, Response> {
     if !valid_id(&id) {
@@ -104,12 +109,13 @@ async fn read(
     Ok(Json(Watchlist {
         id,
         revision,
+        unsupported_instrument_ids: preferences.rejected_for(&instrument_ids),
         instrument_ids,
     }))
 }
 
 #[utoipa::path(put, path = "/api/v1/watchlists/{id}", operation_id = "putWatchlist",
-    description = "Saves the new watchlist revision before submitting the complete subscription demand to finance. Forwarding errors leave the saved revision in place.",
+    description = "Saves the watchlist revision and submits eligible items to finance. Items rejected by the subscription registry remain in the saved list.",
     params(("id" = String, Path, pattern = "^[a-z0-9][a-z0-9_-]{0,63}$"),
         ("X-CSRF-Token" = Option<String>, Header, description = "Required for browser sessions")),
     request_body = UpdateWatchlist, security(("adminSession" = []), ("adminBearer" = [])),
@@ -154,7 +160,7 @@ async fn update(
     if ids.len() > MAX_ITEMS || ids.iter().collect::<HashSet<_>>().len() != ids.len() {
         return Err(invalid());
     }
-    let _update = preferences.demand_updates.lock().await;
+    let mut updates = preferences.demand_updates.lock().await;
     // The v1 site has one administrator principal. Each compare-and-swap is
     // a single PG statement and can be committed at most once per revision.
     let mut connection = state
@@ -193,12 +199,16 @@ async fn update(
             "Read the current watchlist revision before retrying",
         ));
     }
-    let headers = preferences.forward_demand(&state).await?;
+    let watchlist = demand_ids(&state.db).await?;
+    let forwarded = preferences
+        .forward_demand(&state, &mut updates, watchlist)
+        .await?;
     Ok((
-        headers,
+        forwarded.headers(),
         Json(Watchlist {
             id,
             revision,
+            unsupported_instrument_ids: preferences.rejected_for(&request.instrument_ids),
             instrument_ids: request.instrument_ids,
         }),
     ))

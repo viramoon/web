@@ -572,6 +572,22 @@ pub fn router_with_shutdown(s: AppState, shutdown: tokio::sync::watch::Receiver<
     router(s).layer(Extension(StreamShutdown(shutdown)))
 }
 
+pub fn router_with_market_reconciliation(
+    s: AppState,
+    shutdown: tokio::sync::watch::Receiver<bool>,
+) -> Router {
+    let preferences = Arc::new(market_preferences::MarketPreferences::default());
+    let reconciliation = Arc::clone(&preferences);
+    let reconcile_state = s.clone();
+    let reconcile_shutdown = shutdown.clone();
+    tokio::spawn(async move {
+        reconciliation
+            .reconcile(reconcile_state, reconcile_shutdown)
+            .await;
+    });
+    router_with_market_preferences(s, preferences).layer(Extension(StreamShutdown(shutdown)))
+}
+
 fn with_controls(routes: Router<AppState>, s: AppState) -> Router {
     routes
         .layer(RequestBodyLimitLayer::new(s.config.server.max_body_bytes))

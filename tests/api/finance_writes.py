@@ -115,12 +115,17 @@ class Finance(BaseHTTPRequestHandler):
         elif url.path == JOBS:
             query = parse_qs(url.query)
             self.server.list_queries.append(query)
+            if "include_summary" in query and self.server.summary_rejection is not None:
+                self.respond(422, {"error": self.server.summary_rejection})
+                return
             self.server.pagination = {key: value for key, value in query.items() if key in ("limit", "cursor")}
             limit = int(query.get("limit", [20])[0])
             cursor = int(query.get("cursor", [0])[0])
             jobs = (PRIVATE_JOB, JOB, LATER_JOB)
             if query.get("visibility") == ["legacy"]:
                 jobs = tuple(job for job in jobs if job["request"]["strategy"] in ("DemoStrategy", "SmaCrossover"))
+            if query.get("include_summary") == ["false"]:
+                jobs = tuple({**job, "summary": None} for job in jobs)
             items = [job for job in jobs if job["id"] > cursor]
             page = items[:limit]
             next_cursor = page[-1]["id"] if len(items) > limit else None
@@ -161,6 +166,27 @@ def read_routes(port, mock):
     assert mock.pagination == {"limit": ["1"], "cursor": [str(JOB_ID)]}
     assert len(mock.list_queries) == 4
     assert mock.list_queries[2:] == [{"limit": ["1"], "cursor": [str(JOB_ID)], "visibility": ["legacy"]}] * 2
+    code, _, page = request(port, JOBS + "?limit=1&cursor=19&include_summary=false")
+    assert code == 200 and page == {"items": [{**JOB, "summary": None}], "next_cursor": JOB_ID}
+    assert mock.list_queries[-1] == {
+        "limit": ["1"], "cursor": ["19"], "visibility": ["legacy"], "include_summary": ["false"],
+    }
+    mock.summary_rejection = {"code": "invalid_request", "message": "Invalid pagination"}
+    code, _, fallback_page = request(port, JOBS + "?limit=1&cursor=19&include_summary=false")
+    assert (code, fallback_page) == (200, page)
+    assert mock.list_queries[-2:] == [
+        {"limit": ["1"], "cursor": ["19"], "visibility": ["legacy"], "include_summary": ["false"]},
+        {"limit": ["1"], "cursor": ["19"], "visibility": ["legacy"]},
+    ]
+    assert request(port, JOBS + "?limit=1&include_summary=true")[::2] == (
+        200, {"items": [JOB], "next_cursor": JOB_ID},
+    )
+    mock.summary_rejection = {"code": "some_other_error", "message": "Rejected"}
+    prior_requests = len(mock.list_queries)
+    assert request(port, JOBS + "?include_summary=false")[::2] == (422, {"error": mock.summary_rejection})
+    assert len(mock.list_queries) == prior_requests + 1
+    mock.summary_rejection = None
+    assert request(port, f"{JOBS}/{JOB_ID}")[2] == JOB
     error(request(port, f"{JOBS}/99"), 404)
     code, _, market = request(port, MARKET)
     assert code == 200 and market == mock.market
@@ -253,6 +279,11 @@ def run(root, mock):
         research_key = secrets.token_hex(16)
         assert post(port, token, research_key, payload=json.dumps(historical).encode())[0] == 202
         assert mock.submissions[-1] == (JOBS, research_key, historical)
+        code, _, page = request(port, JOBS + "?limit=1&include_summary=false", headers=auth)
+        assert code == 200 and page == {
+            "items": [{**PRIVATE_JOB, "summary": None}], "next_cursor": PRIVATE_JOB["id"],
+        }
+        assert mock.list_queries[-1] == {"limit": ["1"], "include_summary": ["false"]}
         print("unconfigured 403; empty/wrong bearer 401; timed-out POST sent once; key lookup and research parameters verified", flush=True)
 
     with web(root, mock, file, 2) as port:
@@ -282,6 +313,7 @@ if __name__ == "__main__":
         mock.resume = threading.Event()
         mock.submissions = []
         mock.list_queries = []
+        mock.summary_rejection = None
         mock.lock = threading.Lock()
         mock.auth_forwarded = threading.Event()
         mock.market = {"state": "degraded", "source": "replay", "max_age_seconds": 120,
