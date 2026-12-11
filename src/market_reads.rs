@@ -14,6 +14,7 @@ use finance_client::{apis::market_read_api, models};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+mod chart;
 mod views;
 
 const PRODUCTS: &str = "/api/v1/market/products";
@@ -22,6 +23,8 @@ const PROJECTION: &str = "/api/v1/market/projection/latest";
 const WATERMARKS: &str = "/api/v1/market/watermarks";
 const FINANCE_GAPS: &str = "/api/v1/quality/finance-gaps";
 const UPSTREAM_GAPS: &str = "/api/v1/quality/gaps";
+const CHART: &str = "/api/v1/market/chart";
+const UPSTREAM_CHART: &str = "/api/v1/market/bars";
 
 pub(crate) fn routes() -> Router<AppState> {
     Router::new()
@@ -30,13 +33,14 @@ pub(crate) fn routes() -> Router<AppState> {
         .route(PROJECTION, get(projected))
         .route(WATERMARKS, get(watermarks))
         .route(FINANCE_GAPS, get(gaps))
+        .route(CHART, get(chart::read))
         .merge(views::routes())
 }
 
 pub(crate) fn is_private(path: &str) -> bool {
     matches!(
         path,
-        PRODUCTS | WAL | PROJECTION | WATERMARKS | FINANCE_GAPS
+        PRODUCTS | WAL | PROJECTION | WATERMARKS | FINANCE_GAPS | CHART
     ) || views::is_private(path)
 }
 
@@ -375,6 +379,7 @@ pub(crate) fn register_openapi(spec: &mut Value, upstream: &Value) {
         (PROJECTION, PROJECTION, "marketProjectedEvent"),
         (WATERMARKS, WATERMARKS, "marketWatermarks"),
         (FINANCE_GAPS, UPSTREAM_GAPS, "marketFinanceGaps"),
+        (CHART, UPSTREAM_CHART, "marketChart"),
     ] {
         register_read_operation(spec, upstream, path, source, operation_id);
     }
@@ -385,20 +390,31 @@ pub(crate) fn register_openapi(spec: &mut Value, upstream: &Value) {
     let schemas = &mut spec["components"]["schemas"];
     for name in [
         "AssetKind",
+        "BarProvenance",
+        "BarSeriesKey",
         "BookDelta",
         "BookLevel",
         "BookSide",
         "BookSnapshot",
         "BookUpdate",
+        "CalendarId",
+        "ChartBar",
+        "ChartBars",
+        "ChartContext",
+        "ChartCoverage",
+        "ChartValue",
         "ClosedBar",
         "ConnectionState",
         "Correction",
         "DecimalText",
+        "DelayTier",
+        "DisplayPolicy",
         "Event",
         "FundingRate",
         "Gap",
         "GapCause",
         "Heartbeat",
+        "IndicatorRequest",
         "InstrumentId",
         "MarketMessage",
         "MarketProducts",
@@ -410,6 +426,7 @@ pub(crate) fn register_openapi(spec: &mut Value, upstream: &Value) {
         "OpenInterest",
         "PerpetualContext",
         "ProductPolicy",
+        "ProjectedBar",
         "ProjectedMarketEvent",
         "QualityReport",
         "RecoveryOutcome",
@@ -421,6 +438,7 @@ pub(crate) fn register_openapi(spec: &mut Value, upstream: &Value) {
         "Trade",
         "TradeSide",
         "U64Text",
+        "ValueStatus",
         "Venue",
         "WalRecord",
         "Watermarks",

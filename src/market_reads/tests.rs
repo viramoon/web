@@ -26,6 +26,7 @@ use std::{
 };
 use tower::ServiceExt;
 
+mod chart;
 mod flow;
 mod options;
 mod synthetic;
@@ -320,7 +321,7 @@ impl Gateway {
 #[tokio::test]
 async fn restricted_market_rest_authenticates_before_query_parsing() {
     let gateway = Gateway::new("http://127.0.0.1:1".into());
-    for path in [PRODUCTS, WAL, PROJECTION, WATERMARKS, FINANCE_GAPS] {
+    for path in [PRODUCTS, WAL, PROJECTION, WATERMARKS, FINANCE_GAPS, CHART] {
         for method in [Method::GET, Method::HEAD] {
             let response = gateway.request(method, path, false).await;
             assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
