@@ -1,6 +1,7 @@
 mod ingest;
 pub(crate) mod silence;
 
+pub(super) use ingest::record_business_signal;
 pub use ingest::{RecordError, record_signal};
 
 use super::model::{Alert, ChannelTest, Delivery, Rule, RuleConfig, SuppressionReason};

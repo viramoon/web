@@ -35,7 +35,7 @@ frontend 不独立运行，由配置指定的静态目录提供资源，按 fert
 | 5. database | | | | | ■ | | | 已移除 |
 | 6. finance | 1 | | | 1 | | ■ | | |
 | 7. integrations | 1 | 1 | | 2 | 1 | 1 | ■ | 已移除 |
-| 8. notifications | 2 | | | 1 | 5 | | 1 | ■ |
+| 8. notifications | 2 | | | 4 | 5 | | 1 | ■ |
 
 原审查标记的 `config → integrations` 和 `database → notifications` 上三角边已经消失。`config → ops` 同时移除，`ops → config` 在原列序中位于上三角，是运维读取纯配置的单向依赖。配置保存本机探测参数、运维参数和会话 Origin 校验。运行时的文件探测留在 integrations，F3 快照发布留在 ops。数据库仅发布就绪状态，通知 worker 轮询通知健康，由 HTTP 层读取同一数据库就绪周期内的缓存。[配置](../src/config.rs) · [数据库就绪与通知健康](database.md)
 
@@ -79,6 +79,8 @@ Finance 按路由组维护独立熔断器。行情组处理期权与行情读取
 
 ## 告警与 SMTP
 
-内部生产者通过 [record_signal](../src/notifications/store/ingest.rs) 写入条件、阶段、事件时间和不透明业务键。写入在同一个 PostgreSQL 事务中更新事故状态、保存事件并入队。当前由 notifier 生成 SMTP 健康事件。采集器、运维和行情异常的生产者在对应集成中接入此窄接口。
+内部生产者通过 [告警写入接口](../src/notifications/store/ingest.rs) 写入条件、阶段、事件时间和不透明业务键。写入在同一个 PostgreSQL 事务中更新事故状态、保存事件并入队。notifier 生成 SMTP 健康事件。业务告警轮询器读取已有 finance 作业、已提交的行情 WAL、期权观察或已生成的历史核验，以及敞口报告。检查由 web 进程发起，独立于浏览器访问。业务数据权限和缺数边界见 [业务告警](business-alerts.md)。
+
+业务告警的配置解析与校验由 config 管理。通知轮询器读取经过校验的配置并沿用已有事件入队接口。[业务告警配置](../src/config/business_alerts.rs)
 
 `web-notifier` 以 PostgreSQL 会话锁协调单个发送者，在 SMTP I/O 前持久化发送尝试，并在 SMTP 返回后独立结算。静默、冷却、滚动额度和恢复汇总使用同一队列和审计。渠道边界提供 `validate`、`test`、`send`，v1 注册邮件。模板根据类型化条件生成固定说明和私有 `/alerts` 入口，汇总只含计数，付费行情正文和凭据没有进入模板或告警持久化的字段。

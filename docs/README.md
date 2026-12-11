@@ -33,6 +33,7 @@ fertile 以 git submodule 引入 finance、web、frontend；agent 是独立仓�
 ## 本仓库文档索引
 
 - [架构与请求流](architecture.md)
+- [业务告警来源和配置](business-alerts.md)
 - [schema 与迁移](database.md)
 - [API 与导出流程](api.md)
 - [日志、样本与 CI 防护](data-guard.md)

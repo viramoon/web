@@ -154,8 +154,28 @@ async fn mark_duplicate(
 pub async fn record_signal(
     db: &Database,
     rule_id: Uuid,
-    mut signal: AlertSignal,
+    signal: AlertSignal,
 ) -> Result<RecordOutcome, RecordError> {
+    Ok(record(db, rule_id, signal, false)
+        .await?
+        .expect("explicit producer signals are always recorded"))
+}
+
+/// Polling producers can see the same committed observation repeatedly.
+pub(in crate::notifications) async fn record_business_signal(
+    db: &Database,
+    rule_id: Uuid,
+    signal: AlertSignal,
+) -> Result<(), RecordError> {
+    record(db, rule_id, signal, true).await.map(|_| ())
+}
+
+async fn record(
+    db: &Database,
+    rule_id: Uuid,
+    mut signal: AlertSignal,
+    polling: bool,
+) -> Result<Option<RecordOutcome>, RecordError> {
     if signal.window_start > signal.observed_at {
         return Err(RecordError::InvalidTime);
     }
@@ -173,12 +193,15 @@ pub async fn record_signal(
     .await?
     .ok_or(RecordError::UnknownRule)?;
 
+    if polling && (!rule.enabled || rule.condition != signal.condition) {
+        return Ok(None);
+    }
     if rule.condition != signal.condition {
         let duplicate = mark_duplicate(&mut tx, rule_id, signal)
             .await?
             .ok_or(RecordError::ConditionMismatch)?;
         tx.commit().await?;
-        return Ok(duplicate);
+        return Ok(Some(duplicate));
     }
 
     sqlx::query(
@@ -201,9 +224,38 @@ pub async fn record_signal(
     .fetch_one(&mut *tx)
     .await?;
 
-    if let Some(duplicate) = mark_duplicate(&mut tx, rule_id, signal).await? {
+    if polling {
+        if incident
+            .last_observed_at
+            .is_some_and(|last| last >= signal.observed_at)
+            || (signal.phase == Phase::Recovered
+                && !incident.active
+                && incident.consecutive_count == 0)
+        {
+            tx.commit().await?;
+            return Ok(None);
+        }
+        // One-time signals use the source identity/window while their wall clock
+        // reflects when web first saw the terminal status.
+        let already_recorded = sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS (SELECT 1 FROM app.alert_events
+             WHERE rule_id = $1 AND condition = $2 AND incident_key = $3
+                   AND business_window = $4 AND phase = $5)",
+        )
+        .bind(rule_id)
+        .bind(signal.condition)
+        .bind(signal.incident_key)
+        .bind(signal.window_start)
+        .bind(signal.phase)
+        .fetch_one(&mut *tx)
+        .await?;
+        if already_recorded {
+            tx.commit().await?;
+            return Ok(None);
+        }
+    } else if let Some(duplicate) = mark_duplicate(&mut tx, rule_id, signal).await? {
         tx.commit().await?;
-        return Ok(duplicate);
+        return Ok(Some(duplicate));
     }
 
     let was_active = incident.active;
@@ -276,9 +328,9 @@ pub async fn record_signal(
     }
 
     tx.commit().await?;
-    Ok(RecordOutcome {
+    Ok(Some(RecordOutcome {
         id,
         disposition,
         duplicate: false,
-    })
+    }))
 }

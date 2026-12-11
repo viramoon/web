@@ -5,7 +5,7 @@ use uuid::Uuid;
 
 pub use crate::delivery_attempt::AttemptOutcome;
 
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize, ToSchema, sqlx::Type)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize, ToSchema, sqlx::Type)]
 #[serde(rename_all = "snake_case")]
 #[sqlx(type_name = "text", rename_all = "snake_case")]
 pub enum Condition {
@@ -20,6 +20,14 @@ pub enum Condition {
     BacktestCompleted,
     BackupSucceeded,
     MarketAnomaly,
+    PriceBreakout,
+    PriceBreakdown,
+    RapidPriceMove,
+    VolumeSpike,
+    OptionPremiumSpike,
+    GammaFlipTouch,
+    CallWallTouch,
+    PutWallTouch,
     SmtpUnavailable,
 }
 
