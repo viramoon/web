@@ -291,7 +291,10 @@ fn read_product(path: &str) -> Option<auth::Product> {
         "/api/v1/backtests"
         | "/api/v1/backtests/sample"
         | "/api/v1/backtests/datasets"
-        | "/api/v1/backtests/{id}" => Product::Backtests,
+        | "/api/v1/backtests/{id}"
+        | backtests::review::SERIES
+        | backtests::review::FILLS
+        | backtests::review::BLOCKED => Product::Backtests,
         "/api/v1/market/status" => Product::MarketStatus,
         "/api/v1/integrations"
         | "/api/v1/integrations/catalog"
@@ -318,7 +321,8 @@ fn is_market_rest(path: &str) -> bool {
         || path == calendar_ai::PATH
         || matches!(
             path,
-            watchlists::WATCHLIST
+            backtests::review::BARS
+                | watchlists::WATCHLIST
                 | market_preferences::DEPTH_FOCUS
                 | market_preferences::SUBSCRIPTIONS
                 | option_flow_stream::SNAPSHOT
@@ -447,6 +451,9 @@ async fn request_controls(State(s): State<AppState>, mut req: Request, next: Nex
             "/api/v1/backtests"
                 | "/api/v1/backtests/{id}"
                 | "/api/v1/backtests/by-key"
+                | backtests::review::SERIES
+                | backtests::review::FILLS
+                | backtests::review::BLOCKED
                 | "/api/v1/admin/session"
                 | "/api/v1/me/capabilities"
                 | portfolio::PATH
@@ -532,6 +539,10 @@ fn router_with_market_preferences(
         .route("/api/v1/backtests/{id}", get(backtests::detail))
         .route("/api/v1/backtests/by-key", get(backtests::by_key))
         .route("/api/v1/backtests/datasets", get(backtests::datasets))
+        .route(backtests::review::SERIES, get(backtests::review::series))
+        .route(backtests::review::FILLS, get(backtests::review::fills))
+        .route(backtests::review::BLOCKED, get(backtests::review::blocked))
+        .route(backtests::review::BARS, get(backtests::review::bars))
         .merge(blog::routes())
         .merge(research::routes())
         .route("/api/v1/market/status", get(market::status))
@@ -677,6 +688,7 @@ pub fn openapi() -> serde_json::Value {
     market_reads::register_openapi(&mut spec, &upstream);
     market_options::register_openapi(&mut spec, &upstream);
     research::register_openapi(&mut spec, &upstream);
+    backtests::review::register_openapi(&mut spec, &upstream);
     calendar_ai::register_openapi(&mut spec);
     let schemas = upstream["components"]["schemas"]
         .as_object()

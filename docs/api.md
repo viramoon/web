@@ -22,7 +22,7 @@ CI 对同一提交导出两次，并与仓库中的[快照](../openapi/web.opena
 
 ## finance 契约版本
 
-当前锁定包含 F15 订阅需求与 F16 期权流的 finance main 提交 `e1c77c8abe12969247817a266c3bdbd3f3efcb87`。W15 增加 finance 的订阅需求 GET 与 PUT，六份读流产物与 W16 的 `676dee8480ec998302282c86592fe8ab8c020482` 逐字节一致。W14 使用的 `7b874d78501b861a9bde527a7df644f748fec2d1` 已包含 F14 回测可见性筛选与 FCI2 同步 Parquet 读取修复。[来源提交](../openapi/finance.commit) · [finance OpenAPI](../openapi/finance.openapi.json)
+当前锁定包含回测复盘契约 `fertile.finance/backtest-review/v1`，HTTP 快照由 finance 紧凑导出。先前锁定的 `e1c77c8abe12969247817a266c3bdbd3f3efcb87` 包含 F15 订阅需求与 F16 期权流。W15 增加 finance 的订阅需求 GET 与 PUT，六份读流产物与 W16 的 `676dee8480ec998302282c86592fe8ab8c020482` 逐字节一致。W14 使用的 `7b874d78501b861a9bde527a7df644f748fec2d1` 已包含 F14 回测可见性筛选与 FCI2 同步 Parquet 读取修复。[来源提交](../openapi/finance.commit) · [finance OpenAPI](../openapi/finance.openapi.json)
 
 W8 接入 F10c 的期权和行情所有者读取，W9 接入 F10d 的期权流观察与核验。W2b 使用 F14 的可见性筛选，匿名回测列表将 `visibility=legacy` 传给 finance。浏览器的 bars 和指标沿用 W2a 的 WAL 视图。[W8 接口](#w8-期权场所深度与券商线路) · [W9 接口](#w9-期权流观察与历史核验)
 
@@ -93,6 +93,21 @@ GET /api/v1/backtests/datasets 返回标的日历、来源和首尾日期。SmaC
 `research.windows` 透传 finance 的 `50y`、`10y`、`5y` 和 `longest_sample` 窗口。`Window` 仅要求 `coverage`。窗口标识、标签、日历边界和诊断、覆盖原因、请求年限及会话计数等字段可省略或为 `null`，web 保留上游写法。`coverage: insufficient` 时，上游缺少有效指标，响应中的 `metrics: null` 表示不可用。
 
 `Window.metrics` 引用 `WindowMetrics`。收益率和最大回撤是精确十进制字符串，年化收益率、夏普比率、波动率和换手率也使用十进制字符串，并允许省略或为 `null`。报告级 `research.metrics` 仍使用 `Metrics`。fertile 更新 web 契约快照后，frontend 应重新生成客户端，处理窗口和指标字段的省略及 `null`，并将不可用指标显示为「不可用」。
+
+## 回测复盘
+
+| 方法与路径 | 请求及响应 |
+| --- | --- |
+| `GET /api/v1/backtests/{id}/review` | 读取逐会话净值、回撤和基准净值，附账户类型和价格口径。无逐会话基准时，基准列为空并返回原因。 |
+| `GET /api/v1/backtests/{id}/review/fills` | 读取成交与决策快照。可按 `instrument_id`、`start`、`end` 缩小范围。日期为 `YYYY-MM-DD`，包含边界。 |
+| `GET /api/v1/backtests/{id}/review/blocked` | 读取被阻止或削减的订单。可按 `reason` 筛选，包括保证金相关原因。 |
+| `GET /api/v1/backtests/{id}/review/bars` | 提供 `instrument_id` 查询回测快照中的日线。可同时指定 `start` 和 `end`，并用 `padding` 扩展两边各 0 至 20 根。沿用行情读取权限和限流。 |
+
+成交和受阻订单按记录顺序分页。`limit` 默认 100，范围 1 至 500。用上页的 `next_cursor` 继续查询，保持筛选条件一致。终页游标为 `null`。金额、价格、数量和收益率保留 finance 提供的精确十进制文本。缺失的决策字段由 finance 标为不可用。
+
+复盘继承回测详情的可见性。匿名请求只能看到公开作业，隐藏的 StrategyBundle 作业返回 `404`。K 线另需管理员 Bearer 或同源会话。web 根据已验证身份选择上游可见性，浏览器请求无此参数。所有复盘响应均带 `Cache-Control: no-store`，管理员凭据仅在 web 验证。
+
+finance 返回 `state: unavailable` 和原因时，旧作业、尚无成功结果、研究数据源限制和没有 K 线各自保持可辨。`state: available` 的空列表表示筛选范围内没有记录。现有详情仍保留 `recent_fills`。web 的连接、超时和无效响应沿用 `503`、`504`、`502` 错误。
 
 ## 策略与研究
 

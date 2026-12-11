@@ -50,10 +50,10 @@
       "source": "运行 cargo test --locked --offline --lib f10c_。期权、深度、敞口、历史、预算、覆盖和版本 3.0 的证据都在测试运行时构造。"
     },
     "openapi/finance.openapi.json": {
-      "sha256": "e325e3fc015fbe5beb8c62d389eae290be1d5d1d139244190465a39f838f8d19",
+      "sha256": "cf73ed7cf05cf953ee9a4725254086aa840865e88dfadf0bf61ec348fe02d556",
       "generator": "scripts/gen-finance-client.sh",
-      "seed": "finance main e1c77c8abe12969247817a266c3bdbd3f3efcb87",
-      "source": "运行 scripts/gen-finance-client.sh from-finance LOCAL_FINANCE e1c77c8abe12969247817a266c3bdbd3f3efcb87。finance-api 从 handler 和类型导出 HTTP 契约，含 F15 订阅需求和 F16 期权流与恢复快照路径。"
+      "seed": "finance d5e35f916dc76cf673c5b2f8005a99770973265b",
+      "source": "运行 scripts/gen-finance-client.sh from-finance LOCAL_FINANCE d5e35f916dc76cf673c5b2f8005a99770973265b。finance-api 从 handler 和类型紧凑导出 HTTP 契约，保留原有合成示例并加入回测复盘路由和模型。"
     },
     "openapi/finance.option-flow-stream-examples.json": {
       "sha256": "ccaa760e1b7f854a9a612df0053d4660f73592839bb5100241a84b3d77399450",

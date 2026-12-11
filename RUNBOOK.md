@@ -309,6 +309,8 @@ W5 升级时，停下旧 notifier，保留迁移前快照，在共用 PostgreSQL
 
 回测页从 /api/v1/backtests/datasets 读取已审核的历史标的。配置数据后提交 SmaCrossover，并在工作台查看作业状态和历史结果。POST 超时或连接中断后，使用管理员身份和原 Idempotency-Key 请求 GET /api/v1/backtests/by-key。若查到 ID，继续轮询该作业。只有明确返回 404 后才允许带原请求及原键重试。
 
+排查复盘可先查看作业详情，再读取 `/api/v1/backtests/{id}/review` 的可用状态。旧作业或没有成功结果时，该状态会给出原因。复盘日线还需要行情读取权限，客户端按返回原因区分许可限制和缺少日线。合成检查可运行 `cargo test --locked --lib backtest_review`，使用回环 finance 替身。[复盘接口](docs/api.md#回测复盘)
+
 先上线含 F14 的 finance。在切换 Web 前，用 finance 的内部 `GET /api/v1/backtests?visibility=legacy&limit=1` 确认返回 200。新版 finance API 首次打开已有队列或新版 worker 启动时，会在原 SQLite 队列建立 `jobs_legacy_id` 部分索引。大队列应在此步骤完成建索引。若回滚至 F14 之前的 finance，应配套回滚 Web。
 
 提交与恢复返回的作业 ID 可达 `9223372036854775807`。排查时保留原十进制文本。匿名分页沿用最后一个可见作业的 ID。试用过旧分支临时句柄的客户端可从首页或最后已知公开 ID 重新读取。[分页语义](docs/api.md#作业与行情)

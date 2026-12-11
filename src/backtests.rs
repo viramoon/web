@@ -15,6 +15,8 @@ use finance_client::{
 use serde::Deserialize;
 use serde_json::{Map, Value};
 
+pub(crate) mod review;
+
 const DEFAULT_PAGE_LIMIT: u32 = 20;
 const MAX_PAGE_LIMIT: u32 = 100;
 
