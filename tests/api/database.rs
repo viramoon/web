@@ -237,8 +237,18 @@ async fn postgres_integration_migration_upgrades_existing_schema() {
             20261210001000,
             20261212001000,
             20261212001100,
+            20261213000000,
         ]
     );
+    let valid: bool = sqlx::query_scalar(
+        "SELECT indisvalid FROM pg_index
+         WHERE indexrelid = 'app.notification_outbox_suppressed'::regclass
+           AND indrelid = 'app.notification_outbox'::regclass AND indpred IS NOT NULL",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(valid);
     let blog_table_exists: bool =
         sqlx::query_scalar("SELECT to_regclass('blog.posts') IS NOT NULL")
             .fetch_one(&pool)

@@ -43,13 +43,25 @@ const RETIRABLE_SUMMARIES: &str = "
         )
     )";
 
+// Status makes these two sets disjoint. Keep the joins separate so even a
+// large set of retired jobs can use the membership index or a single hash join.
+// A disabled leader may still have eligible members.
 const REQUEUEABLE_ALERTS: &str = "
-    FROM app.notification_outbox member
-    LEFT JOIN app.notification_outbox summary ON summary.id = member.summary_id
+    FROM (
+        SELECT job.id, job.event_id, job.rule_id, job.kind, job.priority, job.available_at, job.defer_reason
+        FROM app.notification_outbox job
+        WHERE job.status = 'suppressed' AND job.suppression_reason IS NULL
+        UNION ALL
+        SELECT item.id, item.event_id, item.rule_id, item.kind, item.priority,
+               greatest(item.available_at, summary.available_at), item.defer_reason
+        FROM app.notification_outbox item
+        JOIN app.notification_outbox summary ON summary.id = item.summary_id
+        WHERE summary.status = 'suppressed' AND item.status = 'summarized'
+          AND item.suppression_reason IS NULL
+    ) member
     JOIN app.alert_events event ON event.id = member.event_id
     JOIN app.notification_rules rule ON rule.id = member.rule_id
-    WHERE (member.status = 'suppressed' OR (member.status = 'summarized' AND summary.status = 'suppressed'))
-      AND member.suppression_reason IS NULL AND rule.enabled AND rule.email_enabled
+    WHERE rule.enabled AND rule.email_enabled
       AND rule.condition = event.condition
       AND NOT EXISTS (SELECT FROM app.notification_outbox retry WHERE retry.replaces_id = member.id)";
 
@@ -69,10 +81,8 @@ struct Pending {
     id: Uuid,
     kind: DeliveryKind,
     condition: Option<Condition>,
-    priority: String,
     attempts: i32,
-    digest_count: Option<i64>,
-    was_deferred: bool,
+    member_count: i64,
     candidate_profile: Option<SmtpProfile>,
     snapshot_id: Option<Uuid>,
     integration_test_id: Option<Uuid>,
@@ -253,60 +263,28 @@ pub(super) async fn claim(
     }
     if delivery_enabled {
         replace_suppressed_summaries(&mut tx, now).await?;
-        apply_delivery_policy(&mut tx, policy, now).await?;
     }
-    apply_hourly_limits(
-        &mut tx,
-        policy,
-        now,
-        delivery_enabled,
-        snapshot_storage_available,
-        paused_candidate,
-    )
-    .await?;
-    // The statement that locks the job also reads the current SMTP route. A
-    // disable or rotation committed during preflight invalidates the prepared transport.
+    let quiet = if delivery_enabled {
+        quiet_until(&mut tx, policy, now).await?
+    } else {
+        None
+    };
+    // Keep the fresh route check, policy decisions and membership in a single
+    // statement. The SMTP call itself still occurs after this transaction.
     let Some(pending) = sqlx::query_as::<_, Pending>(&format!(
-        "WITH smtp AS ({SMTP_ROUTE})
-         SELECT job.id, job.kind, event.condition, job.priority, job.attempts,
-                job.digest_count, job.integration_test_id,
-                (job.defer_reason IS NOT NULL OR
-                    app.notification_silence_overlaps(job.rule_id, job.event_id, job.created_at, $1)
-                ) AS was_deferred,
-                candidate.settings->>'profile' AS candidate_profile, job.smtp_snapshot_id AS snapshot_id
-         FROM app.notification_outbox job
-         CROSS JOIN smtp
-         LEFT JOIN app.alert_events event ON event.id = job.event_id
-         LEFT JOIN app.integration_tests test ON test.id = job.integration_test_id
-         LEFT JOIN app.integration_versions candidate
-           ON candidate.integration_id = test.integration_id AND candidate.version = test.config_version
-         WHERE job.status = 'pending' AND job.available_at <= $1
-           AND NOT app.notification_silence_overlaps(job.rule_id, job.event_id, $1, $1)
-           AND smtp.active_snapshot IS NOT DISTINCT FROM $2 AND smtp.delivery_enabled = $3
-           AND ((job.integration_test_id IS NULL AND smtp.delivery_enabled)
-                OR (test.status = 'pending' AND $4 AND job.id IS DISTINCT FROM $5))
-           AND (job.kind NOT IN ('reminder', 'recovery') OR NOT EXISTS (
-               SELECT FROM app.notification_outbox prior
-               JOIN app.alert_events previous ON previous.id = prior.event_id
-               LEFT JOIN app.notification_outbox summary ON summary.id = prior.summary_id
-               WHERE prior.rule_id = job.rule_id AND prior.kind = 'alert'
-                 AND previous.incident_key = event.incident_key
-                 AND previous.condition = event.condition AND previous.sequence < event.sequence
-                 AND (coalesce(summary.status, prior.status) IN ('pending', 'sending') OR (
-                     (prior.status = 'suppressed' OR (prior.status = 'summarized' AND summary.status = 'suppressed'))
-                     AND prior.suppression_reason IS NULL AND NOT EXISTS (
-                         SELECT FROM app.notification_outbox retry WHERE retry.replaces_id = prior.id
-                     )
-                 ))
-           ))
-         ORDER BY job.priority DESC, job.available_at, job.created_at, job.id
-         LIMIT 1 FOR UPDATE OF job SKIP LOCKED"
+        include_str!("reserve.sql"),
+        smtp_route = SMTP_ROUTE
     ))
     .bind(now)
     .bind(route.active_snapshot)
     .bind(delivery_enabled)
     .bind(snapshot_storage_available)
     .bind(paused_candidate)
+    .bind(quiet)
+    .bind(policy.urgent_bypasses_quiet)
+    .bind(policy.cooldown_seconds)
+    .bind(policy.normal_hourly_limit)
+    .bind(policy.urgent_hourly_limit)
     .fetch_optional(&mut *tx)
     .await?
     else {
@@ -324,10 +302,6 @@ pub(super) async fn claim(
         pending.snapshot_id.map(PreparedSnapshot::ById)
     } else {
         active_snapshot
-    };
-    let count = match pending.digest_count {
-        Some(count) => count,
-        None => summarize(&mut tx, &pending, now).await?,
     };
     let attempt = pending.attempts + 1;
     sqlx::query(
@@ -362,7 +336,7 @@ pub(super) async fn claim(
             id: pending.id,
             kind: pending.kind,
             condition: pending.condition,
-            count: count as u64,
+            count: pending.member_count as u64,
             attempt,
             candidate_profile: pending.candidate_profile,
             snapshot,
@@ -391,7 +365,7 @@ async fn replace_suppressed_summaries(
         "INSERT INTO app.notification_outbox (id, event_id, rule_id, kind, priority,
              created_at, available_at, updated_at, defer_reason, replaces_id)
          SELECT gen_random_uuid(), member.event_id, member.rule_id, member.kind, member.priority,
-                $1, greatest(member.available_at, summary.available_at), $1, member.defer_reason, member.id
+                $1, member.available_at, $1, member.defer_reason, member.id
          {REQUEUEABLE_ALERTS}
          FOR SHARE OF rule SKIP LOCKED
          ON CONFLICT (replaces_id) DO NOTHING"
@@ -399,139 +373,6 @@ async fn replace_suppressed_summaries(
     .bind(now)
     .execute(db)
     .await?;
-    Ok(())
-}
-
-async fn summarize(
-    db: &mut PgConnection,
-    pending: &Pending,
-    now: DateTime<Utc>,
-) -> Result<i64, sqlx::Error> {
-    if pending.kind != DeliveryKind::Alert {
-        return Ok(1);
-    }
-    if pending.attempts == 0 && pending.was_deferred {
-        sqlx::query(
-            "UPDATE app.notification_outbox SET status = 'summarized', summary_id = $1, updated_at = $2
-             WHERE id IN (
-                 SELECT id FROM app.notification_outbox
-                 WHERE id <> $1 AND status = 'pending' AND attempts = 0 AND available_at <= $2
-                   AND priority = $3 AND kind = 'alert'
-                   AND NOT app.notification_silence_overlaps(rule_id, event_id, $2, $2)
-                   AND (defer_reason IS NOT NULL OR
-                       app.notification_silence_overlaps(rule_id, event_id, created_at, $2))
-                 ORDER BY available_at, created_at, id LIMIT 99 FOR UPDATE SKIP LOCKED
-             )",
-        )
-        .bind(pending.id)
-        .bind(now)
-        .bind(&pending.priority)
-        .execute(&mut *db)
-        .await?;
-    }
-    // Once the first attempt is reserved, membership remains fixed through retries.
-    sqlx::query_scalar("SELECT 1 + count(*) FROM app.notification_outbox WHERE summary_id = $1")
-        .bind(pending.id)
-        .fetch_one(db)
-        .await
-}
-
-async fn apply_delivery_policy(
-    db: &mut PgConnection,
-    policy: &NotificationPolicy,
-    now: DateTime<Utc>,
-) -> Result<(), sqlx::Error> {
-    if let Some(until) = quiet_until(db, policy, now).await? {
-        sqlx::query(
-            "WITH deferred AS (
-                 UPDATE app.notification_outbox
-                 SET available_at = $2, updated_at = $1, defer_reason = 'quiet_hours'
-                 WHERE status = 'pending' AND available_at <= $1 AND kind <> 'test'
-                   AND (priority = 'normal' OR NOT $3)
-                 RETURNING id
-             )
-             INSERT INTO app.notification_deferrals (outbox_id, reason, deferred_at, available_at)
-             SELECT id, 'quiet_hours', $1, $2 FROM deferred",
-        )
-        .bind(now)
-        .bind(until)
-        .bind(policy.urgent_bypasses_quiet)
-        .execute(&mut *db)
-        .await?;
-    }
-    sqlx::query(
-        "WITH deadlines AS (
-             SELECT job.id, history.started_at +
-                 coalesce(rule.cooldown_seconds, $2) * interval '1 second' AS until
-             FROM app.notification_outbox job
-             JOIN app.notification_rules rule ON rule.id = job.rule_id
-             CROSS JOIN LATERAL (
-                 SELECT max(coalesce(summary.send_started_at, earlier.send_started_at)) AS started_at
-                 FROM app.notification_outbox earlier
-                 LEFT JOIN app.notification_outbox summary ON summary.id = earlier.summary_id
-                 WHERE earlier.rule_id = rule.id
-             ) history
-             WHERE job.status = 'pending' AND job.attempts = 0 AND job.available_at <= $1
-               AND job.kind IN ('alert', 'reminder')
-         ), deferred AS (
-             UPDATE app.notification_outbox job
-             SET available_at = deadlines.until, updated_at = $1, defer_reason = 'cooldown'
-             FROM deadlines WHERE job.id = deadlines.id AND deadlines.until > $1
-               AND job.status = 'pending'
-             RETURNING job.id, job.available_at
-         )
-         INSERT INTO app.notification_deferrals (outbox_id, reason, deferred_at, available_at)
-         SELECT id, 'cooldown', $1, available_at FROM deferred",
-    )
-    .bind(now)
-    .bind(policy.cooldown_seconds)
-    .execute(&mut *db)
-    .await?;
-
-    Ok(())
-}
-
-async fn apply_hourly_limits(
-    db: &mut PgConnection,
-    policy: &NotificationPolicy,
-    now: DateTime<Utc>,
-    delivery_enabled: bool,
-    snapshot_storage_available: bool,
-    paused_candidate: Option<Uuid>,
-) -> Result<(), sqlx::Error> {
-    for (priority, limit) in [
-        ("normal", policy.normal_hourly_limit),
-        ("urgent", policy.urgent_hourly_limit),
-    ] {
-        // Counting reservations covers crashes, unverifiable SMTP timeouts and
-        // explicit test messages. The lock serializes reservations across replicas.
-        sqlx::query(
-            "WITH deadline AS (
-                 SELECT attempt.started_at + interval '1 hour' AS until
-                 FROM app.notification_attempts attempt
-                 JOIN app.notification_outbox job ON job.id = attempt.outbox_id
-                 WHERE job.priority = $2 AND attempt.started_at > $1::timestamptz - interval '1 hour'
-                 ORDER BY attempt.started_at DESC OFFSET $3 LIMIT 1
-             ), deferred AS (
-                 UPDATE app.notification_outbox job
-                 SET available_at = deadline.until, updated_at = $1, defer_reason = 'rate_limit'
-                 FROM deadline WHERE job.status = 'pending' AND job.available_at <= $1 AND job.priority = $2
-                   AND CASE WHEN job.integration_test_id IS NULL THEN $4
-                            ELSE $5 AND job.id IS DISTINCT FROM $6 END
-                 RETURNING job.id, job.available_at
-             )
-             INSERT INTO app.notification_deferrals (outbox_id, reason, deferred_at, available_at)
-             SELECT id, 'rate_limit', $1, available_at FROM deferred",
-        )
-        .bind(now)
-        .bind(priority)
-        .bind(limit - 1)
-        .bind(delivery_enabled)
-        .bind(snapshot_storage_available)
-        .bind(paused_candidate)
-        .execute(&mut *db)
-        .await?;
-    }
     Ok(())
 }
 

@@ -26,10 +26,10 @@
       "source": "运行 cargo test --lib --locked --offline websocket_。通过随机数字回环端口投递固定 F1 快照和 WAL 位置，验证两种回环 Host 的浏览器会话升级、许可、续接、重置与额度。 另以受控等待、心跳和固定长度的合成游标验证在途退出、退订、分页写入、超长帧和重置。"
     },
     "tests/api/database.rs": {
-      "sha256": "674a11dc06e7af4134206cc5c681fa2341d903c46141899d273249b83a73b522",
+      "sha256": "56fbe4df19e20d3b2d7dd062d99b5ccf1195ba53da0f61c38667dc2ff1f8edc8",
       "generator": "tests/api/postgres.rs",
       "seed": "fixed",
-      "source": "运行 cargo test --test api --locked --offline postgres_integration_migration_upgrades_existing_schema。隔离 PostgreSQL 由版本化 SQL 和固定的 schema 标识构造。 postgres_outage_and_recovery_same_web_process 在同一隔离库验证断连、通知健康记录缺失和恢复。 升级测试还核对博客表和完整迁移台账。"
+      "source": "运行 cargo test --test api --locked --offline postgres_integration_migration_upgrades_existing_schema。隔离 PostgreSQL 由版本化 SQL 和固定的 schema 标识构造。 postgres_outage_and_recovery_same_web_process 在同一隔离库验证断连、通知健康记录缺失和恢复。 升级测试还核对博客表和完整迁移台账。 核对升级后的投递索引迁移。"
     },
     "tests/api/notifications_worker/silence.rs": {
       "sha256": "b9650929108d2ee06d4db3db15962cbebef9ff699488fc08dccbc8514241fcb5",
@@ -120,6 +120,12 @@
       "generator": "tests/test_site_watchdog_notify.py",
       "seed": "fixed",
       "source": "手写的 HTTPS 投递与重试源码。tests/test_site_watchdog_notify.py 使用临时配置及传输替身生成固定状态、合成请求与投递结果。"
+    },
+    "src/notifications/worker/reserve.sql": {
+      "sha256": "6099c5b8568646714e6598ca4ba9aa0b7f1fb4881b669bd9b4977b72b0d45d5f",
+      "generator": "src/notifications/worker/store.rs",
+      "seed": "fixed",
+      "source": "手写的投递领取 SQL 模板，按非默认源码路径登记。store.rs 在编译时包含模板，使用固定 SMTP_ROUTE 生成查询。运行 cargo test --locked --test api notifications_worker，在隔离 PostgreSQL 中用合成事件、固定时钟和模拟邮件通道验证预留与延迟审计。文件中不含实际投递数据。"
     }
   }
 }

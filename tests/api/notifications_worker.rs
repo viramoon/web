@@ -675,6 +675,173 @@ async fn smtp_digest_retry_reports_a_new_outage_with_its_own_digest() {
 }
 
 #[tokio::test]
+async fn an_alert_committed_during_quiet_deferral_waits_for_its_own_policy_check() {
+    let fixture = Fixture::create().await;
+    let mail = FakeSmtp::default();
+    let quiet = at("2026-11-27T15:00:00Z");
+    let morning = at("2026-11-28T00:00:00Z");
+    let rule = fixture.rule(false).await;
+    let first = fixture
+        .queue_event(rule, Uuid::new_v4(), "alert", quiet)
+        .await;
+
+    // Stop the policy statement at its first row lock. Another producer can
+    // still commit an alert whose transaction started before the worker clock.
+    let mut gate = fixture.pool.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM app.notification_outbox WHERE id = $1 FOR UPDATE")
+        .bind(first)
+        .execute(&mut *gate)
+        .await
+        .unwrap();
+    let insert = async {
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if sqlx::query_scalar::<_, bool>(
+                    "SELECT EXISTS (SELECT FROM pg_locks
+                     WHERE NOT granted AND pg_backend_pid() = ANY(pg_blocking_pids(pid)))",
+                )
+                .fetch_one(&mut *gate)
+                .await
+                .unwrap()
+                {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("sender never reached the policy update");
+        let late = fixture
+            .queue_event(rule, Uuid::new_v4(), "alert", later(quiet, 1))
+            .await;
+        gate.commit().await.unwrap();
+        late
+    };
+    let (sent, late) = tokio::join!(fixture.next(&mail, later(quiet, 2)), insert);
+    assert!(!sent);
+    assert!(mail.sent.lock().unwrap().is_empty());
+    assert_eq!(
+        fixture.deferrals(first).await,
+        [("quiet_hours".into(), morning)]
+    );
+    assert!(!fixture.next(&mail, later(quiet, 3)).await);
+    assert_eq!(
+        fixture.deferrals(late).await,
+        [("quiet_hours".into(), morning)]
+    );
+    assert!(fixture.next(&mail, morning).await);
+    assert_eq!(
+        *mail.sent.lock().unwrap(),
+        [(first, Some(MailKind::Digest { count: 2 }))]
+    );
+}
+
+#[tokio::test]
+async fn cooldown_uses_latest_digest_retry_for_each_members_own_rule() {
+    let fixture = Fixture::create().await;
+    let mail = FakeSmtp::with_outcomes([DeliveryOutcome::Transient]);
+    let quiet = at("2026-11-27T15:00:00Z");
+    let morning = at("2026-11-28T00:00:00Z");
+    let first = fixture.rule(false).await;
+    let second = fixture.rule(false).await;
+    let free = fixture.rule(false).await;
+    sqlx::query(
+        "UPDATE app.notification_rules
+         SET cooldown_seconds = CASE WHEN id = $1 THEN 3600 ELSE 0 END
+         WHERE id = $1 OR id = $2",
+    )
+    .bind(second)
+    .bind(free)
+    .execute(&fixture.pool)
+    .await
+    .unwrap();
+    for (offset, rule) in [first, second, free].into_iter().enumerate() {
+        fixture
+            .queue_event(rule, Uuid::new_v4(), "alert", later(quiet, offset as i64))
+            .await;
+    }
+    assert!(!fixture.next(&mail, later(quiet, 3)).await);
+    assert!(fixture.next(&mail, morning).await);
+    let retry = later(morning, 30);
+    assert!(fixture.next(&mail, retry).await);
+    // The successful retry also queues the independent SMTP recovery message.
+    assert!(fixture.next(&mail, retry).await);
+    assert_eq!(
+        mail.sent.lock().unwrap()[2].1,
+        Some(MailKind::TransportRecovered { count: 1 })
+    );
+    let now = later(retry, 1);
+    let leader = fixture
+        .queue_event(first, Uuid::new_v4(), "alert", now)
+        .await;
+    let member = fixture
+        .queue_event(second, Uuid::new_v4(), "alert", now)
+        .await;
+    let immediate = fixture
+        .queue_event(free, Uuid::new_v4(), "alert", now)
+        .await;
+    assert!(fixture.next(&mail, now).await);
+    assert_eq!(
+        fixture.attempts(immediate).await,
+        [AttemptOutcome::Accepted]
+    );
+    assert_eq!(
+        fixture.deferrals(leader).await,
+        [("cooldown".into(), later(retry, 900))]
+    );
+    assert_eq!(
+        fixture.deferrals(member).await,
+        [("cooldown".into(), later(retry, 3600))]
+    );
+    assert!(!fixture.next(&mail, later(retry, 899)).await);
+    assert!(fixture.next(&mail, later(retry, 900)).await);
+    assert!(!fixture.next(&mail, later(retry, 3599)).await);
+    assert!(fixture.next(&mail, later(retry, 3600)).await);
+    assert_eq!(fixture.attempts(member).await, [AttemptOutcome::Accepted]);
+}
+
+#[tokio::test]
+async fn digest_caps_at_one_hundred_and_leaves_overflow_subject_to_cooldown() {
+    let fixture = Fixture::create().await;
+    let mail = FakeSmtp::default();
+    let rule = fixture.rule(false).await;
+    let quiet = at("2026-11-27T15:00:00Z");
+    let morning = at("2026-11-28T00:00:00Z");
+    let mut jobs = Vec::new();
+    for offset in 0..101 {
+        jobs.push(
+            fixture
+                .queue_event(rule, Uuid::new_v4(), "alert", later(quiet, offset))
+                .await,
+        );
+    }
+    assert!(!fixture.next(&mail, later(quiet, 100)).await);
+    assert!(fixture.next(&mail, morning).await);
+    assert_eq!(
+        *mail.sent.lock().unwrap(),
+        [(jobs[0], Some(MailKind::Digest { count: 100 }))]
+    );
+    let members: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT id FROM app.notification_outbox WHERE summary_id = $1 ORDER BY created_at",
+    )
+    .bind(jobs[0])
+    .fetch_all(&fixture.pool)
+    .await
+    .unwrap();
+    assert_eq!(members, jobs[1..100]);
+    assert!(!fixture.next(&mail, morning).await);
+    assert_eq!(
+        fixture.deferrals(jobs[100]).await,
+        [
+            ("quiet_hours".into(), morning),
+            ("cooldown".into(), later(morning, 900))
+        ]
+    );
+    assert!(fixture.next(&mail, later(morning, 900)).await);
+    assert_eq!(mail.sent.lock().unwrap()[1].0, jobs[100]);
+}
+
+#[tokio::test]
 async fn quiet_hours_audit_digest_and_urgent_bypass() {
     let fixture = Fixture::create().await;
     let mail = FakeSmtp::default();
