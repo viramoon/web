@@ -25,44 +25,83 @@ const EXPOSURE_CONDITIONS: [Condition; 3] = [
 const PREMIUM_PAGE_SIZE: u64 = 100;
 const PREMIUM_MAX_PAGES: usize = 8;
 
-pub(super) async fn poll_premiums(
-    state: &AppState,
-    rules: &Rules,
-    watches: &[PremiumWatch],
-    now: DateTime<Utc>,
-) {
-    if !rules.contains_key(&Condition::OptionPremiumSpike) {
-        return;
-    }
-    'contract: for watch in watches {
-        let Some(minimum) = positive(&watch.minimum) else {
-            continue;
-        };
-        let (start, end) = match watch.source {
-            PremiumSource::Observation { lookback_seconds } => {
-                (now - TimeDelta::seconds(i64::from(lookback_seconds)), now)
-            }
-            PremiumSource::Verification { start, end } if end <= now => (start, end),
-            _ => continue,
-        };
-        let mut offset = None;
-        for _ in 0..PREMIUM_MAX_PAGES {
-            let Some(page) = premium_page(state, watch, start, end, offset).await else {
-                break;
+type VerificationWindow = (i32, DateTime<Utc>, DateTime<Utc>);
+
+struct VerificationCursor {
+    verified_at: DateTime<Utc>,
+    offset: u64,
+}
+
+#[derive(Default)]
+pub(super) struct Premiums(HashMap<VerificationWindow, VerificationCursor>);
+
+impl Premiums {
+    pub(super) async fn poll(
+        &mut self,
+        state: &AppState,
+        rules: &Rules,
+        watches: &[PremiumWatch],
+        now: DateTime<Utc>,
+    ) {
+        if !rules.contains_key(&Condition::OptionPremiumSpike) {
+            return;
+        }
+        'contract: for watch in watches {
+            let Some(minimum) = positive(&watch.minimum) else {
+                continue;
             };
-            for sample in page.samples {
-                if sample.premium < minimum || !(start..end).contains(&sample.observed) {
+            let (start, end) = match watch.source {
+                PremiumSource::Observation { lookback_seconds } => {
+                    (now - TimeDelta::seconds(i64::from(lookback_seconds)), now)
+                }
+                PremiumSource::Verification { start, end } if end <= now => (start, end),
+                _ => continue,
+            };
+            // Only fixed verification windows have a stable offset between polls.
+            let window = (watch.con_id, start, end);
+            let mut offset = self.0.get(&window).map(|cursor| cursor.offset);
+            for _ in 0..PREMIUM_MAX_PAGES {
+                let Some(page) = premium_page(state, watch, start, end, offset).await else {
+                    break;
+                };
+                if let Some(cursor) = self.0.get(&window)
+                    && Some(cursor.verified_at) != page.verified_at
+                {
+                    // A replacement report can have different rows before this offset.
+                    self.0.remove(&window);
+                    offset = None;
                     continue;
                 }
-                let mut event = signal(Condition::OptionPremiumSpike, sample.key, now, true);
-                event.window_start = sample.observed;
-                if !emit(state, rules, event).await {
-                    continue 'contract;
+                for sample in page.samples {
+                    if sample.premium < minimum || !(start..end).contains(&sample.observed) {
+                        continue;
+                    }
+                    let mut event = signal(Condition::OptionPremiumSpike, sample.key, now, true);
+                    event.window_start = sample.observed;
+                    if !emit(state, rules, event).await {
+                        continue 'contract;
+                    }
                 }
-            }
-            match page.next_offset {
-                Some(next) if next > offset.unwrap_or(0) => offset = Some(next),
-                _ => break,
+                match page.next_offset {
+                    Some(next) if next > offset.unwrap_or(0) => {
+                        offset = Some(next);
+                        // Advance only after all signals on this page were persisted.
+                        if let Some(verified_at) = page.verified_at {
+                            self.0.insert(
+                                window,
+                                VerificationCursor {
+                                    verified_at,
+                                    offset: next,
+                                },
+                            );
+                        }
+                    }
+                    None => {
+                        self.0.remove(&window);
+                        break;
+                    }
+                    _ => break,
+                }
             }
         }
     }
@@ -75,6 +114,7 @@ struct PremiumSample {
 }
 
 struct PremiumPage {
+    verified_at: Option<DateTime<Utc>>,
     samples: Vec<PremiumSample>,
     next_offset: Option<u64>,
 }
@@ -101,6 +141,8 @@ fn observed_premium(clue: &FlowObservation, con_id: i32) -> Option<PremiumSample
         &observed.to_rfc3339(),
         &clue.generation,
         &clue.rule_version,
+        &observation.evidence.earlier_cumulative_volume.value,
+        &observation.evidence.later_cumulative_volume.value,
     ]);
     Some(PremiumSample {
         key,
@@ -123,7 +165,7 @@ async fn premium_page(
             && timestamp(through) == Some(end)
             && rows <= PREMIUM_PAGE_SIZE as usize
     };
-    let (samples, next_offset) = match watch.source {
+    let (samples, next_offset, verified_at) = match watch.source {
         PremiumSource::Observation { .. } => {
             let page: OptionFlowObservationPage = state
                 .finance
@@ -152,7 +194,7 @@ async fn premium_page(
                 .filter_map(|item| observed_premium(&item.clue, watch.con_id))
                 .filter(|sample| sample.observed <= as_of)
                 .collect();
-            (samples, page.next_offset)
+            (samples, page.next_offset, None)
         }
         PremiumSource::Verification { .. } => {
             let page: OptionFlowVerificationPage = state
@@ -198,10 +240,15 @@ async fn premium_page(
                     })
                 })
                 .collect();
-            (samples, page.next_offset)
+            (
+                samples,
+                page.next_offset,
+                Some(timestamp(&page.verified_at)?),
+            )
         }
     };
     Some(PremiumPage {
+        verified_at,
         samples,
         next_offset,
     })
@@ -433,5 +480,32 @@ mod tests {
         let estimate = observed_premium(&clue, 1).unwrap();
         assert!(estimate.premium > positive("1000000.000000000000000000").unwrap());
         assert!(observed_premium(&clue, 2).is_none());
+    }
+
+    #[test]
+    fn same_time_premium_increments_have_distinct_replayable_keys() {
+        let key = |earlier: &str, later: &str| {
+            let time = "2026-05-01T00:00:00Z";
+            let mut observation = finance_client::models::ObservationEvidenceOneOf::default();
+            let evidence = &mut observation.evidence;
+            evidence.estimated_premium = Some(Some("10".into()));
+            evidence.earlier_cumulative_volume.value = earlier.into();
+            evidence.later_cumulative_volume.value = later.into();
+            evidence.earlier_cumulative_volume.received_at = time.into();
+            evidence.later_cumulative_volume.received_at = time.into();
+            let clue = FlowObservation {
+                con_id: 1,
+                generation: "synthetic-generation".into(),
+                rule_version: "synthetic-rule".into(),
+                observed_at: time.into(),
+                observation: Box::new(ObservationEvidence::ObservationEvidenceOneOf(Box::new(
+                    observation,
+                ))),
+                ..Default::default()
+            };
+            observed_premium(&clue, 1).unwrap().key
+        };
+        assert_ne!(key("10", "11"), key("11", "12"));
+        assert_eq!(key("10", "11"), key("10", "11"));
     }
 }

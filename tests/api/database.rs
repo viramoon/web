@@ -235,6 +235,8 @@ async fn postgres_integration_migration_upgrades_existing_schema() {
             20261210000000,
             20261210000500,
             20261210001000,
+            20261212001000,
+            20261212001100,
         ]
     );
     let blog_table_exists: bool =

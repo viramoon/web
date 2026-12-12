@@ -57,6 +57,7 @@ pub(crate) fn routes() -> Router<AppState> {
 
 pub(crate) enum ApiError {
     Invalid,
+    SingleOccurrenceRequired,
     RevisionRequired,
     TooLarge,
     Missing,
@@ -102,6 +103,11 @@ impl IntoResponse for ApiError {
                 StatusCode::UNPROCESSABLE_ENTITY,
                 "invalid_request",
                 "Invalid notification request",
+            ),
+            Self::SingleOccurrenceRequired => (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "invalid_request",
+                "This condition emits one signal per event. Set min_occurrences to 1",
             ),
             Self::RevisionRequired => (
                 StatusCode::PRECONDITION_REQUIRED,
@@ -283,6 +289,9 @@ pub(crate) async fn put_rule(
         }
         Err(_) => return Err(ApiError::Invalid),
     };
+    if config.single_occurrence_required() && config.min_occurrences != 1 {
+        return Err(ApiError::SingleOccurrenceRequired);
+    }
     let rule = store::put_rule(&s.db, id, revision, config).await?;
     let status = if revision == 0 {
         StatusCode::CREATED

@@ -262,7 +262,8 @@ async fn record(
     let (disposition, kind) = incident.apply(&rule, signal.phase, signal.observed_at)?;
     sqlx::query(
         "UPDATE app.notification_incidents SET last_observed_at = $4, consecutive_count = $5,
-             active = $6, email_open = $7, next_reminder_at = $8
+             active = $6, email_open = $7, next_reminder_at = $8,
+             active_since = CASE WHEN NOT $6 THEN NULL WHEN NOT active THEN $4 ELSE active_since END
          WHERE rule_id = $1 AND condition = $2 AND incident_key = $3",
     )
     .bind(rule_id)

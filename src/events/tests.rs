@@ -15,7 +15,7 @@ use tower::ServiceExt;
 const ORIGIN: &str = "https://events.example.test";
 const SESSION: &str = "/api/v1/admin/session";
 
-fn fixture(finance_address: &str) -> (AppState, HeaderValue, TempDir) {
+pub(super) fn fixture(finance_address: &str) -> (AppState, HeaderValue, TempDir) {
     fixture_with_origin(finance_address, Some(ORIGIN))
 }
 

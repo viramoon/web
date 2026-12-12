@@ -152,20 +152,7 @@ fn convert(row: Candidate, now: DateTime<Utc>) -> Option<MarketEvent> {
         || row
             .ends_at
             .is_some_and(|stop| stop <= row.starts_at || stop > end)
-        || !matches!(
-            row.timezone.as_str(),
-            "UTC"
-                | "America/New_York"
-                | "America/Chicago"
-                | "America/Los_Angeles"
-                | "Europe/London"
-                | "Europe/Paris"
-                | "Europe/Frankfurt"
-                | "Asia/Tokyo"
-                | "Asia/Hong_Kong"
-                | "Asia/Singapore"
-                | "Asia/Shanghai"
-        )
+        || row.timezone.parse::<chrono_tz::Tz>().is_err()
         || row.symbols.len() > 32
         || !row.symbols.iter().all(|item| token(item))
     {

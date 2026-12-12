@@ -80,6 +80,16 @@ fn one_occurrence() -> i32 {
 }
 
 impl RuleConfig {
+    pub(crate) fn single_occurrence_required(&self) -> bool {
+        matches!(
+            self.condition,
+            Condition::BacktestCompleted
+                | Condition::OptionPremiumSpike
+                | Condition::PriceBreakout
+                | Condition::PriceBreakdown
+        )
+    }
+
     pub(crate) fn is_valid(&self) -> bool {
         self.condition != Condition::SmtpUnavailable
             && self
@@ -89,6 +99,7 @@ impl RuleConfig {
                 self.severity == Severity::Urgent && (60..=604_800).contains(&seconds)
             })
             && (1..=100).contains(&self.min_occurrences)
+            && (!self.single_occurrence_required() || self.min_occurrences == 1)
     }
 }
 
@@ -104,6 +115,8 @@ pub struct Rule {
     pub cooldown_seconds: Option<i32>,
     pub reminder_seconds: Option<i32>,
     pub min_occurrences: i32,
+    /// Active manual silence on this rule only. Null when inactive.
+    pub silenced_until: Option<DateTime<Utc>>,
 }
 
 /// A producer assigns an opaque subject UUID and the start of its deduplication window.
@@ -142,6 +155,10 @@ pub struct Alert {
     pub disposition: Disposition,
     pub duplicate_count: i64,
     pub last_duplicate_at: Option<DateTime<Utc>>,
+    /// Whether this event belongs to the currently active incident. Null for observations without an incident.
+    pub incident_active: Option<bool>,
+    /// Active manual silence on this alert only, independent of its rule.
+    pub silenced_until: Option<DateTime<Utc>>,
     #[sqlx(skip)]
     pub deliveries: Vec<Delivery>,
 }

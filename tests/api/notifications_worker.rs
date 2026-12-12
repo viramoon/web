@@ -564,10 +564,17 @@ async fn smtp_timeout_retries_with_same_id_and_outage_recovery_is_audited() {
     assert_eq!(smtp.state, NotificationState::Degraded);
     assert_eq!(smtp.last_outcome, Some(AttemptOutcome::Timeout));
     assert_eq!(smtp.failure_since, Some(start));
+    let admin = RuleEditor::new(&fixture.db, start);
+    let list = admin.get_json("/api/v1/alerts").await;
+    let outage = &list["items"][0];
+    assert_eq!(outage["condition"], "smtp_unavailable");
+    assert_eq!(outage["incident_active"], true);
     assert!(fixture.next(&mail, later(start, 1)).await);
     assert!(!fixture.next(&mail, later(start, 29)).await);
     assert!(fixture.next(&mail, later(start, 30)).await);
     assert_eq!(health(&fixture.db).await.state, NotificationState::Healthy);
+    let path = format!("/api/v1/alerts/{}", outage["id"].as_str().unwrap());
+    assert_eq!(admin.get_json(&path).await["incident_active"], false);
     assert_eq!(
         fixture.attempts(initial).await,
         [AttemptOutcome::Timeout, AttemptOutcome::Accepted]
@@ -1231,4 +1238,50 @@ async fn a_crashed_sender_leaves_one_unknown_attempt_before_retry() {
         [AttemptOutcome::Interrupted, AttemptOutcome::Accepted]
     );
     assert_eq!(fake.sent.lock().unwrap()[0].0, id);
+}
+
+#[tokio::test]
+async fn discrete_rule_thresholds_are_rejected_before_creation() {
+    let fixture = Fixture::create().await;
+    let admin = RuleEditor::new(&fixture.db, Utc::now());
+    for condition in [
+        "backtest_completed",
+        "option_premium_spike",
+        "price_breakout",
+        "price_breakdown",
+    ] {
+        let id = Uuid::new_v4();
+        for (min_occurrences, expected) in [
+            (2, StatusCode::UNPROCESSABLE_ENTITY),
+            (1, StatusCode::CREATED),
+        ] {
+            let request = Request::put(format!("/api/v1/notification-rules/{id}"))
+                .header("Authorization", format!("Bearer {}", admin.token))
+                .header("If-Match", "\"0\"")
+                .header("Content-Type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "condition": condition,
+                        "severity": "important",
+                        "enabled": true,
+                        "email_enabled": true,
+                        "min_occurrences": min_occurrences
+                    })
+                    .to_string(),
+                ))
+                .unwrap();
+            let response = admin.app.clone().oneshot(request).await.unwrap();
+            assert_eq!(response.status(), expected);
+            if min_occurrences == 2 {
+                let body = to_bytes(response.into_body(), 4096).await.unwrap();
+                let error: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                assert!(
+                    error["error"]["message"]
+                        .as_str()
+                        .unwrap()
+                        .contains("min_occurrences")
+                );
+            }
+        }
+    }
 }

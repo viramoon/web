@@ -268,3 +268,130 @@ async fn finance_observations_reuse_alert_outbox_and_remain_idempotent_across_po
     }
     upstream.abort();
 }
+
+#[tokio::test]
+async fn verification_resumes_after_eight_pages_retries_errors_and_restarts_on_revision() {
+    use crate::config::business_alerts::{PremiumSource, PremiumWatch};
+    use finance_client::models::{OptionFlowVerificationPage, VerifiedTrade};
+    use std::sync::Mutex;
+
+    let start = timestamp("2026-05-01T12:00:00Z").unwrap();
+    let end = start + TimeDelta::minutes(1);
+    let now = end + TimeDelta::minutes(5);
+    let round = Arc::new(AtomicUsize::new(0));
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let app = Router::new().route(
+        "/api/v1/options/flow/verification",
+        get({
+            let round = round.clone();
+            let seen = seen.clone();
+            move |Query(params): Query<HashMap<String, String>>| {
+                let round = round.load(Ordering::SeqCst);
+                let offset: u32 = params.get("offset").map_or(0, |s| s.parse().unwrap());
+                seen.lock().unwrap().push(offset);
+                assert_eq!(params["limit"], "100");
+                async move {
+                    let count = match round {
+                        0 => 800,
+                        4 => 1,
+                        _ => 801,
+                    };
+                    let mut page = OptionFlowVerificationPage {
+                        con_id: 42,
+                        start: start.to_rfc3339(),
+                        end: end.to_rfc3339(),
+                        verified_at: (end + TimeDelta::seconds(if round == 4 { 2 } else { 1 }))
+                            .to_rfc3339(),
+                        next_offset: (offset + 100 < count).then_some(u64::from(offset + 100)),
+                        ..Default::default()
+                    };
+                    page.access.source = "ibkr".into();
+                    page.access.product = "opra-history".into();
+                    page.access.display_live = true;
+                    page.access.derive_non_display = !(round == 2 && offset == 800);
+                    page.access.license = "synthetic".into();
+                    for occurrence in (offset + 1..=count).take(100) {
+                        let mut trade = VerifiedTrade::default();
+                        trade.trade.occurrence = occurrence;
+                        trade.trade.row.occurred_at = start.to_rfc3339();
+                        let amount = if occurrence == 801 || round == 4 {
+                            "10"
+                        } else {
+                            "1"
+                        };
+                        trade.premium = Some(Some(amount.into()));
+                        page.trades.push(trade);
+                    }
+                    Json(page)
+                }
+            }
+        }),
+    );
+    let upstream = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let cluster = Cluster::create();
+    let wait = Duration::from_secs(3);
+    let db = Database::new(&cluster.url(), wait, wait).unwrap();
+    db.migrate().await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let config = Settings::load(std::path::Path::new("config"), |key| {
+        (key == "FINANCE_BASE_URL").then(|| url.clone())
+    })
+    .unwrap();
+    let state = AppState {
+        db,
+        finance: Finance::new(&config.finance).unwrap(),
+        config: Arc::new(config),
+        write_access: WriteAccess::load(&dir.path().join("absent"), 1, wait).unwrap(),
+        credential_store: None,
+        started_at: now,
+    };
+    let id = Uuid::new_v4();
+    let condition = Condition::OptionPremiumSpike;
+    store::put_rule(
+        &state.db,
+        id,
+        0,
+        RuleConfig {
+            condition,
+            severity: Severity::Important,
+            enabled: true,
+            email_enabled: false,
+            cooldown_seconds: None,
+            reminder_seconds: None,
+            min_occurrences: 1,
+        },
+    )
+    .await
+    .unwrap();
+    let rules = Rules::from([(condition, vec![id])]);
+    let watches = [PremiumWatch {
+        con_id: 42,
+        minimum: "10".into(),
+        source: PremiumSource::Verification { start, end },
+    }];
+    let mut premiums = options::Premiums::default();
+    let first_eight = &[0, 100, 200, 300, 400, 500, 600, 700][..];
+    for (tick, offsets, expected) in [
+        (0, first_eight, 0), // exactly 800, no continuation
+        (1, first_eight, 0), // 801, requires another tick
+        (2, &[800], 0),      // access denied at the continuation
+        (3, &[800], 1),      // retry and emit the final trade
+        (3, first_eight, 1),
+        (4, &[800, 0], 2), // replacement report contains a single trade
+        (4, &[0], 2),      // replay has no effect
+    ] {
+        round.store(tick, Ordering::SeqCst);
+        premiums.poll(&state, &rules, &watches, now).await;
+        assert_eq!(*seen.lock().unwrap(), offsets, "tick {tick}");
+        seen.lock().unwrap().clear();
+        let alerts = store::list_alerts(&state.db, 10, None, false)
+            .await
+            .unwrap();
+        assert_eq!(alerts.len(), expected);
+        assert!(alerts.iter().all(|alert| alert.duplicate_count == 0));
+    }
+    upstream.abort();
+}

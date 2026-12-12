@@ -72,3 +72,28 @@ async fn failed_and_capped_pulls_keep_last_result_without_dispatching_again() {
     assert_eq!(provider.calls.load(Ordering::Relaxed), 2);
     db.close().await;
 }
+
+#[test]
+fn validates_iana_zones_and_preserves_berlin_winter_and_summer_time() {
+    for (month, hour) in [(1, 10), (7, 11)] {
+        use chrono::Timelike;
+        let now = Utc.with_ymd_and_hms(2026, month, 2, 9, 0, 0).unwrap();
+        let mut response = mock_response(now);
+        let text = &mut response["output"][1]["content"][0]["text"];
+        *text = json!(
+            text.as_str()
+                .unwrap()
+                .replace("America/New_York", "Europe/Berlin")
+        );
+        let events = openai::parse_response(&response, now).unwrap();
+        let zone = events[0].timezone.parse::<chrono_tz::Tz>().unwrap();
+        assert_eq!(events[0].starts_at.with_timezone(&zone).hour(), hour);
+        let text = &mut response["output"][1]["content"][0]["text"];
+        *text = json!(
+            text.as_str()
+                .unwrap()
+                .replace("Europe/Berlin", "Europe/Frankfurt")
+        );
+        assert!(openai::parse_response(&response, now).is_err());
+    }
+}

@@ -10,10 +10,7 @@ use std::{
 };
 
 use chrono::{DateTime, Utc};
-use finance_client::{
-    apis::jobs_api,
-    models::{Job, JobStatus},
-};
+use finance_client::models::{Job, JobStatus};
 use tokio::{
     sync::watch,
     time::{MissedTickBehavior, interval},
@@ -25,7 +22,11 @@ use super::{
     store::record_business_signal,
 };
 pub use crate::config::BusinessAlertConfig;
-use crate::{AppState, config::business_alerts::subject};
+use crate::{
+    AppState,
+    backtests::poll::{self, ACTIVE_JOBS, Observation},
+    config::business_alerts::subject,
+};
 
 const POLL_INTERVAL: Duration = Duration::from_secs(15);
 type Rules = HashMap<Condition, Vec<Uuid>>;
@@ -37,6 +38,7 @@ pub async fn monitor(state: AppState, mut shutdown: watch::Receiver<bool>) {
     let mut jobs = Jobs::default();
     let mut bars = market::Bars::default();
     let mut exposure = options::Exposure::default();
+    let mut premiums = options::Premiums::default();
     loop {
         tokio::select! {
             biased;
@@ -59,7 +61,7 @@ pub async fn monitor(state: AppState, mut shutdown: watch::Receiver<bool>) {
                 tokio::join!(
                     jobs.poll(&state, &by_condition, config.backtests_created_after, now),
                     bars.poll(&state, &by_condition, &config.market, now),
-                    options::poll_premiums(&state, &by_condition, &config.premiums, now),
+                    premiums.poll(&state, &by_condition, &config.premiums, now),
                     exposure.poll(&state, &by_condition, &config.exposure, now),
                 );
             }
@@ -133,52 +135,31 @@ impl Jobs {
         if !rules.contains_key(&Condition::BacktestCompleted) {
             return;
         }
-        for _ in 0..self.active.len().min(8) {
-            let Some(id) = self.active.pop_front() else {
-                break;
+        let (details, discovered) = poll::read::<Job>(
+            &state.finance,
+            self.cursor,
+            self.active.iter().copied(),
+            Duration::from_millis(state.config.server.request_timeout_ms),
+        )
+        .await;
+        for detail in details {
+            let id = self.active.pop_front().expect("checked an active job");
+            let keep = match detail {
+                Observation::Found(job) => !matches!(
+                    check_job(state, rules, &job, cutoff, now).await,
+                    JobCheck::Done
+                ),
+                Observation::Removed => false,
+                Observation::Unavailable => true,
             };
-            let job = state
-                .finance
-                .read(|cfg| async move { jobs_api::detail(&cfg, id).await })
-                .await;
-            match job {
-                Ok(job) if job.id == id => {
-                    if !matches!(
-                        check_job(state, rules, &job, cutoff, now).await,
-                        JobCheck::Done
-                    ) {
-                        self.active.push_back(id);
-                    }
-                }
-                Err(error) if error.status == axum::http::StatusCode::NOT_FOUND => {}
-                _ => self.active.push_back(id),
+            if keep {
+                self.active.push_back(id);
             }
         }
-        let limit = (128 - self.active.len()).min(32) as u32;
-        if limit == 0 {
-            return;
-        }
-        let cursor = self.cursor;
-        let Ok(page) = state
-            .finance
-            .list_backtests(Some(limit), cursor, None, false)
-            .await
-        else {
-            return;
-        };
-        let mut prior = cursor.unwrap_or(0);
-        if page.items.len() > limit as usize
-            || page.items.iter().any(|job| {
-                let invalid = job.id <= prior;
-                prior = job.id;
-                invalid
-            })
-        {
-            return;
-        }
 
-        for job in page.items {
+        for job in discovered {
             match check_job(state, rules, &job, cutoff, now).await {
+                JobCheck::Follow if self.active.len() == ACTIVE_JOBS => break,
                 JobCheck::Follow => self.active.push_back(job.id),
                 JobCheck::Done => {}
                 JobCheck::Retry => return,

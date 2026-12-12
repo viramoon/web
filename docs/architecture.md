@@ -87,7 +87,7 @@ Finance 按路由组维护独立熔断器。行情组处理期权与行情读取
 
 ## 市场日历外部提供方
 
-管理浏览器通过 `GET /api/v1/market/calendar/external` 读取缓存，权限沿用私有行情。接口返回 `events`、本次可用结果的 `fetched_at`、`status` 以及 `budget_exhausted`。浏览器 GET 只读缓存。模型返回的日期和来源会经过格式检查，事件始终标为 `unverified`，保留来源链接和拉取时间。下一次拉取失败或者超过预算时，接口保留上次事件并显示 `stale`。
+管理浏览器通过 `GET /api/v1/market/calendar/external` 读取缓存，权限沿用私有行情。接口返回 `events`、本次可用结果的 `fetched_at`、`status` 以及 `budget_exhausted`。浏览器 GET 只读缓存。模型返回的时区按 IANA 数据库校验，德国使用 `Europe/Berlin`。模型返回的日期和来源会经过格式检查，事件始终标为 `unverified`，保留来源链接和拉取时间。下一次拉取失败或者超过预算时，接口保留上次事件并显示 `stale`。
 
 OpenAI 是第一个可替换的 `EventProvider`，通过 Responses API 的搜索与结构化输出读取公开发布的宏观、公司与加密事件候选。程序生成的交易时段与节假日走规则日历，不由模型推断。工作进程每四小时最多启动一次拉取。提供方缺少运行配置时不拉取，老缓存仍可显示为过期。
 
