@@ -143,7 +143,10 @@ impl Jobs {
                 .await;
             match job {
                 Ok(job) if job.id == id => {
-                    if active_job(&job) || !completed(state, rules, &job, cutoff, now).await {
+                    if !matches!(
+                        check_job(state, rules, &job, cutoff, now).await,
+                        JobCheck::Done
+                    ) {
                         self.active.push_back(id);
                     }
                 }
@@ -175,38 +178,48 @@ impl Jobs {
         }
 
         for job in page.items {
-            let Some(created) = timestamp(&job.created_at) else {
-                return;
-            };
-            if created >= cutoff && created <= now && active_job(&job) {
-                self.active.push_back(job.id);
-            } else if !completed(state, rules, &job, cutoff, now).await {
-                return;
+            match check_job(state, rules, &job, cutoff, now).await {
+                JobCheck::Follow => self.active.push_back(job.id),
+                JobCheck::Done => {}
+                JobCheck::Retry => return,
             }
             self.cursor = Some(job.id);
         }
     }
 }
 
-fn active_job(job: &Job) -> bool {
-    matches!(job.status, JobStatus::Queued | JobStatus::Running)
+enum JobCheck {
+    Follow,
+    Done,
+    Retry,
 }
 
-async fn completed(
+async fn check_job(
     state: &AppState,
     rules: &Rules,
     job: &Job,
     cutoff: DateTime<Utc>,
     now: DateTime<Utc>,
-) -> bool {
+) -> JobCheck {
     let Some(created) = timestamp(&job.created_at) else {
-        return false;
+        return JobCheck::Retry;
     };
-    if job.status != JobStatus::Succeeded || created < cutoff || created > now {
-        return true;
+    if created < cutoff {
+        return JobCheck::Done;
+    }
+    match job.status {
+        JobStatus::Queued | JobStatus::Running => return JobCheck::Follow,
+        // Finance can return a newly completed job created after this poll started.
+        JobStatus::Succeeded if created > now => return JobCheck::Follow,
+        JobStatus::Failed | JobStatus::TimedOut => return JobCheck::Done,
+        JobStatus::Succeeded => {}
     }
     let key = subject(&["backtest", &job.id.to_string()]);
     let mut completion = signal(Condition::BacktestCompleted, key, now, true);
     completion.window_start = created;
-    emit(state, rules, completion).await
+    if emit(state, rules, completion).await {
+        JobCheck::Done
+    } else {
+        JobCheck::Retry
+    }
 }

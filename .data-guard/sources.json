@@ -80,10 +80,10 @@
       "source": "运行 cargo test --locked --offline --lib subscription_demand_errors。共享 F15 替身生成固定错误正文，测试验证状态映射和错误字段脱敏。运行 cargo test --locked --offline --lib finance::tests::w17_，源码用固定的 503 和进程内 I/O 错误验证路由组隔离。"
     },
     "src/notifications/business/tests.rs": {
-      "sha256": "ed1c1f590c75f851db4b62876bf8c68dd41e25515d2cf7271b29729d0389e4f2",
+      "sha256": "7b72811e535b8b0fcc7385f342ce7815f6fbc22b6ab57d35be02d5b596de9ebe",
       "generator": "src/notifications/business/tests/synthetic.rs",
       "seed": "固定合成 UTC、TEST.SYNTH 和十进制边界",
-      "source": "运行 cargo test --locked --lib notifications::business。测试运行时通过固定字面量构造 WAL 收盘柱和作业状态，从随机回环端口读取并写入隔离 PostgreSQL。 行情替身按固定游标投递连续短页，验证告警与补读。"
+      "source": "运行 cargo test --locked --lib notifications::business。测试运行时通过固定字面量构造 WAL 收盘柱和作业状态，从随机回环端口读取并写入隔离 PostgreSQL。行情替身按固定游标投递连续短页。作业列表按 ID 分页，部分作业的创建时间比轮询起点晚 1 毫秒，用于验证完成告警和重启去重。"
     },
     "src/notifications/business/tests/synthetic.rs": {
       "sha256": "320fcbe3e18af379208545193ad43e5670049583bcbe3ac7a1afb0a1d3d1cc15",
