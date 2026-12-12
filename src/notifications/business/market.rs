@@ -1,13 +1,12 @@
+mod continuity;
+
 use std::{
     cmp::Ordering,
     collections::{BTreeMap, HashMap},
 };
 
 use chrono::{DateTime, TimeDelta, Utc};
-use finance_client::{
-    apis::market_read_api,
-    models::{Message, SchemaVersion, WalRecord},
-};
+use finance_client::{apis::market_read_api, models::WalRecord};
 use rust_decimal::Decimal;
 use uuid::Uuid;
 
@@ -40,30 +39,6 @@ struct Bar {
     opened: DateTime<Utc>,
     close: Decimal,
     volume: Decimal,
-}
-
-fn bar(record: &WalRecord, watch: &Watch) -> Option<Bar> {
-    let event = &record.event;
-    if event.schema_version != SchemaVersion::Variant10
-        || event.instrument_id != watch.instrument
-        || event.channel != watch.channel
-    {
-        return None;
-    }
-    let Message::MarketMessageOneOf(message) = event.message.as_ref() else {
-        return None;
-    };
-    let payload = &message.payload;
-    let open_nanos: i64 = parse_u64(&payload.open_ts)?.try_into().ok()?;
-    let volume = Decimal::from_str_exact(&payload.volume).ok()?;
-    if volume < Decimal::ZERO {
-        return None;
-    }
-    Some(Bar {
-        opened: DateTime::from_timestamp_nanos(open_nanos),
-        close: positive(&payload.close)?,
-        volume,
-    })
 }
 
 // Compare scaled, nonnegative 96-bit decimal coefficients exactly. The
@@ -125,11 +100,83 @@ fn evaluate(watch: &Watch, previous: Bar, current: Bar) -> Vec<(Condition, bool)
 #[derive(Default)]
 pub(super) struct Bars(HashMap<Uuid, Progress>);
 
-#[derive(Clone, Default)]
+#[derive(Default)]
 struct Progress {
     position: Option<u64>,
     license: String,
-    previous: Option<Bar>,
+    chain: continuity::Chain,
+}
+
+impl Progress {
+    fn resume(&mut self, durable: u64, license: &str) -> u64 {
+        if let Some(after) = self.position
+            && self.license == license
+            && after <= durable
+            && durable - after <= MAX_PENDING
+        {
+            return after;
+        }
+        self.chain = continuity::Chain::default();
+        self.license = license.to_owned();
+        self.position = None;
+        durable.saturating_sub(PAGE_SIZE)
+    }
+}
+
+struct Product<'a> {
+    source: &'a str,
+    product: &'a str,
+    license: &'a str,
+}
+
+enum Page {
+    Retry,
+    Denied,
+    Ready { end: u64, records: Vec<WalRecord> },
+}
+
+impl Product<'_> {
+    async fn read(&self, state: &AppState, after: u64, durable: u64) -> Page {
+        let through = after.saturating_add(PAGE_SIZE).min(durable);
+        let Ok(page) = state
+            .finance
+            .read_market(|cfg| async move {
+                market_read_api::wal(
+                    &cfg,
+                    self.source,
+                    self.product,
+                    Some(&after.to_string()),
+                    Some(&through.to_string()),
+                    Some(PAGE_SIZE),
+                )
+                .await
+            })
+            .await
+        else {
+            return Page::Retry;
+        };
+        if !permitted(&page.access, self.source, self.product)
+            || !page.access.record_local
+            || page.access.license != self.license
+        {
+            return Page::Denied;
+        }
+        let Some(end) = checked_wal_page_end(&page, after, Some(through), PAGE_SIZE) else {
+            return Page::Retry;
+        };
+        if page.records.iter().any(|row| {
+            row.event.source != self.source
+                || row.event.product != self.product
+                || row.event.license != self.license
+                || !event_version_matches(&row.event)
+        }) {
+            return Page::Retry;
+        }
+        Page::Ready {
+            end,
+            records: page.records,
+        }
+    }
 }
 
 impl Bars {
@@ -140,128 +187,118 @@ impl Bars {
         watches: &[Watch],
         now: DateTime<Utc>,
     ) {
+        let mut products = BTreeMap::new();
         for watch in watches {
             let generic = rules.contains_key(&Condition::MarketAnomaly)
                 && (watch.move_basis_points.is_some() || watch.volume_multiple.is_some());
-            if !generic && !watch.conditions().any(|cond| rules.contains_key(&cond)) {
+            if generic || watch.conditions().any(|cond| rules.contains_key(&cond)) {
+                products
+                    .entry((&watch.source, &watch.product))
+                    .or_insert_with(Vec::new)
+                    .push(watch);
+            }
+        }
+        for ((source, product), watches) in products {
+            let Ok(mark) = state
+                .finance
+                .read_market(|cfg| async move {
+                    market_read_api::watermarks(&cfg, source, product).await
+                })
+                .await
+            else {
+                continue;
+            };
+            if !permitted(&mark.access, source, product) || !mark.access.record_local {
+                for watch in watches {
+                    self.0.remove(&watch.key());
+                }
                 continue;
             }
-            let key = watch.key();
-            let progress = self.0.entry(key).or_default();
-            if let Some(next) = read(state, rules, watch, key, progress.clone(), now).await {
-                *progress = next;
+            let Some(durable) = parse_u64(&mark.watermarks.local_durable) else {
+                continue;
+            };
+            // Progress differs after a short page, a newly enabled rule or
+            // a storage failure. Only identical read windows can share a page.
+            let mut groups = BTreeMap::new();
+            for watch in watches {
+                let key = watch.key();
+                let progress = self.0.entry(key).or_default();
+                let after = progress.resume(durable, &mark.access.license);
+                if after < durable {
+                    groups
+                        .entry(after)
+                        .or_insert_with(Vec::new)
+                        .push((key, watch));
+                }
+            }
+            let product = Product {
+                source,
+                product,
+                license: &mark.access.license,
+            };
+            for (after, group) in groups {
+                let (end, records) = match product.read(state, after, durable).await {
+                    Page::Ready { end, records } => (end, records),
+                    Page::Retry => continue,
+                    Page::Denied => {
+                        for (key, _) in group {
+                            self.0.entry(key).or_default().chain = continuity::Chain::default();
+                        }
+                        continue;
+                    }
+                };
+                for (key, watch) in group {
+                    let progress = self.0.entry(key).or_default();
+                    let mut chain = progress.chain.clone();
+                    let Some(pairs) = chain.pairs(&records, watch, now) else {
+                        continue;
+                    };
+                    if publish(state, rules, watch, key, pairs).await {
+                        progress.position = Some(end);
+                        progress.chain = chain;
+                    }
+                }
             }
         }
     }
 }
 
-async fn read(
+async fn publish(
     state: &AppState,
     rules: &Rules,
     watch: &Watch,
     key: Uuid,
-    mut progress: Progress,
-    now: DateTime<Utc>,
-) -> Option<Progress> {
-    let mark = state
-        .finance
-        .read_market(|cfg| async move {
-            market_read_api::watermarks(&cfg, &watch.source, &watch.product).await
-        })
-        .await
-        .ok()?;
-    if !permitted(&mark.access, &watch.source, &watch.product) || !mark.access.record_local {
-        return Some(Progress::default());
-    }
-    let durable = parse_u64(&mark.watermarks.local_durable)?;
-    let previous_position = progress.position.filter(|&after| {
-        mark.access.license == progress.license
-            && after <= durable
-            && durable - after <= MAX_PENDING
-    });
-    let after = previous_position.unwrap_or_else(|| durable.saturating_sub(PAGE_SIZE));
-    if previous_position.is_none() {
-        progress.previous = None;
-    }
-    progress.license = mark.access.license;
-    if durable == after {
-        return Some(progress);
-    }
-
-    let page_end = after.saturating_add(PAGE_SIZE).min(durable);
-    let page = state
-        .finance
-        .read_market(|cfg| async move {
-            market_read_api::wal(
-                &cfg,
-                &watch.source,
-                &watch.product,
-                Some(&after.to_string()),
-                Some(&page_end.to_string()),
-                Some(PAGE_SIZE),
+    pairs: Vec<(Bar, Bar)>,
+) -> bool {
+    let period = TimeDelta::seconds(i64::from(watch.bar_seconds));
+    for (previous, current) in pairs {
+        let signals = evaluate(watch, previous, current);
+        let anomaly = signals
+            .iter()
+            .filter(|(condition, _)| {
+                matches!(
+                    condition,
+                    Condition::RapidPriceMove | Condition::VolumeSpike
+                )
+            })
+            .map(|(_, active)| *active);
+        let abnormal = generic_anomaly(anomaly, watch);
+        for (condition, active) in signals
+            .into_iter()
+            .chain(abnormal.map(|active| (Condition::MarketAnomaly, active)))
+        {
+            if !emit(
+                state,
+                rules,
+                signal(condition, key, current.opened + period, active),
             )
             .await
-        })
-        .await
-        .ok()?;
-    let end = checked_wal_page_end(&page, after, Some(page_end), PAGE_SIZE)?;
-    if !permitted(&page.access, &watch.source, &watch.product)
-        || !page.access.record_local
-        || page.access.license != progress.license
-        || page.records.iter().any(|row| {
-            row.event.source != watch.source
-                || row.event.product != watch.product
-                || row.event.license != progress.license
-                || !event_version_matches(&row.event)
-        })
-    {
-        return None;
-    }
-
-    let mut samples = BTreeMap::new();
-    for sample in page.records.iter().filter_map(|record| bar(record, watch)) {
-        samples.insert(sample.opened, sample);
-    }
-    let period = TimeDelta::seconds(i64::from(watch.bar_seconds));
-    for (_, current) in samples {
-        let closed = current.opened + period;
-        if closed > now {
-            return None;
-        }
-        if progress
-            .previous
-            .is_some_and(|previous| current.opened <= previous.opened)
-        {
-            continue;
-        }
-        if let Some(previous) = progress.previous
-            && previous.opened + period == current.opened
-            && now - closed <= period * 2
-        {
-            let signals = evaluate(watch, previous, current);
-            let anomaly = signals
-                .iter()
-                .filter(|(condition, _)| {
-                    matches!(
-                        condition,
-                        Condition::RapidPriceMove | Condition::VolumeSpike
-                    )
-                })
-                .map(|(_, active)| *active);
-            let abnormal = generic_anomaly(anomaly, watch);
-            for (condition, active) in signals
-                .into_iter()
-                .chain(abnormal.map(|active| (Condition::MarketAnomaly, active)))
             {
-                if !emit(state, rules, signal(condition, key, closed, active)).await {
-                    return None;
-                }
+                return false;
             }
         }
-        progress.previous = Some(current);
     }
-    progress.position = Some(end);
-    Some(progress)
+    true
 }
 
 fn generic_anomaly(candidates: impl Iterator<Item = bool>, watch: &Watch) -> Option<bool> {
