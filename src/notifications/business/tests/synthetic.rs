@@ -9,10 +9,14 @@ pub(super) fn policy(derive: bool) -> Value {
 
 pub(super) fn wal_row(position: usize, opened: DateTime<Utc>, close: &str, volume: &str) -> Value {
     let time = opened.timestamp_nanos_opt().unwrap().to_string();
+    let closed = (opened + chrono::TimeDelta::minutes(1))
+        .timestamp_nanos_opt()
+        .unwrap()
+        .to_string();
     json!({"position":position.to_string(),"generation":"1","event":{
         "asset_kind":"stock","channel":"bars-1m","cursor":position.to_string(),"epoch":"1",
-        "exchange_ts":time,"first_available_ts":time,"instrument_id":"TEST.SYNTH","license":"synthetic-license",
-        "product":"test","receive_ts":time,"revision":"0","schema_version":"1.0","seq":position.to_string(),
+        "exchange_ts":closed,"first_available_ts":closed,"instrument_id":"TEST.SYNTH","license":"synthetic-license",
+        "product":"test","receive_ts":closed,"revision":"0","schema_version":"1.0","seq":position.to_string(),
         "source":"synthetic","venue":"SYNTH","kind":"bar_closed",
         "payload":{"close":close,"high":close,"low":close,"open":close,"open_ts":time,"volume":volume}
     }})

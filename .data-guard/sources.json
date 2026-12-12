@@ -80,16 +80,16 @@
       "source": "运行 cargo test --locked --offline --lib subscription_demand_errors。共享 F15 替身生成固定错误正文，测试验证状态映射和错误字段脱敏。运行 cargo test --locked --offline --lib finance::tests::w17_，源码用固定的 503 和进程内 I/O 错误验证路由组隔离。"
     },
     "src/notifications/business/tests.rs": {
-      "sha256": "4c9840b0d85801a4539e550f621f91ea648d50f28585d0795d857b9d42b846de",
+      "sha256": "ed21b5a51e4a3278b1bef7b97ff63ca1cdefecf3ed4cd89d7bc2ed1a6d023152",
       "generator": "src/notifications/business/tests/synthetic.rs",
       "seed": "固定合成 UTC、TEST.SYNTH 和十进制边界",
-      "source": "运行 cargo test --locked --lib notifications::business。测试运行时通过固定字面量构造 WAL 收盘柱和作业状态，从随机回环端口读取并写入隔离 PostgreSQL。行情替身按固定游标投递连续短页。作业列表按 ID 分页，部分作业的创建时间比轮询起点晚 1 毫秒，用于验证完成告警和重启去重。 用 800 与 801 笔合成成交、拒绝授权的续页及换版后的短报告验证核验续读、重试和幂等。"
+      "source": "运行 cargo test --locked --lib notifications::business。测试运行时通过固定字面量构造 WAL 收盘柱和作业状态，从随机回环端口读取并写入隔离 PostgreSQL。行情替身按固定游标投递连续短页。作业列表按 ID 分页，部分作业的创建时间比轮询起点晚 1 毫秒，用于验证完成告警和重启去重。 用 800 与 801 笔合成成交、拒绝授权的续页及换版后的短报告验证核验续读、重试和幂等。 引入同产品行情连续性与短页恢复测试。"
     },
     "src/notifications/business/tests/synthetic.rs": {
-      "sha256": "320fcbe3e18af379208545193ad43e5670049583bcbe3ac7a1afb0a1d3d1cc15",
+      "sha256": "4494cc61addc61399272c4d74681af4195fa5b76849551140833c3b61e8d1f05",
       "generator": "src/notifications/business/tests.rs",
       "seed": "固定合成 UTC、TEST.SYNTH 和十进制边界",
-      "source": "运行 cargo test --locked --lib notifications::business。测试运行时通过固定字面量构造 WAL 收盘柱和作业状态，从随机回环端口读取并写入隔离 PostgreSQL。"
+      "source": "运行 cargo test --locked --lib notifications::business。测试运行时通过固定字面量构造 WAL 收盘柱和作业状态，从随机回环端口读取并写入隔离 PostgreSQL。 分钟柱交易所时刻、可用时刻及接收时刻按合成开盘时间加 60 秒生成。"
     },
     "ops/site-watchdog/README.md": {
       "sha256": "d1232497d1e3fe7d0034247d6dd74ce8e3c2a75d4f203ab3c93ae88894c7d403",
@@ -126,6 +126,12 @@
       "generator": "src/notifications/worker/store.rs",
       "seed": "fixed",
       "source": "手写的投递领取 SQL 模板，按非默认源码路径登记。store.rs 在编译时包含模板，使用固定 SMTP_ROUTE 生成查询。运行 cargo test --locked --test api notifications_worker，在隔离 PostgreSQL 中用合成事件、固定时钟和模拟邮件通道验证预留与延迟审计。文件中不含实际投递数据。"
+    },
+    "src/notifications/business/tests/bars.rs": {
+      "sha256": "869ce168229eb67b8a691a5d978dd4af02aabfde22a38b392d068d6902781fe7",
+      "generator": "src/notifications/business/tests/synthetic.rs",
+      "seed": "固定分区、价格、UTC 分钟和重放顺序",
+      "source": "运行 cargo test --locked --lib notifications::business::tests::bars。按测试中定义的代次、时间和位置构造合成 WAL 记录，使用随机回环端口、临时令牌与隔离 PostgreSQL，核对多标的共用读取、分区连续性、撤权后恢复和告警业务键。"
     }
   }
 }

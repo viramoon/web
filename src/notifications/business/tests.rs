@@ -1,3 +1,4 @@
+mod bars;
 mod synthetic;
 
 use super::*;
