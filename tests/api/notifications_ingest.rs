@@ -24,6 +24,63 @@ fn signal(phase: Phase, minute: i64) -> AlertSignal {
 }
 
 #[tokio::test]
+async fn repeated_ingest_reuses_postgres_sessions_and_preserves_idempotency() {
+    let cluster = Cluster::create();
+    let url = cluster.url();
+    let wait = Duration::from_secs(3);
+    let db = Database::new(&url, wait, wait).unwrap();
+    db.migrate().await.unwrap();
+    let pool = sqlx::PgPool::connect(&url).await.unwrap();
+    let rule = Uuid::from_u128(2602);
+    sqlx::query(
+        "INSERT INTO app.notification_rules (id, condition, severity, enabled, email_enabled,
+             reminder_seconds, min_occurrences)
+         VALUES ($1, 'source_unavailable', 'urgent', true, true, 3600, 1)",
+    )
+    .bind(rule)
+    .execute(&pool)
+    .await
+    .unwrap();
+    // Count actual backend sessions, independently of pool bookkeeping and the
+    // cumulative statistics collector's refresh interval.
+    sqlx::raw_sql(
+        "CREATE TABLE writers (pid integer PRIMARY KEY);
+         CREATE FUNCTION note_writer() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN
+             INSERT INTO writers VALUES (pg_backend_pid()) ON CONFLICT DO NOTHING;
+             RETURN NEW;
+         END $$;
+         CREATE TRIGGER note_writer AFTER INSERT OR UPDATE ON app.alert_events
+             FOR EACH ROW EXECUTE FUNCTION note_writer();",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let start = std::time::Instant::now();
+    for minute in 0..100 {
+        let observation = signal(Phase::Triggered, minute);
+        let event = record_signal(&db, rule, observation).await.unwrap();
+        let duplicate = record_signal(&db, rule, observation).await.unwrap();
+        assert!(!event.duplicate && duplicate.duplicate);
+        assert_eq!(event.id, duplicate.id);
+    }
+    let elapsed = start.elapsed();
+    let (writers, events, duplicates, queued): (i64, i64, i64, i64) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM writers), count(*), sum(duplicate_count)::bigint,
+            (SELECT count(*) FROM app.notification_outbox) FROM app.alert_events",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    eprintln!("200 alert writes in {elapsed:?} using {writers} PostgreSQL sessions");
+    assert_eq!((events, duplicates, queued), (100, 100, 2));
+    assert!((1..=5).contains(&writers));
+    db.close().await;
+    pool.close().await;
+}
+
+#[tokio::test]
 async fn postgres_notification_ingest_is_atomic_and_deduplicates_replays() {
     let cluster = Cluster::create();
     let url = cluster.url();

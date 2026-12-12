@@ -1,5 +1,7 @@
 use serde::Serialize;
-use sqlx::{PgPool, Postgres, pool::PoolConnection, postgres::PgPoolOptions};
+use sqlx::{
+    Connection, PgPool, Postgres, Transaction, pool::PoolConnection, postgres::PgPoolOptions,
+};
 use std::time::{Duration, Instant};
 use tokio::{
     sync::watch,
@@ -25,6 +27,33 @@ pub struct Database {
     stall_connections: bool,
 }
 
+/// SQLx can roll back a dropped Transaction, but doesn't yet have a
+/// Transaction to drop while awaiting PostgreSQL's acknowledgement of BEGIN.
+pub(crate) struct TransactionConnection {
+    connection: PoolConnection<Postgres>,
+    beginning: bool,
+}
+
+impl TransactionConnection {
+    pub(crate) async fn begin(&mut self) -> Result<Transaction<'_, Postgres>, sqlx::Error> {
+        if self.beginning {
+            return Err(sqlx::Error::BeginFailed);
+        }
+        self.beginning = true;
+        let transaction = self.connection.begin().await?;
+        self.beginning = false;
+        Ok(transaction)
+    }
+}
+
+impl Drop for TransactionConnection {
+    fn drop(&mut self) {
+        if self.beginning {
+            self.connection.close_on_drop();
+        }
+    }
+}
+
 impl Database {
     /// Parsing config starts no network I/O: liveness is independent of Postgres.
     pub fn new(
@@ -36,6 +65,18 @@ impl Database {
             .max_connections(5)
             .min_connections(0)
             .acquire_timeout(acquire_timeout)
+            .after_release(move |connection, _| {
+                Box::pin(async move {
+                    // A cancelled query can leave a response or a queued rollback.
+                    // Drain it before SQLx's unbounded return-to-pool ping. For an
+                    // idle PgConnection flush is local and sends no extra query.
+                    Ok(!connection.is_in_transaction()
+                        && matches!(
+                            timeout(connect_timeout, connection.flush()).await,
+                            Ok(Ok(()))
+                        ))
+                })
+            })
             .connect_lazy(url)?;
         Ok(Self {
             pool,
@@ -64,18 +105,24 @@ impl Database {
             .map_err(|_| sqlx::Error::PoolTimedOut)?
     }
 
+    pub(crate) async fn transaction_connection(
+        &self,
+    ) -> Result<TransactionConnection, sqlx::Error> {
+        Ok(TransactionConnection {
+            connection: self.connection().await?,
+            beginning: false,
+        })
+    }
+
+    /// Session-level locks must never outlive their owner in the idle pool.
     pub(crate) async fn write_connection(&self) -> Result<PoolConnection<Postgres>, sqlx::Error> {
         let mut connection = self.connection().await?;
-        // A request can be cancelled while BEGIN is still awaiting acknowledgment.
-        // Close this connection on drop so an open transaction cannot reenter the pool.
         connection.close_on_drop();
         Ok(connection)
     }
 
     pub async fn migrate(&self) -> Result<(), sqlx::migrate::MigrateError> {
-        let mut connection = self.connection().await?;
-        // A cancellation or migration error must release all session-level migration locks.
-        connection.close_on_drop();
+        let mut connection = self.write_connection().await?;
         sqlx::migrate!().run_direct(&mut *connection).await
     }
 
@@ -196,3 +243,6 @@ impl Database {
         self.pool.close().await;
     }
 }
+
+#[cfg(test)]
+mod tests;
