@@ -2,16 +2,14 @@
 use super::{EventPayload, EventResetReason};
 use crate::{
     AppState,
+    backtests::poll::{self, ACTIVE_JOBS},
     database::Database,
     notifications::model::{Condition, Disposition, Phase, Severity},
     ops::{BackupUpdate, backup_status},
 };
-use axum::{extract::State, http::StatusCode};
+use axum::extract::State;
 use chrono::{DateTime, Utc};
-use finance_client::{
-    apis::jobs_api,
-    models::{Job, JobStatus},
-};
+use finance_client::models::{Job, JobStatus};
 use futures_util::{
     StreamExt,
     future::join_all,
@@ -23,9 +21,6 @@ use tokio::time::{Instant, timeout, timeout_at};
 use utoipa::ToSchema;
 
 const ALERT_WINDOW: i64 = 32;
-const JOB_PAGE: usize = 32;
-const ACTIVE_JOBS: usize = 64;
-const JOB_CHECKS: usize = 8;
 const OBSERVATION_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, ToSchema)]
@@ -141,54 +136,17 @@ struct Jobs {
     active: VecDeque<JobUpdate>,
 }
 
-enum JobObservation {
-    Found(JobUpdate),
-    Removed,
-    Unavailable,
-}
+type JobObservation = poll::Observation<JobUpdate>;
 
 impl Jobs {
     async fn refresh(&mut self, state: &AppState, timeout: Duration) -> Vec<EventPayload> {
-        let previous: Vec<_> = self.active.iter().take(JOB_CHECKS).copied().collect();
-        let cursor = self.cursor;
-        let discovery_limit = (ACTIVE_JOBS - self.active.len()).min(JOB_PAGE) as u32;
-        let (details, page) = tokio::join!(
-            join_all(previous.into_iter().map(|job| async move {
-                let observed = tokio::time::timeout(
-                    timeout,
-                    state
-                        .finance
-                        .read(|cfg| async move { jobs_api::detail(&cfg, job.id).await }),
-                )
-                .await;
-                match observed {
-                    Ok(Ok(job)) => JobObservation::Found(job.into()),
-                    Ok(Err(fault)) if fault.status == StatusCode::NOT_FOUND => {
-                        JobObservation::Removed
-                    }
-                    _ => JobObservation::Unavailable,
-                }
-            })),
-            async {
-                if discovery_limit == 0 {
-                    return None;
-                }
-                tokio::time::timeout(
-                    timeout,
-                    state
-                        .finance
-                        .list_backtests(Some(discovery_limit), cursor, None, false),
-                )
-                .await
-                .ok()?
-                .ok()
-            },
-        );
-        let discovered = page
-            .into_iter()
-            .flat_map(|page| page.items)
-            .take(discovery_limit as usize)
-            .map(JobUpdate::from);
+        let (details, discovered) = poll::read(
+            &state.finance,
+            self.cursor,
+            self.active.iter().map(|job| job.id),
+            timeout,
+        )
+        .await;
         self.record(details, discovered)
     }
 
@@ -219,6 +177,11 @@ impl Jobs {
             if observed.id <= self.cursor.unwrap_or(0) {
                 continue;
             }
+            if observed.is_active() && self.active.len() == ACTIVE_JOBS {
+                // A completion can be waiting for its turn in the detail queue.
+                // Retain this cursor and rediscover the new active job next tick.
+                break;
+            }
             self.cursor = Some(observed.id);
             events.push(EventPayload::Job { job: observed });
             if observed.is_active() {
@@ -232,7 +195,8 @@ impl Jobs {
 async fn read_alerts(db: &Database) -> Result<Vec<AlertUpdate>, sqlx::Error> {
     let mut connection = db.connection().await?;
     sqlx::query_as(
-        "SELECT id::text AS id, sequence, condition, phase, severity, disposition, observed_at,
+        "SELECT id::text AS id, COALESCE(change_sequence, sequence) AS sequence,
+                condition, phase, severity, disposition, observed_at,
                 acknowledged_at, duplicate_count, last_duplicate_at
          FROM app.alert_events ORDER BY sequence DESC LIMIT $1",
     )

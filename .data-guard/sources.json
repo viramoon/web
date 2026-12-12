@@ -26,13 +26,13 @@
       "source": "运行 cargo test --lib --locked --offline websocket_。通过随机数字回环端口投递固定 F1 快照和 WAL 位置，验证两种回环 Host 的浏览器会话升级、许可、续接、重置与额度。"
     },
     "tests/api/database.rs": {
-      "sha256": "d7cda0f74def1847de9c4f2b45f8640ae8910390194a115a6602a9f560e91fee",
+      "sha256": "674a11dc06e7af4134206cc5c681fa2341d903c46141899d273249b83a73b522",
       "generator": "tests/api/postgres.rs",
       "seed": "fixed",
       "source": "运行 cargo test --test api --locked --offline postgres_integration_migration_upgrades_existing_schema。隔离 PostgreSQL 由版本化 SQL 和固定的 schema 标识构造。 postgres_outage_and_recovery_same_web_process 在同一隔离库验证断连、通知健康记录缺失和恢复。 升级测试还核对博客表和完整迁移台账。"
     },
     "tests/api/notifications_worker/silence.rs": {
-      "sha256": "d2ad0480b84be6c32702fad9b9901f7c9494c0f693e9c157a63c47cd1a2f8e07",
+      "sha256": "b9650929108d2ee06d4db3db15962cbebef9ff699488fc08dccbc8514241fcb5",
       "generator": "tests/api/notifications_worker.rs",
       "seed": "fixed",
       "source": "Run cargo test --locked --test api notifications_worker::silence. The worker test harness builds fixture rows and routes, with generated opaque IDs, fixed synthetic subject IDs, controlled UTC intervals and an in-process SMTP substitute."
@@ -80,10 +80,10 @@
       "source": "运行 cargo test --locked --offline --lib subscription_demand_errors。共享 F15 替身生成固定错误正文，测试验证状态映射和错误字段脱敏。运行 cargo test --locked --offline --lib finance::tests::w17_，源码用固定的 503 和进程内 I/O 错误验证路由组隔离。"
     },
     "src/notifications/business/tests.rs": {
-      "sha256": "7b72811e535b8b0fcc7385f342ce7815f6fbc22b6ab57d35be02d5b596de9ebe",
+      "sha256": "4c9840b0d85801a4539e550f621f91ea648d50f28585d0795d857b9d42b846de",
       "generator": "src/notifications/business/tests/synthetic.rs",
       "seed": "固定合成 UTC、TEST.SYNTH 和十进制边界",
-      "source": "运行 cargo test --locked --lib notifications::business。测试运行时通过固定字面量构造 WAL 收盘柱和作业状态，从随机回环端口读取并写入隔离 PostgreSQL。行情替身按固定游标投递连续短页。作业列表按 ID 分页，部分作业的创建时间比轮询起点晚 1 毫秒，用于验证完成告警和重启去重。"
+      "source": "运行 cargo test --locked --lib notifications::business。测试运行时通过固定字面量构造 WAL 收盘柱和作业状态，从随机回环端口读取并写入隔离 PostgreSQL。行情替身按固定游标投递连续短页。作业列表按 ID 分页，部分作业的创建时间比轮询起点晚 1 毫秒，用于验证完成告警和重启去重。 用 800 与 801 笔合成成交、拒绝授权的续页及换版后的短报告验证核验续读、重试和幂等。"
     },
     "src/notifications/business/tests/synthetic.rs": {
       "sha256": "320fcbe3e18af379208545193ad43e5670049583bcbe3ac7a1afb0a1d3d1cc15",

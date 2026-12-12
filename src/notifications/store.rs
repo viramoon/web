@@ -23,7 +23,8 @@ impl From<sqlx::Error> for StoreError {
 }
 
 const RULE_COLUMNS: &str = "id::text AS id, revision, condition, severity, enabled,
-    email_enabled, cooldown_seconds, reminder_seconds, min_occurrences";
+    email_enabled, cooldown_seconds, reminder_seconds, min_occurrences,
+    app.notification_silenced_until(id, NULL) AS silenced_until";
 
 // Rule edits, manual silences, and reservations must see a consistent delivery policy.
 // This lock ends with the transaction, before the worker contacts SMTP.
@@ -133,7 +134,7 @@ pub(crate) async fn put_rule(
             .execute(&mut *tx)
             .await?;
             sqlx::query(
-                "UPDATE app.notification_incidents SET active = false, email_open = false,
+                "UPDATE app.notification_incidents SET active = false, active_since = NULL, email_open = false,
                      consecutive_count = 0, next_reminder_at = NULL WHERE rule_id = $1",
             )
             .bind(id)
@@ -163,7 +164,20 @@ pub(crate) async fn put_rule(
 
 const ALERT_COLUMNS: &str = "id::text AS id, sequence, rule_id::text AS rule_id, condition,
     severity, phase, observed_at, created_at, acknowledged_at, disposition, duplicate_count,
-    last_duplicate_at";
+    last_duplicate_at,
+    CASE WHEN disposition IN ('ignored', 'observed') THEN NULL
+         WHEN phase = 'recovered' THEN false
+         WHEN condition = 'smtp_unavailable' THEN (
+             SELECT state = 'degraded' AND failure_since = alert_events.observed_at
+             FROM app.notification_health WHERE singleton
+         )
+         ELSE (
+             SELECT i.active AND alert_events.observed_at >= i.active_since
+             FROM app.notification_incidents i
+             WHERE i.rule_id = alert_events.rule_id AND i.condition = alert_events.condition
+               AND i.incident_key = alert_events.incident_key
+         ) END AS incident_active,
+    app.notification_silenced_until(NULL, id) AS silenced_until";
 
 fn delivery_audit(outbox_id: &str, prefix: &str) -> String {
     format!(

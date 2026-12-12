@@ -219,6 +219,8 @@ async fn postgres_alert_silence_is_scoped_and_expires_at_deadline() {
     let expired = admin.get_json(&path).await;
     assert_eq!(expired["active"], false);
     assert!(expired["silence"]["ended_at"].is_null());
+    let alert = admin.get_json(&format!("/api/v1/alerts/{event_id}")).await;
+    assert_eq!(alert.get("silenced_until"), Some(&Value::Null));
     assert_eq!(release(&admin, &path).await, expired);
 }
 
@@ -239,10 +241,26 @@ async fn postgres_overlapping_silences_hold_delivery_until_both_clear() {
     let mail = FakeSmtp::default();
     let rule_path = rule_path(rule);
     let alert_path = alert_path(event_id);
-    set(&admin, &rule_path, later(now, 3600)).await;
-    set(&admin, &alert_path, later(now, 3600)).await;
+    let rule_status = set(&admin, &rule_path, later(now, 7200)).await;
+    let alert_status = set(&admin, &alert_path, later(now, 3600)).await;
+    let rules = admin.get_json("/api/v1/notification-rules").await;
+    let alerts = admin.get_json("/api/v1/alerts").await;
+    assert_eq!(
+        rules["items"][0]["silenced_until"],
+        rule_status["silence"]["until"]
+    );
+    assert_eq!(
+        alerts["items"][0]["silenced_until"],
+        alert_status["silence"]["until"]
+    );
     assert!(!next(&fixture, &mail, Utc::now()).await);
     release(&admin, &alert_path).await;
+    let alert = admin.get_json(&format!("/api/v1/alerts/{event_id}")).await;
+    assert_eq!(alert.get("silenced_until"), Some(&Value::Null));
+    let rule = admin
+        .get_json(&format!("/api/v1/notification-rules/{rule}"))
+        .await;
+    assert_eq!(rule["silenced_until"], rule_status["silence"]["until"]);
     assert!(!next(&fixture, &mail, Utc::now()).await);
     set(&admin, &alert_path, later(now, 3600)).await;
     release(&admin, &rule_path).await;

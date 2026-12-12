@@ -88,6 +88,14 @@ async fn postgres_notification_ingest_is_atomic_and_deduplicates_replays() {
     let reminder = record_signal(&db, rule_id, signal(Phase::Triggered, 60))
         .await
         .unwrap();
+    let started = sqlx::query_scalar::<_, DateTime<Utc>>(
+        "SELECT active_since FROM app.notification_incidents WHERE rule_id = $1",
+    )
+    .bind(rule_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(started, active.observed_at);
     let recovered = record_signal(&db, rule_id, signal(Phase::Recovered, 61))
         .await
         .unwrap();

@@ -203,6 +203,10 @@ finance 可因字节上限提前返回 WAL 页。直读 WAL 时沿实际 `next_a
 
 有订阅者时，Web 按三秒周期并发观察作业、告警和备份。已完成的来源在本轮结束时发布，尚在读取的来源跨周期继续，并保留自己的超时。同一轮的事件依次为作业、告警和备份。
 
+事件流与业务告警共用作业读取逻辑，各自保存进度。每轮发现至多 32 个新作业，并轮流复查至多 8 个待跟踪作业。跟踪上限为 128 个。达到上限后仍读取列表并处理已结束的作业，遇到无法纳入跟踪的新作业时保留游标供下一轮重读。
+
+告警按最近变更取 32 条，覆盖新增、确认与重复次数更新。两轮之间同一告警多次变更时推送最新状态。若有超过 32 条不同告警发生变更，先发送 `alert_window_overrun`，客户端需通过 REST 重取快照。
+
 `GET /stream/market` 对有效的 WebSocket 升级返回 101。无效升级返回 400，身份或 Origin 校验失败返回 401 或 403，16 条连接已满时返回 429，finance 不可达时返回 503 `finance_unavailable`。finance 的就绪端点实际返回 HTTP 503 且正文符合健康检查契约时，web 将其视为可达但未就绪，仍允许客户端尝试订阅。升级完成后用文本帧发送 `subscribe`，选择源、产品、频道和标的，或显式设置 `use_depth_focus`。每条连接可持有一个订阅。八个共享槽位占满时，后续订阅收到 `subscription_quota_exceeded`。退订、断开、重置或授权失效均释放槽位。
 
 数据帧沿用 F10a 的 F1 v1.0 事件格式。web 控制帧使用 `type` 区分 `checkpoint`、`reset`、`error` 和 `unsubscribed`。仅对通过当前展示许可的 WAL 发送数据。重连重新鉴权，提交最后确认的同分区 WAL `after` 游标。缺少可验证的盘口基线时收到 `snapshot_required`，消费者掉队时收到 `consumer_lagged`。重置后清空旧盘口，再建立订阅。连接内的上游、订阅及许可错误通过控制帧报告。
@@ -319,7 +323,9 @@ WS 与 SSE 共享 16 条并发连接及每分钟 120 次建立请求的限额。
 | `POST /api/v1/notification-channels/email/tests` | 空请求，`Idempotency-Key` 为客户端分配的 UUID。202 返回测试记录及 `Location`，同一个键始终引用同一次测试 |
 | `GET /api/v1/notification-channels/email/tests/{testId}` | 200，读取以原 `Idempotency-Key` 为 ID 的测试记录，包括状态与投递尝试。找不到测试返回 404 |
 
-规则字段包括 `condition`、`severity`（`informational`、`important` 或 `urgent`）、`enabled`、`email_enabled`、可空的 `cooldown_seconds` 和 `reminder_seconds`，以及 `min_occurrences`（默认 1，范围 1–100）。规则匹配类型化条件，`smtp_unavailable` 由 notifier 自行记录。当前私有事件入口是 Rust `record_signal`，由 web 生产者传入规则 UUID、类型化条件、阶段、观察时间、窗口起点和不透明主题 UUID。重复窗口在告警 `duplicate_count` 中可追踪，过时观察记为 `ignored`，尚未达到触发阈值的观察记为 `observed`。处于有效事故且已有邮件的紧急规则可在收到后续观察时按提醒间隔再通知。恢复记录独立于确认操作。
+规则字段包括 `condition`、`severity`（`informational`、`important` 或 `urgent`）、`enabled`、`email_enabled`、可空的 `cooldown_seconds` 和 `reminder_seconds`，以及 `min_occurrences`（默认 1，范围 1–100）。`backtest_completed`、`price_breakout`、`price_breakdown` 和 `option_premium_spike` 只接受 1，其他值返回 422 `invalid_request` 并说明单次触发限制。规则匹配类型化条件，`smtp_unavailable` 由 notifier 自行记录。当前私有事件入口是 Rust `record_signal`，由 web 生产者传入规则 UUID、类型化条件、阶段、观察时间、窗口起点和不透明主题 UUID。重复窗口在告警 `duplicate_count` 中可追踪，过时观察记为 `ignored`，尚未达到触发阈值的观察记为 `observed`。处于有效事故且已有邮件的紧急规则可在收到后续观察时按提醒间隔再通知。恢复记录独立于确认操作。
+
+告警列表、详情和确认响应的 `incident_active` 表示该事件是否属于当前仍在持续的事故。Web 按规则、条件、主题和本轮起点判断，SMTP 故障按当前故障起点判断。触发及提醒在本轮有效时为 `true`，恢复记录和已关闭事故的触发记录为 `false`。同一主题再次触发不会重新激活前一轮的记录。`observed`、`ignored` 或缺少可核验的事故状态时为 `null`。确认只更新 `acknowledged_at`，`unacknowledged` 筛选不代表事故仍在持续。
 
 告警投递包含 `pending`、`sending`、`accepted`、`failed`、`summarized` 或 `suppressed` 状态。告警列表、详情和确认响应中的 `deliveries` 使用同一审计结构。
 
@@ -351,7 +357,9 @@ WS 与 SSE 共享 16 条并发连接及每分钟 120 次建立请求的限额。
 | `/api/v1/notification-rules/{id}/silence` | 此规则的全部待投递通知，包括现有队列和静默期间新产生的告警、提醒及恢复通知 |
 | `/api/v1/alerts/{id}/silence` | 此告警 UUID 所关联的投递。其他告警 UUID 各自使用其所属规则和实例的静默状态 |
 
-GET 返回 200，含 `active` 和 `silence`。`silence` 为此目标最近的一条记录，覆盖有效、已解除和已到期状态。没有记录时为 `null`。记录含 `reason`、`started_by`、`started_at`、`until`，以及可空的 `ended_by`、`ended_at` 和 `end_action`。手动结束动作为 `released` 或 `replaced`，自然到期以 `until` 判断。浏览器在告警页可用 `rule_id` 单独查询所属规则的静默，规则和实例任一生效即暂停该告警投递。告警列表、详情、规则和确认沿用已有响应结构。
+GET 返回 200，含 `active` 和 `silence`。`silence` 为此目标最近的一条记录，覆盖有效、已解除和已到期状态。没有记录时为 `null`。记录含 `reason`、`started_by`、`started_at`、`until`，以及可空的 `ended_by`、`ended_at` 和 `end_action`。手动结束动作为 `released` 或 `replaced`，自然到期以 `until` 判断。
+
+规则和告警的列表、详情、规则保存及告警确认响应均包含 `silenced_until`。该字段只表示此目标自身生效中的静默截止时间，未设置、已解除或已到期时为 `null`。规则和实例任一静默生效即暂停该告警投递。列表按页返回这些信息，无需逐项查询。旧版 Web 可能省略该字段，此时可用对应的静默 GET 查询。查看原因、操作者及结束动作时仍使用静默 GET。
 
 PUT 提交含 `until` 与 `reason` 的 JSON。截止时间使用带时区的 RFC 3339，按 PostgreSQL 微秒精度保存，须晚于数据库当前时间。原因去除首尾空白后须为 1–256 个 Unicode 字符，使用单行简短运维说明。PUT 创建或替换此目标的静默，重复提交相同的有效截止时间和原因沿用原记录。DELETE 请求体为空，仅解除此目标当前有效的静默。再次解除已解除或已到期的资源会返回原记录。PUT 和 DELETE 均返回变更后的 200 状态，并在同一事务保留原原因、截止时间和执行操作的管理员身份 `admin`。静默操作独立于规则配置 revision。
 

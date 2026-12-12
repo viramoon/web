@@ -230,6 +230,8 @@ async fn postgres_notification_http_rule_versions_alert_paging_and_idempotent_te
     .await;
     let item = &newest["items"][0];
     assert_eq!(item["disposition"], "pending");
+    assert_eq!(item["incident_active"], true);
+    assert_eq!(item.get("silenced_until"), Some(&Value::Null));
     assert_eq!(item["observed_at"], "2026-11-27T00:01:00Z");
     let delivery = &item["deliveries"][0];
     assert_eq!(delivery["status"], "failed");
@@ -266,6 +268,37 @@ async fn postgres_notification_http_rule_versions_alert_paging_and_idempotent_te
     )
     .await;
     assert_eq!(unacknowledged["items"], oldest["items"]);
+
+    // A recovery closes only its own subject. Retriggering must not reopen prior events.
+    for (phase, elapsed) in [(Phase::Recovered, 120), (Phase::Triggered, 180)] {
+        let when = start + TimeDelta::seconds(elapsed);
+        store::record_signal(
+            &db,
+            rule_id,
+            AlertSignal {
+                condition: Condition::SourceUnavailable,
+                incident_key: Uuid::from_u128(5),
+                window_start: when,
+                observed_at: when,
+                phase,
+            },
+        )
+        .await
+        .unwrap();
+        let (_, detail) = check(client.get(&alert), StatusCode::OK, &token).await;
+        assert_eq!(detail["incident_active"], false);
+        assert_eq!(detail.get("silenced_until"), Some(&Value::Null));
+    }
+    let (_, page) = check(client.get(&alerts), StatusCode::OK, &token).await;
+    assert_eq!(
+        page["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row["incident_active"].as_bool().unwrap())
+            .collect::<Vec<_>>(),
+        [true, false, false, true]
+    );
     db.close().await;
     drop(server);
 }

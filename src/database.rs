@@ -94,8 +94,20 @@ impl Database {
             sqlx::query_scalar(
                 "SELECT to_regclass('app.integration_configs') IS NOT NULL
                     AND to_regclass('app.notification_health') IS NOT NULL
+                    AND to_regclass('app.alert_change_clock') IS NOT NULL
+                    AND EXISTS (
+                        SELECT FROM pg_catalog.pg_trigger
+                        WHERE tgrelid = to_regclass('app.alert_events')
+                          AND tgname = 'stamp_alert_change' AND tgenabled IN ('A', 'O')
+                    )
                     AND to_regclass('app.market_watchlists') IS NOT NULL
                     AND to_regclass('app.notification_silences') IS NOT NULL
+                    AND to_regprocedure('app.notification_silenced_until(uuid,uuid)') IS NOT NULL
+                    AND EXISTS (
+                        SELECT FROM pg_catalog.pg_attribute
+                        WHERE attrelid = to_regclass('app.notification_incidents')
+                          AND attname = 'active_since' AND NOT attisdropped
+                    )
                     AND to_regclass('blog.posts') IS NOT NULL
                     AND (
                         SELECT count(*) FROM pg_catalog.pg_attribute
