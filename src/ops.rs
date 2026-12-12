@@ -1,4 +1,6 @@
 mod backup;
+mod connections;
+pub(crate) use connections::{__path_dependency_health, dependency_health};
 mod publish;
 mod quality;
 
@@ -12,17 +14,22 @@ use chrono::{DateTime, Utc};
 use serde::de::DeserializeOwned;
 use std::{fs::OpenOptions, io::Read, os::unix::fs::OpenOptionsExt, path::Path};
 
+pub(crate) const DEPENDENCIES: &str = "/api/v1/system/dependencies";
 pub(crate) const BACKUP_STATUS: &str = "/api/v1/backup/status";
 pub(crate) const QUALITY_GAPS: &str = "/api/v1/quality/gaps";
 
 pub(crate) fn routes() -> Router<AppState> {
     Router::new()
+        .route(
+            DEPENDENCIES,
+            get(dependency_health).layer(axum::Extension(connections::Cache::default())),
+        )
         .route(BACKUP_STATUS, get(backup_status))
         .route(QUALITY_GAPS, get(quality_gaps))
 }
 
 pub(crate) fn is_private(path: &str) -> bool {
-    matches!(path, BACKUP_STATUS | QUALITY_GAPS)
+    matches!(path, DEPENDENCIES | BACKUP_STATUS | QUALITY_GAPS)
 }
 
 fn read_snapshot<T: DeserializeOwned>(path: &Path, limit: u64) -> Option<(T, DateTime<Utc>)> {

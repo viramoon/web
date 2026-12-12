@@ -8,13 +8,32 @@ use std::{
 #[derive(Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct OpsConfig {
+    #[serde(default)]
+    pub(crate) connections: ConnectionConfig,
     pub(crate) backup_status_file: Option<PathBuf>,
     pub(crate) backup_restore_file: Option<PathBuf>,
     pub(crate) quality_status_file: Option<PathBuf>,
 }
 
 impl OpsConfig {
-    pub(crate) fn overlay(&mut self, get: &impl Fn(&str) -> Option<String>) {
+    pub(crate) fn overlay(
+        &mut self,
+        get: &impl Fn(&str) -> Option<String>,
+    ) -> Result<(), ConfigError> {
+        for (slot, key) in [
+            (&mut self.connections.market_api, "WEB_PROBE_MARKET_API"),
+            (&mut self.connections.broker_api, "WEB_PROBE_BROKER_API"),
+            (&mut self.connections.ibkr, "WEB_PROBE_IBKR"),
+            (&mut self.connections.thetadata, "WEB_PROBE_THETADATA"),
+        ] {
+            if let Some(value) = get(key) {
+                *slot = Some(value);
+            }
+        }
+        if let Some(value) = get("WEB_PROBE_GOOGLE_DRIVE") {
+            self.connections.google_drive =
+                value.parse().map_err(|_| "invalid Drive probe switch")?;
+        }
         for (destination, key) in [
             (&mut self.backup_status_file, "WEB_BACKUP_STATUS_FILE"),
             (&mut self.backup_restore_file, "WEB_BACKUP_RESTORE_FILE"),
@@ -24,9 +43,23 @@ impl OpsConfig {
                 *destination = Some(PathBuf::from(path));
             }
         }
+        Ok(())
     }
 
     pub(crate) fn validate(&self, static_root: &Path) -> Result<(), ConfigError> {
+        for endpoint in [
+            &self.connections.market_api,
+            &self.connections.broker_api,
+            &self.connections.ibkr,
+            &self.connections.thetadata,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if !valid_endpoint(endpoint) {
+                return Err("invalid dependency probe endpoint".into());
+            }
+        }
         if self.backup_restore_file.is_some() && self.backup_status_file.is_none() {
             return Err("backup restore status requires a backup status file".into());
         }
@@ -57,4 +90,38 @@ impl OpsConfig {
         }
         Ok(())
     }
+}
+
+#[derive(Clone, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub(crate) struct ConnectionConfig {
+    pub market_api: Option<String>,
+    pub broker_api: Option<String>,
+    pub ibkr: Option<String>,
+    pub thetadata: Option<String>,
+    pub google_drive: bool,
+}
+
+// Only operators define targets. Plaintext probes may reach loopback services only.
+fn valid_endpoint(value: &str) -> bool {
+    if let Some(address) = value.strip_prefix("tcp://") {
+        return address
+            .parse::<std::net::SocketAddr>()
+            .is_ok_and(|socket| socket.ip().is_loopback() && socket.port() != 0);
+    }
+    let Ok(url) = url::Url::parse(value) else {
+        return false;
+    };
+    let local = match url.host() {
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        _ => false,
+    };
+    url.host().is_some()
+        && (url.scheme() == "https" || (url.scheme() == "http" && local))
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.query().is_none()
+        && url.fragment().is_none()
+        && url.port() != Some(0)
 }
