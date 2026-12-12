@@ -1,8 +1,8 @@
 use super::*;
 use crate::market_preferences::SUBSCRIPTIONS;
 use futures_util::{SinkExt as _, StreamExt as _};
-use std::sync::atomic::{AtomicBool, Ordering};
-use tokio::{net::TcpListener, task::JoinHandle, time::timeout};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use tokio::{net::TcpListener, sync::Notify, task::JoinHandle, time::timeout};
 use tokio_tungstenite::{
     MaybeTlsStream, WebSocketStream, connect_async,
     tungstenite::{Error as SocketError, Message as SocketMessage, client::IntoClientRequest},
@@ -16,12 +16,22 @@ struct Browser {
     csrf: String,
 }
 
+#[derive(Default)]
+struct InitialPage {
+    requests: AtomicUsize,
+    cursor_bytes: AtomicUsize,
+    pause: AtomicBool,
+    started: Notify,
+    release: Notify,
+}
+
 struct Fixture {
     gateway: String,
     client: reqwest::Client,
     bearer: HeaderValue,
     lagging: Arc<AtomicBool>,
     upstream_available: Arc<AtomicBool>,
+    initial: Arc<InitialPage>,
     upstream_task: JoinHandle<()>,
     gateway_task: JoinHandle<()>,
     _directory: tempfile::TempDir,
@@ -38,6 +48,7 @@ impl Fixture {
         let gateway_url = format!("http://{}", gateway.local_addr().unwrap());
         let lagging = Arc::new(AtomicBool::new(false));
         let upstream_available = Arc::new(AtomicBool::new(true));
+        let initial = Arc::new(InitialPage::default());
         let upstream_app = Router::new()
             .route(
                 "/healthz/ready",
@@ -64,14 +75,34 @@ impl Fixture {
                 "/api/v1/market/wal",
                 get({
                     let lagging = lagging.clone();
+                    let initial = initial.clone();
                     move |Query(params): Query<BTreeMap<String, String>>, headers: HeaderMap| {
                         let lagging = lagging.clone();
+                        let initial = initial.clone();
                         async move {
                             assert_private_proxy(&headers);
                             assert_eq!(params["source"], "synthetic");
                             assert_eq!(params["limit"], "64");
                             let mut reply = match params["after"].as_str() {
-                                "0" => page(1, 1, None, vec![snapshot(1, 1, SEQ)]),
+                                "0" => {
+                                    if initial.requests.fetch_add(1, Ordering::SeqCst) == 0
+                                        && initial.pause.load(Ordering::SeqCst)
+                                    {
+                                        initial.started.notify_one();
+                                        initial.release.notified().await;
+                                    }
+                                    let bytes = initial.cursor_bytes.load(Ordering::SeqCst);
+                                    if bytes == 0 {
+                                        page(1, 1, None, vec![snapshot(1, 1, SEQ)])
+                                    } else {
+                                        let mut rows =
+                                            vec![snapshot(1, 1, SEQ), delta(2, 1, SEQ + 1)];
+                                        for row in &mut rows {
+                                            row.event.cursor = "x".repeat(bytes);
+                                        }
+                                        page(2, 2, None, rows)
+                                    }
+                                }
                                 "1" if allow_second_snapshot => {
                                     page(2, 2, None, vec![snapshot(2, 1, SEQ + 1)])
                                 }
@@ -104,7 +135,11 @@ impl Fixture {
         let app = router(fixture.state);
         let upstream_task =
             tokio::spawn(async move { axum::serve(upstream, upstream_app).await.unwrap() });
-        let gateway_task = tokio::spawn(async move { axum::serve(gateway, app).await.unwrap() });
+        let gateway_task = tokio::spawn(async move {
+            axum::serve(crate::http_listener(gateway), app)
+                .await
+                .unwrap()
+        });
         Self {
             gateway: gateway_url,
             client: reqwest::Client::builder()
@@ -115,10 +150,21 @@ impl Fixture {
             bearer: fixture.bearer,
             lagging,
             upstream_available,
+            initial,
             upstream_task,
             gateway_task,
             _directory: fixture._directory,
         }
+    }
+
+    async fn delayed_subscription(&self, browser: &Browser) -> Client {
+        self.initial.pause.store(true, Ordering::SeqCst);
+        let mut client = self.connect(browser).await;
+        command(&mut client, SUBSCRIBE).await;
+        timeout(IO_TIMEOUT, self.initial.started.notified())
+            .await
+            .unwrap();
+        client
     }
 
     async fn login(&self) -> Browser {
@@ -277,6 +323,122 @@ async fn expect_snapshot_and_checkpoint(client: &mut Client, sequence: u64, afte
     let checkpoint = frame(client).await;
     assert_eq!(checkpoint["type"], "checkpoint");
     assert_eq!(checkpoint["after"], after);
+}
+
+#[tokio::test]
+async fn websocket_gateway_disables_nagle_on_each_accepted_socket() {
+    use axum::serve::Listener;
+    let mut gateway = crate::http_listener(TcpListener::bind("127.0.0.1:0").await.unwrap());
+    for _ in 0..2 {
+        let _client = tokio::net::TcpStream::connect(gateway.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (stream, _) = gateway.accept().await;
+        assert!(stream.nodelay().unwrap());
+    }
+}
+
+#[tokio::test]
+async fn websocket_heartbeats_preserve_the_pending_wal_read() {
+    let fixture = Fixture::start(false).await;
+    let browser = fixture.login().await;
+    let mut client = fixture.delayed_subscription(&browser).await;
+    let payload = b"ready".as_slice();
+    client
+        .send(SocketMessage::Pong(payload.into()))
+        .await
+        .unwrap();
+    client
+        .send(SocketMessage::Ping(payload.into()))
+        .await
+        .unwrap();
+    let pong = timeout(IO_TIMEOUT, client.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(pong, SocketMessage::Pong(payload.into()));
+    fixture.initial.release.notify_one();
+    expect_snapshot_and_checkpoint(&mut client, SEQ, "1").await;
+    assert_eq!(fixture.initial.requests.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn websocket_large_page_flushes_in_order_before_its_checkpoint() {
+    let fixture = Fixture::start(false).await;
+    fixture
+        .initial
+        .cursor_bytes
+        .store(150 * 1024, Ordering::SeqCst);
+    let browser = fixture.login().await;
+    let mut client = fixture.connect(&browser).await;
+    command(&mut client, SUBSCRIBE).await;
+    for (kind, sequence) in [("snapshot", SEQ), ("delta", SEQ + 1)] {
+        let event = frame(&mut client).await;
+        assert_eq!(event["kind"], kind);
+        assert_eq!(event["seq"], sequence.to_string());
+        assert_eq!(event["cursor"].as_str().unwrap().len(), 150 * 1024);
+    }
+    let checkpoint = frame(&mut client).await;
+    assert_eq!(checkpoint["type"], "checkpoint");
+    assert_eq!(checkpoint["after"], "2");
+}
+
+#[tokio::test]
+async fn websocket_oversized_frame_resets_before_writing_and_releases_slot() {
+    let fixture = Fixture::start(false).await;
+    fixture
+        .initial
+        .cursor_bytes
+        .store(256 * 1024, Ordering::SeqCst);
+    let browser = fixture.login().await;
+    let mut client = fixture.connect(&browser).await;
+    command(&mut client, SUBSCRIBE).await;
+    let reset = frame(&mut client).await;
+    assert_eq!(reset["type"], "reset");
+    assert_eq!(reset["reason"], "consumer_lagged");
+    fixture.wait_for_quota(&browser, 0).await;
+}
+
+#[tokio::test]
+async fn websocket_unsubscribe_interrupts_pending_read_and_releases_quota() {
+    let fixture = Fixture::start(true).await;
+    let browser = fixture.login().await;
+    let mut client = fixture.delayed_subscription(&browser).await;
+    command(&mut client, r#"{"type":"unsubscribe"}"#).await;
+    assert_eq!(frame(&mut client).await["type"], "unsubscribed");
+    assert_eq!(fixture.quota_active(&browser).await, 0);
+    fixture.initial.release.notify_one();
+    command(&mut client, &SUBSCRIBE.replace('}', ",\"after\":\"1\"}")).await;
+    expect_snapshot_and_checkpoint(&mut client, SEQ + 1, "2").await;
+}
+
+#[tokio::test]
+async fn websocket_revocation_during_pending_read_discards_page() {
+    let fixture = Fixture::start(false).await;
+    let browser = fixture.login().await;
+    let mut client = fixture.delayed_subscription(&browser).await;
+    fixture.logout(&browser).await;
+    fixture.initial.release.notify_one();
+    assert_eq!(frame(&mut client).await["code"], "authorization_revoked");
+    let active_browser = fixture.login().await;
+    fixture.wait_for_quota(&active_browser, 0).await;
+}
+
+#[tokio::test]
+async fn websocket_logout_releases_slot_without_waiting_for_a_stalled_page() {
+    let fixture = Fixture::start(false).await;
+    let browser = fixture.login().await;
+    let mut client = fixture.delayed_subscription(&browser).await;
+    fixture.logout(&browser).await;
+    // Before the finance request deadline, with the reply still withheld.
+    let denied = timeout(Duration::from_secs(2), frame(&mut client))
+        .await
+        .unwrap();
+    assert_eq!(denied["code"], "authorization_revoked");
+    let active_browser = fixture.login().await;
+    fixture.wait_for_quota(&active_browser, 0).await;
+    fixture.initial.release.notify_one();
 }
 
 #[tokio::test]
