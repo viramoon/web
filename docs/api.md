@@ -211,6 +211,10 @@ finance 可因字节上限提前返回 WAL 页。直读 WAL 时沿实际 `next_a
 
 数据帧沿用 F10a 的 F1 v1.0 事件格式。web 控制帧使用 `type` 区分 `checkpoint`、`reset`、`error` 和 `unsubscribed`。仅对通过当前展示许可的 WAL 发送数据。重连重新鉴权，提交最后确认的同分区 WAL `after` 游标。缺少可验证的盘口基线时收到 `snapshot_required`，消费者掉队时收到 `consumer_lagged`。重置后清空旧盘口，再建立订阅。连接内的上游、订阅及许可错误通过控制帧报告。
 
+Ping 和 Pong 不改变订阅或正在读取的 WAL 页。等待上游时每秒复核会话，收到页面及发送各帧前再次检查。退订或更换分区会中断旧请求。一个页面的事件和最后的 `checkpoint` 保持独立帧，按字节分批发送，批次不跨页。连接在收到确认帧之前断开时，客户端仍从上一个已应用的确认位置续接。
+
+单帧超过 256 KiB 减 256 字节的文本预算时，服务在发送该帧前尝试通知 `consumer_lagged` 并关闭连接。写入超过 1 秒、失败或在写入时停服会直接释放连接，避免再次写入时送出残留帧。客户端需处理未收到重置帧就断线的情况。
+
 ## W15 订阅需求转发
 
 管理员调用 `PUT /api/v1/watchlists/{id}` 或 `PUT /api/v1/market/depth-focus` 时，web 用生成客户端调用 finance `PUT /api/v1/market/subscriptions/demand` 的 `allow_partial` 模式。自选继续以 revision 校验后存入 PostgreSQL。每次转发包含已保存自选的去重排序并集与当前焦点请求。finance 独立校验每个自选标的和深度焦点，并可接纳同一次请求中合格的部分。清空最后一组自选时发送空数组，清除焦点时发送 `null`。PUT 沿用管理员鉴权、浏览器同源与 CSRF 校验及 `Cache-Control: no-store`。

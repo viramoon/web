@@ -516,6 +516,20 @@ async fn request_controls(State(s): State<AppState>, mut req: Request, next: Nex
     .await
 }
 
+/// WebSocket upgrades keep the accepted HTTP socket. A small control frame
+/// must not hold the next page until the peer sends a delayed TCP ACK.
+pub fn http_listener(
+    listener: tokio::net::TcpListener,
+) -> impl axum::serve::Listener<Io = tokio::net::TcpStream, Addr = std::net::SocketAddr> {
+    use axum::serve::ListenerExt;
+
+    listener.tap_io(|stream| {
+        if let Err(error) = stream.set_nodelay(true) {
+            tracing::warn!(%error, "could not disable Nagle on accepted HTTP socket");
+        }
+    })
+}
+
 pub fn router(s: AppState) -> Router {
     router_with_market_preferences(
         s,

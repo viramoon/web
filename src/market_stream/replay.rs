@@ -1,3 +1,4 @@
+use super::AUTH_INTERVAL;
 use crate::{
     auth::WriteAccess,
     finance::Finance,
@@ -8,7 +9,7 @@ use axum::http::{HeaderMap, StatusCode};
 use finance_client::models::{Event, MarketWalPage, Message};
 use serde::Serialize;
 use std::{ops::AsyncFnOnce, sync::Arc, time::Duration};
-use tokio::time::{Instant, sleep_until};
+use tokio::time::{Instant, sleep, sleep_until};
 use utoipa::ToSchema;
 
 const PAGE_LIMIT: u64 = 64;
@@ -134,7 +135,18 @@ impl MarketReplay {
         sleep_until(self.next_poll).await;
         authorize(access, headers)?;
         self.next_poll = Instant::now() + POLL_INTERVAL;
-        let result = fetch(&self.partition, self.after, self.through).await;
+        // Keep a single in-flight read across checks, including finance
+        // retries. A revoked session must not wait for the upstream deadline.
+        let result = {
+            let read = fetch(&self.partition, self.after, self.through);
+            tokio::pin!(read);
+            loop {
+                tokio::select! {
+                    result = &mut read => break result,
+                    _ = sleep(AUTH_INTERVAL) => authorize(access, headers)?,
+                }
+            }
+        };
         authorize(access, headers)?;
         let result = result.and_then(|page| self.accept(page));
         if let Err(ReplayError::ResetRequired(reason)) = result {

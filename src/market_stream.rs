@@ -14,6 +14,7 @@ pub use session::{
 };
 
 pub(crate) const MARKET_STREAM: &str = "/api/v1/stream/market";
+const AUTH_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
 
 pub(crate) fn routes() -> Router<AppState> {
     Router::new()

@@ -195,7 +195,7 @@ async fn serve_or_migrate(s: Settings, migrate: bool) -> Result<(), &'static str
     tracing::info!(%address, "listening");
     let app =
         router_with_market_reconciliation(state, rx.clone()).layer(Extension(notification_health));
-    let serving = axum::serve(listener, app)
+    let serving = axum::serve(web::http_listener(listener), app)
         .with_graceful_shutdown(async move {
             let _ = rx.wait_for(|v| *v).await;
         })
