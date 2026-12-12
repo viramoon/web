@@ -3,7 +3,7 @@ use super::super::model::{
 };
 use crate::database::Database;
 use chrono::{DateTime, TimeDelta, Utc};
-use sqlx::{Connection, PgConnection};
+use sqlx::PgConnection;
 use std::fmt;
 use uuid::Uuid;
 
@@ -183,7 +183,7 @@ async fn record(
     signal.observed_at = DateTime::from_timestamp_micros(signal.observed_at.timestamp_micros())
         .ok_or(RecordError::InvalidTime)?;
 
-    let mut connection = db.write_connection().await?;
+    let mut connection = db.transaction_connection().await?;
     let mut tx = connection.begin().await?;
     let rule = sqlx::query_as::<_, RuleConfig>(
         "SELECT * FROM app.notification_rules WHERE id = $1 FOR SHARE",

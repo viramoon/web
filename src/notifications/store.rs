@@ -6,7 +6,7 @@ pub use ingest::{RecordError, record_signal};
 
 use super::model::{Alert, ChannelTest, Delivery, Rule, RuleConfig, SuppressionReason};
 use crate::database::Database;
-use sqlx::{Connection, PgConnection};
+use sqlx::PgConnection;
 use uuid::Uuid;
 
 #[derive(Debug)]
@@ -72,7 +72,7 @@ pub(crate) async fn put_rule(
     if !config.is_valid() {
         return Err(StoreError::Invalid);
     }
-    let mut connection = db.write_connection().await?;
+    let mut connection = db.transaction_connection().await?;
     let mut tx = connection.begin().await?;
     let rule = if revision == 0 {
         sqlx::query_as::<_, Rule>(&format!(
@@ -290,7 +290,7 @@ async fn fetch_test(conn: &mut PgConnection, id: Uuid) -> Result<Option<ChannelT
 }
 
 pub(crate) async fn enqueue_test(db: &Database, id: Uuid) -> Result<ChannelTest, sqlx::Error> {
-    let mut connection = db.write_connection().await?;
+    let mut connection = db.transaction_connection().await?;
     let mut tx = connection.begin().await?;
     sqlx::query(
         "INSERT INTO app.notification_outbox (id, kind, priority, test_key)

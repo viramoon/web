@@ -149,8 +149,7 @@ async fn reserve(
     now: DateTime<Utc>,
     ceiling: i64,
 ) -> Result<Option<Uuid>, sqlx::Error> {
-    use sqlx::Connection as _;
-    let mut connection = db.write_connection().await?;
+    let mut connection = db.transaction_connection().await?;
     let mut transaction = connection.begin().await?;
     sqlx::query(
         "INSERT INTO app.market_calendar_external (singleton) VALUES (TRUE) ON CONFLICT DO NOTHING",

@@ -2,7 +2,7 @@ use super::{StoreError, lock_rule_updates};
 use crate::database::Database;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use sqlx::{Connection, PgConnection};
+use sqlx::PgConnection;
 use utoipa::ToSchema;
 use uuid::Uuid;
 
@@ -141,7 +141,7 @@ pub(crate) async fn change(
     target: Target,
     request: Option<SilenceRequest>,
 ) -> Result<Option<SilenceStatus>, StoreError> {
-    let mut conn = db.write_connection().await?;
+    let mut conn = db.transaction_connection().await?;
     let mut tx = conn.begin().await?;
     // The same transaction lock guards rule edits and all SMTP reservations.
     lock_rule_updates(&mut tx).await?;

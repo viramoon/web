@@ -3,7 +3,9 @@ use crate::{database::Database, delivery_attempt::AttemptOutcome};
 use chrono::{DateTime, Utc};
 use serde::Serialize;
 use serde_json::Value;
-use sqlx::{Connection, FromRow, PgConnection, types::Json};
+#[cfg(test)]
+use sqlx::Connection;
+use sqlx::{FromRow, PgConnection, types::Json};
 use std::future::Future;
 use utoipa::ToSchema;
 use uuid::Uuid;
@@ -236,7 +238,7 @@ pub(crate) async fn create(
     settings: Value,
 ) -> Result<Integration, Error> {
     let id = Uuid::new_v4();
-    let mut connection = db.write_connection().await?;
+    let mut connection = db.transaction_connection().await?;
     let mut tx = connection.begin().await?;
     let inserted = sqlx::query(
         "INSERT INTO app.integration_configs (id, connector) VALUES ($1, $2)
@@ -310,7 +312,7 @@ pub(crate) async fn change(
     revision: i64,
     change: Change,
 ) -> Result<Integration, Error> {
-    let mut connection = db.write_connection().await?;
+    let mut connection = db.transaction_connection().await?;
     let mut tx = connection.begin().await?;
     let current = lock(&mut tx, id, Some(revision)).await?;
     let (settings, credential, state, action) = match change {
@@ -361,7 +363,7 @@ pub(crate) async fn set_credential(
     credential: CredentialRef,
     seal: impl Future<Output = Result<(), Error>>,
 ) -> Result<Integration, Error> {
-    let mut connection = db.write_connection().await?;
+    let mut connection = db.transaction_connection().await?;
     let mut tx = connection.begin().await?;
     let current = lock(&mut tx, id, Some(revision)).await?;
     let version = current.latest_version + 1;
@@ -494,7 +496,7 @@ async fn load_test(connection: &mut PgConnection, test_id: Uuid) -> Result<TestR
 }
 
 pub(crate) async fn begin_test(db: &Database, id: Uuid, revision: i64) -> Result<TestInput, Error> {
-    let mut connection = db.write_connection().await?;
+    let mut connection = db.transaction_connection().await?;
     let mut tx = connection.begin().await?;
     let current = lock(&mut tx, id, Some(revision)).await?;
     if !matches!(current.state, VersionState::Draft | VersionState::Candidate) {
@@ -563,7 +565,7 @@ pub(crate) async fn finish_test(
     test_id: Uuid,
     result: (Outcome, TestEvidence),
 ) -> Result<TestView, Error> {
-    let mut connection = db.write_connection().await?;
+    let mut connection = db.transaction_connection().await?;
     let mut tx = connection.begin().await?;
     let finished = settle_test(&mut tx, id, test_id, result).await?;
     tx.commit().await?;
@@ -642,7 +644,7 @@ pub(crate) async fn activate(
     test_id: Uuid,
     binance_enabled: bool,
 ) -> Result<Integration, Error> {
-    let mut connection = db.write_connection().await?;
+    let mut connection = db.transaction_connection().await?;
     let mut tx = connection.begin().await?;
     let current = lock(&mut tx, id, Some(revision)).await?;
     can_apply(&current.connector, binance_enabled)?;
@@ -698,7 +700,7 @@ pub(crate) async fn rollback(
     prior_version: i64,
     binance_enabled: bool,
 ) -> Result<Integration, Error> {
-    let mut connection = db.write_connection().await?;
+    let mut connection = db.transaction_connection().await?;
     let mut tx = connection.begin().await?;
     let current = lock(&mut tx, id, Some(revision)).await?;
     can_apply(&current.connector, binance_enabled)?;
