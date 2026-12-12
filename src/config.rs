@@ -189,7 +189,7 @@ impl Settings {
                 .map_err(|_| "WEB_BINANCE_PROBES_ENABLED must be true or false")?;
         }
         cfg.local_probes.overlay(&get);
-        cfg.ops.overlay(&get);
+        cfg.ops.overlay(&get)?;
         cfg.calendar_provider = CalendarProviderSettings::load(&get);
         cfg.validate()?;
         Ok(cfg)

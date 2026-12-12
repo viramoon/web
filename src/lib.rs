@@ -301,7 +301,7 @@ fn read_product(path: &str) -> Option<auth::Product> {
         | "/api/v1/integrations/{id}"
         | "/api/v1/integrations/{id}/tests/{testId}"
         | "/api/v1/integration-tests/{id}" => Product::Integrations,
-        ops::BACKUP_STATUS => Product::Integrations,
+        ops::BACKUP_STATUS | ops::DEPENDENCIES => Product::Integrations,
         ops::QUALITY_GAPS => Product::RestrictedMarketData,
         notification_http::RULES
         | notification_http::RULE
@@ -633,6 +633,7 @@ fn with_controls(routes: Router<AppState>, s: AppState) -> Router {
         integrations::activate,
         integrations::rollback,
         ops::backup_status,
+        ops::dependency_health,
         ops::quality_gaps,
         notification_http::list_rules,
         notification_http::get_rule,

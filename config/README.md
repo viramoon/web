@@ -17,6 +17,11 @@
 | WEB_CREDENTIAL_DIR | credentials.directory | 空，与公钥路径成对配置 |
 | WEB_CREDENTIAL_RECIPIENT_PUBLIC_KEY_FILE | credentials.recipient_public_key_file | 空，与密文目录成对配置 |
 | WEB_BINANCE_PROBES_ENABLED | binance_probes_enabled | false |
+| WEB_PROBE_MARKET_API | ops.connections.market_api | 默认访问 finance 的 /api/v1/market/status |
+| WEB_PROBE_BROKER_API | ops.connections.broker_api | 空 |
+| WEB_PROBE_GOOGLE_DRIVE | ops.connections.google_drive | false |
+| WEB_PROBE_IBKR | ops.connections.ibkr | 空 |
+| WEB_PROBE_THETADATA | ops.connections.thetadata | 空 |
 | WEB_BACKUP_STATUS_FILE | ops.backup_status_file | 空 |
 | WEB_BACKUP_RESTORE_FILE | ops.backup_restore_file | 空，需同时配置状态文件 |
 | WEB_QUALITY_STATUS_FILE | ops.quality_status_file | 空 |
@@ -32,3 +37,18 @@ web 自行读取这个 0600 普通文件中的 WEB_ADMIN_TOKEN。文件缺失将
 `web-notifier` 从独立进程环境读取 SMTP 和投递策略，与 web 使用同一 `DATABASE_URL`。配置键、默认值和 SMTP 认证文件要求见[告警与邮件进程](../RUNBOOK.md#告警与邮件进程)。
 
 策略、研究和 Drive 配置位于 `local_probes`，默认未配置。环境覆盖、工具和槽位说明见[本机探测配置](../docs/local-integration-probes.md)。
+
+## 管理员连接检查
+
+对行情和券商分别配置只读的健康接口。HTTPS 地址可指向外部服务，明文 HTTP 和 TCP 限回环 IP。地址不得带用户名、密码、查询参数或片段。TCP 仅填 IP 与端口。不要填写下单、撤单或其它有副作用的路径。Google Drive 开关只允许访问 Google 公布的 Drive v3 API 发现文档，无需凭据。
+
+以下是两套 Gateway 和本机数据终端的部署示例。端口以部署实际监听值为准。只有一个 IBKR 交易端口时可仅配置该端口，避免重复测量。外部行情可以单独设置 `WEB_PROBE_MARKET_API`。
+
+```sh
+export WEB_PROBE_BROKER_API=tcp://127.0.0.1:4002
+export WEB_PROBE_IBKR=tcp://127.0.0.1:4001
+export WEB_PROBE_THETADATA=tcp://127.0.0.1:25503
+export WEB_PROBE_GOOGLE_DRIVE=true
+```
+
+重启 web 后在系统页查看[连接结果](../docs/api.md#外部依赖连接检查)。检查从 web 主机发起。与券商或行情服务分机部署时，回环端口只代表 web 所在主机。可配置受信任的只读 HTTPS 状态接口。

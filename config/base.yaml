@@ -37,6 +37,12 @@ local_probes:
   secondary:
     drive_test_root: null
 ops:
+  connections:
+    market_api: null
+    broker_api: null
+    google_drive: false
+    ibkr: null
+    thetadata: null
   backup_status_file: null
   backup_restore_file: null
   quality_status_file: null

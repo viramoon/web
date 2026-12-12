@@ -321,6 +321,7 @@ fn quality_test_router() -> (tempfile::TempDir, axum::Router, String) {
     write(&quality, quality_fixture());
     let config = Settings::load(Path::new("config"), |name| match name {
         "WEB_QUALITY_STATUS_FILE" => Some(quality.to_str().unwrap().into()),
+        "WEB_PROBE_MARKET_API" => Some("http://127.0.0.1:1/health".into()),
         _ => None,
     })
     .unwrap();
@@ -339,7 +340,7 @@ fn quality_test_router() -> (tempfile::TempDir, axum::Router, String) {
 #[tokio::test]
 async fn ops_routes_require_admin_and_forbid_caching_and_invalid_queries() {
     let (_directory, app, bearer) = quality_test_router();
-    for route in [BACKUP_STATUS, QUALITY_GAPS] {
+    for route in [BACKUP_STATUS, QUALITY_GAPS, DEPENDENCIES] {
         let response = app
             .clone()
             .oneshot(Request::get(route).body(Body::empty()).unwrap())
@@ -505,5 +506,63 @@ async fn quality_gaps_response_matches_exported_watermarks_schema() {
     assert_eq!(
         non_null_branch(&properties["exchange_ts"])["$ref"],
         "#/components/schemas/ExactCount"
+    );
+}
+
+#[tokio::test]
+async fn dependency_route_rejects_user_supplied_targets_even_with_admin_access() {
+    let (_directory, app, bearer) = quality_test_router();
+    let response = app
+        .oneshot(
+            Request::get(format!("{DEPENDENCIES}?url=synthetic-target"))
+                .header(header::AUTHORIZATION, format!("Bearer {bearer}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+    let bytes = to_bytes(response.into_body(), 4096).await.unwrap();
+    assert!(!String::from_utf8_lossy(&bytes).contains("synthetic-target"));
+}
+
+#[tokio::test]
+async fn authenticated_dependency_results_follow_the_private_contract() {
+    let (_directory, app, bearer) = quality_test_router();
+    let response = app
+        .oneshot(
+            Request::get(DEPENDENCIES)
+                .header(header::AUTHORIZATION, format!("Bearer {bearer}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+    let bytes = to_bytes(response.into_body(), 4096).await.unwrap();
+    let body: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(body["checks"].as_array().unwrap().len(), 5);
+    let contract = crate::openapi();
+    let schemas = &contract["components"]["schemas"];
+    let states = referenced_schema(
+        &contract,
+        &schemas["ConnectionCheck"]["properties"]["state"],
+    );
+    for check in body["checks"].as_array().unwrap() {
+        assert_schema_object(&schemas["ConnectionCheck"], check);
+        assert!(states["enum"].as_array().unwrap().contains(&check["state"]));
+    }
+    assert_eq!(body["checks"][0]["dependency"], "market_api");
+    assert_eq!(body["checks"][1]["state"], "unconfigured");
+    assert!(body["checks"][1]["latency_ms"].is_null());
+    assert!(!body.to_string().contains("127.0.0.1"));
+    assert!(
+        body["checked_at"]
+            .as_str()
+            .unwrap()
+            .parse::<DateTime<Utc>>()
+            .is_ok()
     );
 }

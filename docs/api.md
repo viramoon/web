@@ -368,3 +368,11 @@ PUT 提交含 `until` 与 `reason` 的 JSON。截止时间使用带时区的 RFC
 全部静默请求使用管理员鉴权并返回 `Cache-Control: no-store`。Cookie 写请求需匹配的 Origin 和 CSRF token。未知目标返回 404，格式错误、非法期限或 PUT/DELETE 带查询参数返回 422，权限失败返回 401 或 403，超额返回 429。写入遇到 504 时先 GET 同一资源并核对截止时间、原因及结束动作，再决定是否重试。
 
 静默期间照常保存信号、去重结果和 outbox，适用的邮件保持待发送。静默在截止瞬间失效，到期由投递资格实时判断。手动静默覆盖紧急业务邮件，`WEB_NOTIFIER_URGENT_BYPASS_QUIET` 只针对定时静默。独立邮件测试和 SMTP 候选测试继续使用其既有策略。已经领取的尝试按实际结果结算，后续重试重新检查静默。静默结束后可将尚未尝试的积压告警汇总，并继续执行正常的投递策略。
+
+## 外部依赖连接检查
+
+`GET /api/v1/system/dependencies` 限管理员，响应使用 `Cache-Control: no-store`。不接受查询参数。按固定顺序返回 `market_api`、`broker_api`、`google_drive`、`ibkr`、`thetadata`。部署地址只来自[服务端配置](../config/README.md#管理员连接检查)，响应不含地址、原始错误、响应正文和凭据。
+
+`checked_at` 标记这轮检查完成的 UTC 时间。`checks` 中每项含 `dependency`、`method`、`state`、`latency_ms` 和 `http_status`。HTTP 计时到收到响应头，包括新连接所需的解析和握手。TCP 计时到连接建立，随后关闭且不发送业务数据。成功低于 500 毫秒为 `reachable`，达到 500 毫秒为 `slow`。非 2xx 为 `http_error`，保留状态码与耗时。未配置、连接失败、超时分别为 `unconfigured`、`unreachable`、`timeout`，延迟为空。
+
+每次管理员读取时并行检查，10 秒内复用同一轮结果。单项时限为 2 秒和 web 请求时限一半中的较小者。不重试、不跟随重定向、不转发用户凭据。单项故障不阻塞其它结果，也不改变进程就绪或交易状态。网络可达性与行情新鲜度、交易登录、产品权限及 Drive 备份水位分别核对。
