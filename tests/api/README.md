@@ -22,6 +22,8 @@
 
 执行 `cargo test --locked --test api notifications_worker::silence` 验证主动静默。测试现场构造规则、告警和投递，使用相对于数据库测试当天的截止时间、固定的主题 UUID 和进程内 SMTP 替身。覆盖规则静默期间的记录与去重、实例作用范围、时限边界、重叠作用范围、汇总重试、管理员鉴权和静默审计。OpenAPI 路径和权限检查可用 `cargo test --locked --test api openapi_registers_private_silence_operations` 单独运行。
 
+执行 `cargo test --locked --offline --test api notifications_worker::quiet` 验证每日邮件静默。使用固定 UTC 时钟、临时 PostgreSQL 和进程内 SMTP 替身，核对静默开始、结束前一微秒和结束时的领取结果、延迟审计与尝试时间。覆盖纽约、柏林和豪勋爵岛的重复与空缺时刻、凯西站跨午夜回拨、上海跨日窗口、关闭静默及紧急绕过。普通时段另以部署 PostgreSQL 的时区规则计算预期值，覆盖可能随时区数据版本而变化的地区。
+
 W4 的 SMTP 集成测试使用进程内主、备槽位和临时 PostgreSQL 验证候选失败、显式启用与回滚后选用的投递槽位。行情探测使用固定标的、生成的 UUID、测试时钟和随机回环端口，验证只读证据、禁用 Binance 的零请求和超时后只查原测试。备份与采集缺口测试以合成的 T2b 状态及 F3 计数写入临时目录。文件适配和 rclone 合成往返命令见[本机探测文档](../../docs/local-integration-probes.md#本地验证)。
 
 默认 Rust 测试也执行 rclone 本机加密往返，使用 `/usr/bin/rclone` 或由 `WEB_TEST_RCLONE` 指定的绝对路径。完整行情 HTTP 测试核对落库与读回的候选证据，随后显式启用。质量发布测试运行 Web CLI，使用固定种子的 F3 替身发布合成快照，再通过进程内管理员请求验证查询。

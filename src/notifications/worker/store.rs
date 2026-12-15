@@ -386,22 +386,13 @@ async fn quiet_until(
     }
     // Compare instants, not only the displayed wall-clock hour, so a repeated
     // time during a fall-back cannot open and close the quiet interval twice.
-    sqlx::query_scalar(
-        "WITH zone AS (SELECT timezone($1, $2::timestamptz)::date AS day),
-         intervals AS (
-             SELECT timezone($1, start_day + $3::time) AS quiet_start,
-                    timezone($1, (start_day + CASE WHEN $3 > $4 THEN 1 ELSE 0 END) + $4::time) AS quiet_end
-             FROM zone CROSS JOIN LATERAL (VALUES (day - 1), (day)) AS starts(start_day)
-         )
-         SELECT quiet_end FROM intervals WHERE quiet_start <= $2 AND $2 < quiet_end
-         ORDER BY quiet_end DESC LIMIT 1",
-    )
-    .bind(&policy.time_zone)
-    .bind(now)
-    .bind(policy.quiet_start)
-    .bind(policy.quiet_end)
-    .fetch_optional(db)
-    .await
+    sqlx::query_scalar(include_str!("quiet.sql"))
+        .bind(&policy.time_zone)
+        .bind(now)
+        .bind(policy.quiet_start)
+        .bind(policy.quiet_end)
+        .fetch_one(db)
+        .await
 }
 
 /// Persist the capture before sending. The caller holds the sender advisory lock.
