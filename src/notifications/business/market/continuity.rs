@@ -1,12 +1,12 @@
 //! F1 positions belong to one instrument/channel, independently of product WAL positions.
-use super::{Bar, Watch, parse_u64, positive};
+use super::{Bar, Observation, PAGE_SIZE, Watch, parse_u64, positive};
 use chrono::{DateTime, TimeDelta, Utc};
 use finance_client::models::{
     ClosedBar, ConnectionState, Event, MarketMessage, Message, WalRecord,
 };
 use rust_decimal::Decimal;
 use sha2::{Digest, Sha256};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap};
 
 type Position = (u64, u64);
 
@@ -20,6 +20,9 @@ struct Sample {
 pub(super) struct Chain {
     last: Option<(Position, [u8; 32])>,
     previous: Option<Sample>,
+    // Consecutive positions from the baseline up to (excluding) last.
+    // Retain at most one page of digests, even on a feed of only heartbeats.
+    trail: Vec<[u8; 32]>,
 }
 
 // The partition and license are checked before scanning. Only the receipt
@@ -72,19 +75,65 @@ fn bar(event: &Event, row: &ClosedBar, period: TimeDelta) -> Option<Bar> {
 }
 
 impl Chain {
+    fn retained(&self, position: Position) -> Option<[u8; 32]> {
+        if let Some((id, digest)) = self.last
+            && position == id
+        {
+            return Some(digest);
+        }
+        let (epoch, first) = self.previous?.position;
+        if position.0 != epoch {
+            return None;
+        }
+        let offset = usize::try_from(position.1.checked_sub(first)?).ok()?;
+        self.trail.get(offset).copied()
+    }
+
+    fn remember(
+        &mut self,
+        previous: Option<Sample>,
+        last: Option<Position>,
+        seen: &HashMap<Position, &Event>,
+    ) -> Option<()> {
+        if previous.map(|p| p.position) != self.previous.map(|p| p.position) {
+            self.trail.clear();
+        }
+        if let Some(sample) = previous {
+            let (epoch, first) = sample.position;
+            let count = last?.1.checked_sub(first)?.min(PAGE_SIZE);
+            for offset in self.trail.len() as u64..count {
+                let id = (epoch, first + offset);
+                let digest = match seen.get(&id) {
+                    Some(event) => evidence(event)?,
+                    None => self.last.filter(|(position, _)| *position == id)?.1,
+                };
+                self.trail.push(digest);
+            }
+        }
+        if let Some(position) = last
+            && let Some(event) = seen.get(&position)
+        {
+            self.last = Some((position, evidence(event)?));
+        }
+        self.previous = previous;
+        Some(())
+    }
+
     /// Work on a copy. The caller commits this chain with the WAL cursor
     /// only after every resulting signal has been persisted for this watch.
-    pub(super) fn pairs(
+    pub(super) fn observations(
         &mut self,
         records: &[WalRecord],
         watch: &Watch,
         now: DateTime<Utc>,
-    ) -> Option<Vec<(Bar, Bar)>> {
+    ) -> Option<Vec<Observation>> {
         let period = TimeDelta::seconds(i64::from(watch.bar_seconds));
         let mut prior = self.last.map(|(position, _)| position);
+        // Keep the incoming digests intact until late repeats are checked.
+        let mut previous = self.previous;
         let mut seen: HashMap<Position, &Event> = HashMap::new();
-        let mut rejected = HashSet::new();
-        let mut pairs = Vec::new();
+        let mut rejected = BTreeSet::new();
+        let mut candidates = Vec::new();
         for record in records {
             let event = record.event.as_ref();
             if event.instrument_id != watch.instrument || event.channel != watch.channel {
@@ -97,32 +146,30 @@ impl Chain {
                 if position <= last {
                     let known = match seen.get(&position) {
                         Some(other) => Some(evidence(other)?),
-                        None => self
-                            .last
-                            .filter(|(id, _)| *id == position)
-                            .map(|(_, digest)| digest),
+                        None => self.retained(position),
                     };
-                    if let Some(digest) = known {
-                        if evidence(event)? == digest {
-                            continue;
-                        }
-                        rejected.insert(position);
+                    if let Some(digest) = known
+                        && evidence(event)? == digest
+                    {
+                        continue;
                     }
-                    self.previous = None;
+                    // An unverifiable backstep cannot establish continuity.
+                    rejected.insert(position);
+                    previous = None;
                     continue;
                 }
                 if epoch != last.0 || last.1.checked_add(1) != Some(seq) {
-                    self.previous = None;
+                    previous = None;
                 }
             }
             prior = Some(position);
             seen.insert(position, event);
             match event.message.as_ref() {
-                Message::MessageOneOf3(_) | Message::MessageOneOf4(_) => self.previous = None,
+                Message::MessageOneOf3(_) | Message::MessageOneOf4(_) => previous = None,
                 Message::MessageOneOf6(status)
                     if status.payload.state == ConnectionState::Disconnected =>
                 {
-                    self.previous = None;
+                    previous = None;
                 }
                 Message::MessageOneOf2(correction)
                     if matches!(
@@ -135,13 +182,13 @@ impl Chain {
                         parse_u64(&correction.payload.target_seq)?,
                     );
                     rejected.insert(target);
-                    if self.previous.is_some_and(|bar| bar.position == target) {
-                        self.previous = None;
+                    if previous.is_some_and(|bar| bar.position == target) {
+                        previous = None;
                     }
                 }
                 Message::MarketMessageOneOf(message) => {
                     let Some(current) = bar(event, &message.payload, period) else {
-                        self.previous = None;
+                        previous = None;
                         continue;
                     };
                     let closed = current.opened + period;
@@ -152,29 +199,29 @@ impl Chain {
                         position,
                         bar: current,
                     };
-                    if let Some(previous) = self.previous
-                        && previous.bar.opened + period == current.opened
-                        && now - closed <= period * 2
-                    {
-                        pairs.push((previous, sample));
+                    if now - closed <= period * 2 {
+                        let adjacent = previous.filter(|p| p.bar.opened + period == current.opened);
+                        candidates.push((adjacent, sample));
                     }
-                    self.previous = Some(sample);
+                    previous = Some(sample);
                 }
                 _ => {}
             }
         }
-        if let Some(position) = prior
-            && let Some(event) = seen.get(&position)
-        {
-            self.last = Some((position, evidence(event)?));
-        }
-        // A correction or conflicting repeat later in the same page can
-        // invalidate either side of a crossing before it reaches the outbox.
+        self.remember(previous, prior, &seen)?;
+        // A conflicting heartbeat between two bars can hide a disconnect.
+        // Check the entire interval before publishing a baseline or crossing.
         Some(
-            pairs
+            candidates
                 .into_iter()
-                .filter(|(a, b)| !rejected.contains(&a.position) && !rejected.contains(&b.position))
-                .map(|(a, b)| (a.bar, b.bar))
+                .filter(|(a, b)| {
+                    let start = a.map_or(b.position, |s| s.position);
+                    rejected.range(start..=b.position).next().is_none()
+                })
+                .map(|(a, b)| Observation {
+                    previous: a.map(|s| s.bar),
+                    current: b.bar,
+                })
                 .collect(),
         )
     }
