@@ -200,6 +200,14 @@ async fn f10d_preserves_upstream_read_errors() {
 }
 
 #[tokio::test]
+async fn f10d_optional_market_source_keeps_market_products_reachable() {
+    for endpoint in [OBSERVATIONS, VERIFICATION] {
+        let path = format!("{endpoint}?{QUERY}");
+        super::options::check_unconfigured_source(&path, &path).await;
+    }
+}
+
+#[tokio::test]
 async fn f10d_authenticates_and_throttles_all_paths_before_finance() {
     let gateway = Gateway::new("http://127.0.0.1:1".into());
     let paths = [

@@ -242,6 +242,39 @@ async fn f10c_maps_upstream_errors_on_every_read() {
     }
 }
 
+pub(super) async fn check_unconfigured_source(path: &str, upstream: &str) {
+    // Reach the cloudbox failure threshold using one shared gateway.
+    let mut script: Vec<_> = (0..3)
+        .map(|_| Exchange {
+            request: upstream.into(),
+            status: StatusCode::SERVICE_UNAVAILABLE,
+            value: json!({"error": {"code": "market_read_source_unavailable", "message": "Synthetic source absent"}}),
+        })
+        .collect();
+    let products = json!({"as_of": AS_OF, "items": [], "next_offset": null});
+    script.push(Exchange::ok(PRODUCTS.into(), products.clone()));
+    let fixture = Fixture::start(script).await;
+    for _ in 0..3 {
+        let reply = fixture
+            .get_json(path, StatusCode::SERVICE_UNAVAILABLE)
+            .await;
+        assert_eq!(
+            reply,
+            json!({"error": {"code": "finance_unavailable", "message": "Finance is unavailable"}}),
+            "{path}"
+        );
+    }
+    assert_eq!(fixture.get_json(PRODUCTS, StatusCode::OK).await, products);
+    fixture.upstream_expectations_met();
+}
+
+#[tokio::test]
+async fn f10c_optional_market_source_keeps_market_products_reachable() {
+    for (path, upstream) in READS {
+        check_unconfigured_source(path, upstream).await;
+    }
+}
+
 #[tokio::test]
 async fn f10c_display_gate_checks_product_and_license_without_requiring_recording() {
     let mut denied = chain_page();

@@ -54,6 +54,8 @@ GET /api/v1/backtests/sample 使用锁定版本的 finance 客户端转发回测
 
 期权、行情 REST（含状态、WAL 与指标）、行情 WS、期权流的建立与恢复快照，以及订阅需求转发共享行情组熔断器。回测、策略、因子、作业事件源和就绪探测共享研究组熔断器。打开的熔断器只拒绝同组的 finance 请求，错误为 `503 finance_unavailable`。
 
+W8 期权链、敞口、历史、场所深度、券商预算与覆盖，W9 期权流观察与核验，以及 W16 恢复快照可能尚未接入对应读源。若 finance 返回 HTTP 503 且错误正文符合契约，错误码为 `market_read_source_unavailable`，web 仍向客户端返回 `503 finance_unavailable`。此时 web 确认 finance 可达，停止重试并清零行情组连续失败次数。半开试探收到该响应也会关闭熔断器。其他 503、无效错误正文和网络故障沿用原有重试与熔断策略。
+
 `/api/v1/system/status` 的 `finance.circuit` 显示研究组的 `closed`、`open` 或 `half_open`。`/healthz/ready` 的 finance 探测使用研究组且只尝试一次。系统状态中的 `market` 在探测可达后读取行情组。行情组不可用时，`market.state` 为 `unavailable`。仍可读取 web 和数据库状态。
 
 ## 博客

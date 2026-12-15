@@ -135,6 +135,8 @@ migrate 是显式的部署步骤，连接失败会以错误退出。serve 即使
 
 熔断打开后等待对应 profile 的 `circuit_open_ms`，同组的下一次访问会试探，成功后自动恢复。cloudbox 为 3 次连续失败、冷却 10000 ms，stable 为 5 次、冷却 5000 ms。若请求为写操作，超时后先查作业状态，重交时沿用同一幂等键。[接口行为](docs/api.md#finance-路由组熔断)
 
+期权、场所深度或券商预算持续返回 `503 finance_unavailable` 时，可先用 `GET /api/v1/market/status` 核对行情组。若行情状态可读，检查共享行情所有者是否装配了对应读源及展示许可。finance 明确返回 `503 market_read_source_unavailable` 时，web 直接结束该次读取，其他行情请求仍可访问 finance，无需等待冷却。
+
 finance 契约升级时，从同一锁定提交导出 HTTP 和读流快照并生成客户端。W9 使用 F10d 的期权流读取，W15 使用 F15 的订阅需求，W16 使用 F16 的推送和恢复快照，W2b 的公开回测分页依赖 F14。回测继续通过现有 HTTP 接口提交和查询，F13 的回测 worker 由 finance 部署管理。[生成客户端说明](src/finance_client/README.md) · [契约版本](docs/api.md#finance-契约版本)
 
 策略版本、因子快照和幂等队列由 finance 管理。W2b 复用 web 现有配置、数据库、监听端口和进程。

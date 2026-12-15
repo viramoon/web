@@ -13,8 +13,7 @@ use finance_client::{
         Error,
         configuration::Configuration,
         default_api::{self, ReadyError},
-        jobs_api, market_options_demand_api,
-        option_flow_stream_api::{self, SnapshotError},
+        jobs_api, market_options_demand_api, option_flow_stream_api,
     },
     models,
 };
@@ -335,6 +334,21 @@ impl Finance {
         .await
     }
 
+    /// An explicitly unconfigured option source is a valid response from finance.
+    /// Keep the browser's 503 outside the retry loop and the circuit accounting.
+    pub(crate) async fn read_optional_market<T, E, F, Fut>(&self, call: F) -> Result<T, Fault>
+    where
+        F: Fn(Arc<Configuration>) -> Fut,
+        Fut: Future<Output = Result<T, Error<E>>>,
+    {
+        self.read_market(|cfg| {
+            let request = call(cfg);
+            async move { classify_optional_market_read(request.await) }
+        })
+        .await?
+        .ok_or_else(Fault::unavailable)
+    }
+
     pub(crate) async fn get_subscription_demand(
         &self,
     ) -> Result<models::SubscriptionDemandStatus, Fault> {
@@ -399,17 +413,11 @@ impl Finance {
         start: String,
         end: String,
     ) -> Result<Box<RawValue>, Fault> {
-        let snapshot = self
-            .read_market(|cfg| {
-                let (start, end) = (start.clone(), end.clone());
-                async move {
-                    classify_option_flow_snapshot(
-                        option_flow_stream_api::snapshot(&cfg, con_id, start, end).await,
-                    )
-                }
-            })
-            .await?;
-        snapshot.ok_or_else(Fault::unavailable)
+        self.read_optional_market(|cfg| {
+            let (start, end) = (start.clone(), end.clone());
+            async move { option_flow_stream_api::snapshot(&cfg, con_id, start, end).await }
+        })
+        .await
     }
 
     pub async fn write<T, E, F, Fut>(&self, call: F) -> Result<T, Fault>
@@ -529,15 +537,25 @@ fn classify_readiness(
     }
 }
 
-fn classify_option_flow_snapshot<T>(
-    response: Result<T, Error<SnapshotError>>,
-) -> Result<Option<T>, Error<SnapshotError>> {
+fn source_unavailable(content: &str) -> bool {
+    // The generated model validates required fields, field types and duplicates.
+    // Serde also accepts positional arrays for structs. Only a matching code
+    // needs a second check of the JSON object shapes, including optional location.
+    serde_json::from_str::<models::ErrorBody>(content)
+        .is_ok_and(|body| body.error.code == "market_read_source_unavailable")
+        && serde_json::from_str::<serde_json::Value>(content).is_ok_and(|body| {
+            let error = &body["error"];
+            error.is_object() && (error["location"].is_null() || error["location"].is_object())
+        })
+}
+
+fn classify_optional_market_read<T, E>(
+    response: Result<T, Error<E>>,
+) -> Result<Option<T>, Error<E>> {
     match response {
-        // A healthy finance instance may not have an F16 publisher configured.
+        // F10c, F10d and F16 share this explicit business error. Other 5xx still fail.
         Err(Error::ResponseError(r))
-            if r.status == StatusCode::SERVICE_UNAVAILABLE
-                && serde_json::from_str::<models::ErrorBody>(&r.content)
-                    .is_ok_and(|body| body.error.code == "market_read_source_unavailable") =>
+            if r.status == StatusCode::SERVICE_UNAVAILABLE && source_unavailable(&r.content) =>
         {
             Ok(None)
         }
@@ -567,6 +585,7 @@ mod tests {
     use axum::body::to_bytes;
     use finance_client::apis::{
         ResponseContent, market_options_demand_api::PutSubscriptionDemandError,
+        option_flow_stream_api::SnapshotError,
     };
     use serde_json::json;
 
@@ -709,7 +728,7 @@ mod tests {
         let attempts = std::cell::Cell::new(0);
         let snapshot_failure = |code| {
             attempts.set(attempts.get() + 1);
-            std::future::ready(classify_option_flow_snapshot::<()>(Err(
+            std::future::ready(classify_optional_market_read::<(), SnapshotError>(Err(
                 Error::ResponseError(ResponseContent {
                     status: StatusCode::SERVICE_UNAVAILABLE,
                     content: json!({"error": {"code": code, "message": "Synthetic failure"}})
@@ -737,6 +756,123 @@ mod tests {
             );
         }
         assert_eq!(attempts.get(), 7);
+        assert_eq!(finance.market_circuit_state(), "open");
+    }
+
+    const UNCONFIGURED: &str = r#"{"error":{"code":"market_read_source_unavailable","message":"Synthetic source absent"}}"#;
+
+    fn failure(status: StatusCode, body: &str) -> Result<(), Error<()>> {
+        Err(Error::ResponseError(ResponseContent {
+            status,
+            content: body.into(),
+            entity: None,
+        }))
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn optional_market_source_preserves_profile_retries_and_half_open_recovery() {
+        for (profile, threshold) in [("cloudbox", 3), ("stable", 5)] {
+            let config = crate::config::Settings::load(std::path::Path::new("config"), |key| {
+                (key == "FERTILE_PROFILE").then(|| profile.to_owned())
+            })
+            .unwrap()
+            .finance;
+            let finance = Finance::new(&config).unwrap();
+            let calls = std::cell::Cell::new(0);
+            let respond = |body| {
+                calls.set(calls.get() + 1);
+                std::future::ready(failure(StatusCode::SERVICE_UNAVAILABLE, body))
+            };
+            let absent = |_| respond(UNCONFIGURED);
+            let outage =
+                |_| respond(r#"{"error":{"code":"unavailable","message":"Synthetic outage"}}"#);
+
+            for _ in 0..threshold {
+                let fault = finance.read_optional_market(absent).await.unwrap_err();
+                assert_eq!(fault.status, StatusCode::SERVICE_UNAVAILABLE);
+                assert_eq!(fault.detail.code, "finance_unavailable");
+            }
+            assert_eq!(calls.get(), threshold);
+            assert_eq!(finance.market_circuit_state(), "closed");
+
+            // A valid business response breaks a run of transport failures.
+            assert!(finance.read_optional_market(outage).await.is_err());
+            assert!(finance.read_optional_market(absent).await.is_err());
+            assert_eq!(calls.get(), threshold + 4);
+            calls.set(0);
+            for read in 1..=threshold {
+                assert_eq!(finance.market_circuit_state(), "closed");
+                assert!(finance.read_optional_market(outage).await.is_err());
+                assert_eq!(calls.get(), read * 3);
+            }
+            assert_eq!(finance.market_circuit_state(), "open");
+            assert!(finance.read_optional_market(absent).await.is_err());
+            assert_eq!(calls.get(), threshold * 3);
+            tokio::time::advance(Duration::from_millis(config.circuit_open_ms)).await;
+            assert!(finance.read_optional_market(absent).await.is_err());
+            assert_eq!(calls.get(), threshold * 3 + 1);
+            assert_eq!(finance.market_circuit_state(), "closed");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn optional_market_source_requires_a_matching_status_body_and_route() {
+        let mut config = crate::config::Settings::load(std::path::Path::new("config"), |_| None)
+            .unwrap()
+            .finance;
+        config.circuit_failure_threshold = 1;
+        for location in [json!(null), json!({"line": 2, "column": 3})] {
+            let body = json!({"error": {"code": "market_read_source_unavailable",
+                "message": "Synthetic error", "location": location}});
+            assert!(source_unavailable(&body.to_string()));
+        }
+        for (status, body) in [
+            (StatusCode::INTERNAL_SERVER_ERROR, UNCONFIGURED),
+            (StatusCode::SERVICE_UNAVAILABLE, ""),
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                r#"{"error":{"code":"market_read_source_unavailable","message":"Synthetic error","location":[1,2]}}"#,
+            ),
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                r#"{"error":{"code":"other","code":"market_read_source_unavailable","message":"Synthetic error"}}"#,
+            ),
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                r#"[{"code":"market_read_source_unavailable","message":"Synthetic error"}]"#,
+            ),
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                r#"{"error":["market_read_source_unavailable",null,"Synthetic error",null]}"#,
+            ),
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                r#"{"error":{"code":"market_read_source_unavailable"}}"#,
+            ),
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                r#"{"error":{"code":"other","message":"market_read_source_unavailable"}}"#,
+            ),
+        ] {
+            let finance = Finance::new(&config).unwrap();
+            assert!(
+                finance
+                    .read_optional_market(|_| std::future::ready(failure(status, body)))
+                    .await
+                    .is_err()
+            );
+            assert_eq!(finance.market_circuit_state(), "open");
+        }
+        let finance = Finance::new(&config).unwrap();
+        assert!(
+            finance
+                .read_market(|_| std::future::ready(failure(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    UNCONFIGURED
+                )))
+                .await
+                .is_err()
+        );
         assert_eq!(finance.market_circuit_state(), "open");
     }
 
