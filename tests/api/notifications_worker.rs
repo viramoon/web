@@ -1449,6 +1449,8 @@ async fn cooldown_preserves_alert_before_recovery_for_the_same_incident() {
     );
 }
 
+mod reconnect;
+
 #[derive(Default)]
 struct DisconnectedSmtp(Notify);
 
