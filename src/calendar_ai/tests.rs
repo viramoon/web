@@ -73,6 +73,27 @@ async fn failed_and_capped_pulls_keep_last_result_without_dispatching_again() {
     db.close().await;
 }
 
+#[tokio::test(start_paused = true)]
+async fn stalled_budget_reservation_has_a_deadline_and_never_calls_the_provider() {
+    let wait = Duration::from_secs(2);
+    let db = Database::new("postgresql://localhost/test", wait, wait)
+        .unwrap()
+        .with_stalled_connections();
+    let provider = Synthetic {
+        calls: AtomicUsize::new(0),
+    };
+    let result = tokio::time::timeout(
+        Duration::from_secs(6),
+        refresh(&db, &provider, Utc::now(), 1),
+    )
+    .await
+    .expect("stalled reservation blocked subsequent calendar polls");
+    assert!(
+        matches!(result, Err(sqlx::Error::Io(error)) if error.kind() == std::io::ErrorKind::TimedOut)
+    );
+    assert_eq!(provider.calls.load(Ordering::Relaxed), 0);
+}
+
 #[test]
 fn validates_iana_zones_and_preserves_berlin_winter_and_summer_time() {
     for (month, hour) in [(1, 10), (7, 11)] {

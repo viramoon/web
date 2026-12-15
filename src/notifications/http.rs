@@ -86,7 +86,9 @@ impl From<sqlx::Error> for ApiError {
             | sqlx::Error::WorkerCrashed => Self::DatabaseUnavailable,
             sqlx::Error::Database(error)
                 if error.code().is_some_and(|code| {
-                    code.starts_with("08") || matches!(code.as_ref(), "42P01" | "57P01" | "57P03")
+                    code.starts_with("08")
+                        || crate::database::is_timeout(&code)
+                        || matches!(code.as_ref(), "42P01" | "57P01" | "57P03")
                 }) =>
             {
                 Self::DatabaseUnavailable

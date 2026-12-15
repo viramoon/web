@@ -25,6 +25,8 @@
 
 migrate 是显式的部署步骤，连接失败会以错误退出。serve 即使数据库暂时不可达也会先建立监听，后台重连；默认执行兼容迁移后才将数据库标为 ready。完成同一发布的显式迁移后可设 WEB_AUTO_MIGRATE=false。向 web 进程发送 SIGTERM 或 SIGINT 时，进程停止接纳新连接并等待在途请求，默认宽限 20 秒。完整部署与守护定义见 [fertile/deploy](https://github.com/viramoon/fertile/tree/main/deploy)。
 
+部署前核对迁移角色和数据库的超时设置。迁移每次等锁最多 10 秒，单条语句最多 30 分钟，取得连接后总等待最多 1 小时。已有更短的非零数据库时限仍生效。大表建索引前按迁移说明暂停写入，留出维护窗口。[事务与连接回收](docs/database.md#事务与连接回收)
+
     curl -fsS http://127.0.0.1:8090/healthz/live
     curl -i http://127.0.0.1:8090/healthz/ready
     curl -fsS http://127.0.0.1:8090/api/v1/system/status
@@ -40,6 +42,7 @@ migrate 是显式的部署步骤，连接失败会以错误退出。serve 即使
 | 现象 | 诊断与恢复 |
 | --- | --- |
 | 数据库检查失败、live 200 / ready 503 | 核对 PostgreSQL 状态、连接地址、凭据和迁移权限。数据库恢复后观察同一 web PID 的 ready 回到 200 |
+| 告警或集成接口返回 503 和 `database_unavailable` | 检查连接、`pg_stat_activity` 等待事件及 `pg_blocking_pids(pid)`。日常会话每次等锁最多 2 秒，单条语句最多 5 秒。解除阻塞后先查询原操作状态和审计，再决定是否重试写入 |
 | 静态目录缺失 | 检查 WEB_STATIC_ROOT 和 index.html 的存在及权限，恢复完整版本目录，验证深链接与 /assets 缺失时的 404 |
 | finance 不可达 | system/status 仍提供退化信息。检查 FINANCE_BASE_URL 与 finance 自身 ready。默认 web ready 为 degraded，如配置必须依赖 finance，则返回 503 |
 | 数据库迁移失败 | 保存错误与迁移版本，核对备份；先修复失败原因再执行 migrate，不修改已应用脚本 |
