@@ -16,6 +16,8 @@
 
 `notifier_startup::queue` 使用同一套合成任务和两个回环中继。启动前移走候选绑定文件后，测试等待独立 W3 投递和下一条 W3 额度延迟落库，再核对候选完整记录。恢复原文件并重启后检查原中继收到第二次尝试。另一用例用注入时钟验证缺快照目录时遗留候选在第 69、70 秒的处理。`smtp_disable_committed_before_reservation_preserves_the_ordinary_job` 通过 PostgreSQL 锁确认 worker 已到达领取前的额度检查，再由另一个连接提交实际的 SMTP 停用事务。
 
+执行 `cargo test --locked --offline --test api notifier_startup::queue::drain` 校验领取和关停的边界。用发件箱表锁、尝试写入触发器及延迟到提交的约束触发器，分别在前置检查、预留事务中和 `COMMIT` 期间阻塞实际进程。确认 PostgreSQL 阻塞位置后发 SIGTERM 或 SIGINT，在进程记录 `draining notifier` 后解除阻塞。核对发送锁、队列与尝试次数，重启后验证未提交的任务可以继续。回环监听器只接受并关闭连接。
+
 `cargo test --locked --offline --test api runtime_loss` 覆盖运行中已经绑定及刚绑定的候选。用固定 outbox UUID、数据库时钟和 UUID 生成的 SMTP 合成凭据，在数据库确认绑定后、传输读取前移走加密文件。测试核对待定状态、尝试审计、脱敏日志和退避边界，恢复文件后观察原回环中继连接。中继只接受并关闭连接。
 
 `cargo test --locked --offline --lib snapshot_recovery_tests` 在临时 PostgreSQL 上验证两种绑定场景的完整恢复链路。一个持续运行的 worker 使用可推进的测试时钟，核对退避到期前无连接，到期后自行重试。回环中继使用现场生成的证书接受真实 cURL 的 TLS 和 SMTP 会话，核对信封和稳定的 Message-ID，在收到正文后返回 `250`。随后检查同一 outbox 和快照 UUID 的 `accepted` 尝试、W4 测试的 `passed` 证据与 `test_passed` 审计。中继证书仅由测试构建中的 cURL 调用显式信任。

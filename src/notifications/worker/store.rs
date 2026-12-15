@@ -11,7 +11,8 @@ use crate::{
     },
 };
 use chrono::{DateTime, Utc};
-use sqlx::{Acquire, PgConnection, Postgres, pool::PoolConnection};
+use sqlx::{Acquire, PgConnection, Postgres, Transaction, pool::PoolConnection};
+use tokio::sync::watch;
 use uuid::Uuid;
 
 // One transport, one database-wide sender. This session lock spans reservation,
@@ -172,13 +173,53 @@ async fn resolve_smtp_transport(
     }
 }
 
+async fn stopping(shutdown: &mut Option<&mut watch::Receiver<bool>>) {
+    match shutdown {
+        Some(stop) => {
+            let _ = stop.wait_for(|stopping| *stopping).await;
+        }
+        None => std::future::pending().await,
+    }
+}
+
 pub(super) async fn claim(
     db: &Database,
     policy: &NotificationPolicy,
     channel: &impl NotificationChannel,
     paused_candidate: Option<Uuid>,
     clock: impl Fn() -> DateTime<Utc>,
+    mut shutdown: Option<&mut watch::Receiver<bool>>,
 ) -> Result<Option<(PoolConnection<Postgres>, Job)>, sqlx::Error> {
+    let Some(mut lock) = tokio::select!(
+        biased;
+        () = stopping(&mut shutdown) => return Ok(None),
+        result = acquire_sender(db, &clock) => result?,
+    ) else {
+        return Ok(None);
+    };
+    // Dropping preparation rolls back the uncommitted attempt and closes
+    // the dedicated sender connection, including its session lock.
+    let Some((tx, job)) = tokio::select!(
+        biased;
+        () = stopping(&mut shutdown) => return Ok(None),
+        result = prepare(&mut lock, policy, channel, paused_candidate, clock) => result?,
+    ) else {
+        unlock_sender(&mut lock).await?;
+        return Ok(None);
+    };
+    if shutdown.is_some_and(|stop| stop.has_changed().is_err() || *stop.borrow()) {
+        return Ok(None);
+    }
+    // Once COMMIT starts, wait for its result under the normal DB deadline.
+    // Only confirmed reservations proceed to snapshot capture, SMTP and settlement.
+    tx.commit().await?;
+    Ok(Some((lock, job)))
+}
+
+async fn acquire_sender(
+    db: &Database,
+    clock: impl Fn() -> DateTime<Utc>,
+) -> Result<Option<PoolConnection<Postgres>>, sqlx::Error> {
     let has_work = {
         let mut read_conn = db.connection().await?;
         sqlx::query_scalar::<_, bool>(&format!(
@@ -201,9 +242,16 @@ pub(super) async fn claim(
         .bind(SENDER_LOCK)
         .fetch_one(&mut *lock)
         .await?;
-    if !locked {
-        return Ok(None);
-    }
+    Ok(locked.then_some(lock))
+}
+
+async fn prepare<'a>(
+    lock: &'a mut PgConnection,
+    policy: &NotificationPolicy,
+    channel: &impl NotificationChannel,
+    paused_candidate: Option<Uuid>,
+    clock: impl Fn() -> DateTime<Utc>,
+) -> Result<Option<(Transaction<'a, Postgres>, Job)>, sqlx::Error> {
     let mut tx = lock.begin().await?;
     lock_rule_updates(&mut tx).await?;
     let route = SmtpRoute::read(&mut tx).await?;
@@ -213,7 +261,6 @@ pub(super) async fn claim(
     } = resolve_smtp_transport(route.active_snapshot, route.delivery_enabled, channel).await
     else {
         tx.rollback().await?;
-        unlock_sender(&mut lock).await?;
         return Ok(None);
     };
     let now = clock();
@@ -234,7 +281,6 @@ pub(super) async fn claim(
         };
         if active.send_started_at + abandonment > now {
             tx.rollback().await?;
-            unlock_sender(&mut lock).await?;
             return Ok(None);
         }
         let job = Job {
@@ -295,7 +341,6 @@ pub(super) async fn claim(
         } else {
             tx.rollback().await?;
         }
-        unlock_sender(&mut lock).await?;
         return Ok(None);
     };
     let snapshot = if pending.integration_test_id.is_some() {
@@ -329,9 +374,8 @@ pub(super) async fn claim(
             .execute(&mut *tx)
             .await?;
     }
-    tx.commit().await?;
     Ok(Some((
-        lock,
+        tx,
         Job {
             id: pending.id,
             kind: pending.kind,
