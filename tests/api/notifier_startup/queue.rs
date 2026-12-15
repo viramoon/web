@@ -2,6 +2,7 @@ use super::*;
 use chrono::{DateTime, TimeDelta, Utc};
 use std::io::Read;
 
+mod drain;
 mod runtime;
 
 // outbox_fixture creates independent test jobs 1 (due) and 2 (sending).

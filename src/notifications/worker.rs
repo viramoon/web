@@ -293,7 +293,15 @@ async fn run_with_clock(
     }
     let mut database_failed = false;
     while !*shutdown.borrow() {
-        let result = dispatch(db, policy, channel, paused_candidate, &clock).await;
+        let result = dispatch(
+            db,
+            policy,
+            channel,
+            paused_candidate,
+            &clock,
+            Some(&mut shutdown),
+        )
+        .await;
         if result.is_err() != database_failed {
             database_failed = result.is_err();
             if database_failed {
@@ -341,7 +349,7 @@ pub async fn dispatch_one(
     clock: impl Fn() -> DateTime<Utc>,
 ) -> Result<bool, sqlx::Error> {
     let paused_candidate = paused_candidate_at_startup(db, channel).await?;
-    dispatch(db, policy, channel, paused_candidate, clock).await
+    dispatch(db, policy, channel, paused_candidate, clock, None).await
 }
 
 async fn dispatch(
@@ -350,10 +358,11 @@ async fn dispatch(
     channel: &impl NotificationChannel,
     paused_candidate: Option<Uuid>,
     clock: impl Fn() -> DateTime<Utc>,
+    shutdown: Option<&mut watch::Receiver<bool>>,
 ) -> Result<bool, sqlx::Error> {
     let Some((mut lock, mut job)) = time::timeout(
         DB_DEADLINE,
-        store::claim(db, policy, channel, paused_candidate, &clock),
+        store::claim(db, policy, channel, paused_candidate, &clock, shutdown),
     )
     .await
     .map_err(|_| sqlx::Error::PoolTimedOut)??
