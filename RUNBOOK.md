@@ -192,6 +192,8 @@ W14 引入的 finance 提交 `7b874d7` 包含 F14 公开回测筛选与 FCI2 的
 
 `/api/v1/events` 使用现有 web 端口。入口代理应关闭 SSE 响应缓冲并允许 15 秒心跳，转发 `Last-Event-ID`。收到 `reset` 时从受保护的 REST 路径重取快照，断线后 EventSource 会携带最近游标重连。进程重启清空 SSE 回放，进程退出时主动关闭流。无效或过期的会话需重新登录。避免采集流正文、查询参数、身份头和付费数据。
 
+运维和期权流 SSE 的会话每秒复核一次。下游停止读取时，web 仍会在身份失效或停服时释放上游与连接额度。连续 45 秒未向 HTTP 层交付完整帧也会回收该订阅。先确认代理关闭响应缓冲并允许 15 秒保活。客户端退出登录时请关闭旧流，清空待处理事件。恢复读取时使用有效身份和最后已应用的游标重连，按相应流的重置提示更新快照。
+
 `GET /api/v1/market/subscriptions` 返回单管理员共享的 web 订阅额度；券商实际预算和观察覆盖分别读取 `/api/v1/market/subscriptions/budget` 与 `/api/v1/market/subscriptions/coverage`。focus 是进程内的盘口选择，重启后重新设置。读取盘口时显式标的优先于 focus。更新自选前读取当前 revision，写超时后先查自选或 focus 再重试。如果盘口响应为 `snapshot_required`，客户端应清空旧盘口。
 
 `/api/v1/stream/market` 在既有 web 端口升级。入口代理应保留 WebSocket 升级头与浏览器 Origin。握手返回 `503 finance_unavailable` 时先恢复受控的 finance API，再重连。收到重置时清空旧盘口，再以有效快照或游标建立新的订阅。各路径、节流和接续语义见[行情网关接口](docs/api.md#行情自选与推送)。
