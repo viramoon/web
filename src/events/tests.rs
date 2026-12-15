@@ -1,5 +1,10 @@
 use super::*;
-use crate::{auth, config::Settings, database::Database, finance::Finance};
+use crate::{
+    auth::{self, WriteAccess},
+    config::Settings,
+    database::Database,
+    finance::Finance,
+};
 use axum::{
     Json,
     body::{Body, BodyDataStream, to_bytes},
@@ -599,4 +604,118 @@ async fn poller_delivers_queued_backup_and_running_while_a_slow_read_continues()
     stop.send_replace(true);
     assert!(body.next().await.is_none());
     poller.await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn stalled_sse_revocation_releases_unpolled_subscriber_and_keeps_replay() {
+    let (state, admin, _temporary) = fixture("http://127.0.0.1:1");
+    let hub = Arc::new(Hub::new());
+    let app = with_replay(state, &hub);
+    let session = app
+        .clone()
+        .oneshot(
+            Request::post(SESSION)
+                .header(header::AUTHORIZATION, &admin)
+                .header(header::ORIGIN, ORIGIN)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(session.status(), StatusCode::CREATED);
+    let cookie = session.headers()[header::SET_COOKIE]
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_owned();
+    let created: Value =
+        serde_json::from_slice(&to_bytes(session.into_body(), 4096).await.unwrap()).unwrap();
+    let response = app
+        .clone()
+        .oneshot(
+            Request::get(EVENTS)
+                .header(header::COOKIE, &cookie)
+                .header(header::ORIGIN, ORIGIN)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let mut stalled = response.into_body().into_data_stream();
+    assert!(message(&mut stalled).await.contains("authorized"));
+    let reset = message(&mut stalled).await;
+    hub.publish(vec![synthetic_job(17)]);
+    assert_eq!(hub.changed.receiver_count(), 1);
+
+    let logout = app
+        .clone()
+        .oneshot(
+            Request::delete(SESSION)
+                .header(header::COOKIE, &cookie)
+                .header(header::ORIGIN, ORIGIN)
+                .header("x-csrf-token", created["csrf_token"].as_str().unwrap())
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(logout.status(), StatusCode::NO_CONTENT);
+    // Neither poll nor drop the body until the subscription and slot are gone.
+    tokio::time::timeout(Duration::from_secs(2), hub.changed.closed())
+        .await
+        .unwrap();
+    assert_eq!(hub.connections.available_permits(), MAX_CONNECTIONS);
+    let revoked = message(&mut stalled).await;
+    assert!(revoked.contains("\"state\":\"revoked\""));
+    assert!(!revoked.contains("event: job"));
+    assert!(!revoked.contains("id: "));
+    assert!(stalled.next().await.is_none());
+
+    let response = app
+        .oneshot(event_request(&admin, Some(id(&reset))))
+        .await
+        .unwrap();
+    let mut resumed = response.into_body().into_data_stream();
+    assert!(message(&mut resumed).await.contains("authorized"));
+    assert!(message(&mut resumed).await.contains("\"id\":\"17\""));
+}
+
+#[tokio::test(start_paused = true)]
+async fn stalled_sse_timeout_and_shutdown_do_not_depend_on_polling() {
+    let (state, admin, _temporary) = fixture("http://127.0.0.1:1");
+    let hub = Arc::new(Hub::new());
+    let (stop, shutdown) = watch::channel(false);
+    let app = with_replay(state, &hub).layer(Extension(StreamShutdown(shutdown)));
+    let open = || app.clone().oneshot(event_request(&admin, None));
+    let mut stalled = open().await.unwrap().into_body().into_data_stream();
+    let mut reading = open().await.unwrap().into_body().into_data_stream();
+    assert!(message(&mut reading).await.contains("authorized"));
+    assert!(message(&mut reading).await.contains("snapshot_required"));
+    assert_eq!(hub.changed.receiver_count(), 2);
+
+    for _ in 0..3 {
+        tokio::time::advance(Duration::from_secs(16)).await;
+        assert!(message(&mut reading).await.contains("keep-alive"));
+    }
+    let permits = tokio::time::timeout(
+        Duration::from_secs(2),
+        hub.connections.acquire_many((MAX_CONNECTIONS - 1) as u32),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(hub.changed.receiver_count(), 1);
+    assert!(stalled.next().await.is_none());
+    drop(permits);
+    hub.publish(vec![synthetic_job(18)]);
+    assert!(message(&mut reading).await.contains("\"id\":\"18\""));
+
+    stop.send_replace(true);
+    tokio::time::timeout(Duration::from_secs(1), hub.changed.closed())
+        .await
+        .unwrap();
+    assert_eq!(hub.connections.available_permits(), MAX_CONNECTIONS);
+    assert!(reading.next().await.is_none());
 }

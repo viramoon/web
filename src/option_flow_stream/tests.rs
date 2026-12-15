@@ -1146,3 +1146,94 @@ fn openapi_documents_authenticated_f16_transports_and_recovery() {
         "#/components/schemas/OptionFlowStreamSnapshot"
     );
 }
+
+#[tokio::test]
+async fn stalled_sse_reclaims_all_unpolled_upstreams_before_bodies_are_dropped() {
+    use axum::body::to_bytes;
+
+    let directory = tempfile::tempdir_in("/tmp").unwrap();
+    let socket = directory.path().join("finance.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    let replay = Arc::new(Replay::new(Mode::Live));
+    let routes = Router::new()
+        .route(SSE_PATH, get(finance_sse))
+        .with_state(replay.clone());
+    let server = tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
+    let (state, bearer) = test_state(directory.path(), Duration::from_secs(60), Some(&socket));
+    let (stop, shutdown) = watch::channel(false);
+    let app = crate::router_with_shutdown(state, shutdown);
+    let login = app
+        .clone()
+        .oneshot(
+            Request::post(SESSION_PATH)
+                .header(header::AUTHORIZATION, &bearer)
+                .header(header::ORIGIN, ORIGIN)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(login.status(), StatusCode::CREATED);
+    let cookie = session_cookie(login.headers());
+    let created: Value =
+        serde_json::from_slice(&to_bytes(login.into_body(), 4096).await.unwrap()).unwrap();
+    let open = |session: bool| {
+        let request = Request::get(format!("{SSE_PATH}?con_id={CONTRACT}"));
+        let request = if session {
+            request
+                .header(header::COOKIE, &cookie)
+                .header(header::ORIGIN, ORIGIN)
+        } else {
+            request.header(header::AUTHORIZATION, &bearer)
+        };
+        app.clone().oneshot(request.body(Body::empty()).unwrap())
+    };
+    // Each upstream holds one release receiver while its initial status is
+    // waiting to be followed by a live observation. Leave every status unread.
+    let mut stalled = Vec::new();
+    for _ in 0..super::MAX_CONNECTIONS {
+        let response = open(true).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        stalled.push(response.into_body().into_data_stream());
+    }
+    assert_eq!(replay.release.receiver_count(), super::MAX_CONNECTIONS);
+    assert_eq!(
+        open(false).await.unwrap().status(),
+        StatusCode::TOO_MANY_REQUESTS
+    );
+    let logout = app
+        .clone()
+        .oneshot(
+            Request::delete(SESSION_PATH)
+                .header(header::COOKIE, &cookie)
+                .header(header::ORIGIN, ORIGIN)
+                .header("x-csrf-token", created["csrf_token"].as_str().unwrap())
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(logout.status(), StatusCode::NO_CONTENT);
+    timeout(DEADLINE, replay.release.closed()).await.unwrap();
+
+    // Keep all old HTTP bodies alive while reusing every slot with fresh auth.
+    let mut reopened = Vec::new();
+    for _ in 0..super::MAX_CONNECTIONS {
+        let response = open(false).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        reopened.push(response.into_body().into_data_stream());
+    }
+    assert_eq!(replay.release.receiver_count(), super::MAX_CONNECTIONS);
+    let first = reopened[0].next().await.unwrap().unwrap();
+    assert!(
+        std::str::from_utf8(&first)
+            .unwrap()
+            .contains("event: status")
+    );
+    stop.send_replace(true);
+    timeout(DEADLINE, replay.release.closed()).await.unwrap();
+    for mut body in stalled.into_iter().chain(reopened) {
+        assert!(timeout(DEADLINE, body.next()).await.unwrap().is_none());
+    }
+    server.abort();
+}

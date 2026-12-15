@@ -3,8 +3,9 @@ mod sources;
 
 use crate::{
     AppState, ErrorBody, StreamShutdown, api_error,
-    auth::{Product, WriteAccess, stream_auth_headers},
+    auth::{Product, stream_auth_headers},
     ops::BackupUpdate,
+    sse_session::{supervise, wait_for_shutdown},
 };
 use axum::{
     Extension, Router,
@@ -18,14 +19,13 @@ use serde::Serialize;
 use sources::{AlertUpdate, JobUpdate, Sources};
 use std::{
     collections::VecDeque,
-    convert::Infallible,
     fmt,
     sync::{Arc, Mutex},
     time::Duration,
 };
 use tokio::{
     sync::{OwnedSemaphorePermit, Semaphore, watch},
-    time::{Instant, Interval, MissedTickBehavior},
+    time::Instant,
 };
 use utoipa::{OpenApi, ToSchema};
 use uuid::Uuid;
@@ -35,7 +35,6 @@ const LAST_EVENT_ID: &str = "last-event-id";
 const RETAINED_EVENTS: usize = 128;
 const MAX_CONNECTIONS: usize = 16;
 const POLL_INTERVAL: Duration = Duration::from_secs(3);
-const AUTH_INTERVAL: Duration = Duration::from_secs(1);
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(15);
 
 #[derive(Clone, Copy, Serialize, ToSchema)]
@@ -308,20 +307,14 @@ impl Hub {
     }
 }
 
-async fn wait_for_shutdown(shutdown: &mut Option<StreamShutdown>) {
-    match shutdown {
-        Some(StreamShutdown(receiver)) => {
-            let _ = receiver.wait_for(|stopping| *stopping).await;
-        }
-        None => std::future::pending().await,
-    }
-}
-
-fn timers() -> (Interval, Instant) {
-    let now = Instant::now();
-    let mut interval = tokio::time::interval_at(now + AUTH_INTERVAL, AUTH_INTERVAL);
-    interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
-    (interval, now + HEARTBEAT_INTERVAL)
+fn revoked() -> Event {
+    frame(
+        EventPayload::Permissions {
+            state: PermissionsState::Revoked,
+            products: Vec::new(),
+        },
+        None,
+    )
 }
 
 struct Connection {
@@ -331,37 +324,12 @@ struct Connection {
     start: Option<Start>,
     permissions_sent: bool,
     last: Cursor,
-    access: WriteAccess,
-    auth_headers: HeaderMap,
-    auth_tick: Interval,
     heartbeat_due: Instant,
-    shutdown: Option<StreamShutdown>,
-    closed: bool,
 }
 
 impl Connection {
     async fn next(&mut self) -> Option<Event> {
-        if self.closed {
-            return None;
-        }
         loop {
-            if self.shutdown.as_ref().is_some_and(|stop| *stop.0.borrow()) {
-                return None;
-            }
-            if self
-                .access
-                .authorize_stream(&self.auth_headers, false)
-                .is_err()
-            {
-                self.closed = true;
-                return Some(frame(
-                    EventPayload::Permissions {
-                        state: PermissionsState::Revoked,
-                        products: Vec::new(),
-                    },
-                    None,
-                ));
-            }
             if !self.permissions_sent {
                 self.permissions_sent = true;
                 return Some(
@@ -401,9 +369,8 @@ impl Connection {
             }
             tokio::select! {
                 biased;
-                () = wait_for_shutdown(&mut self.shutdown) => return None,
                 _ = self.changed.changed() => {},
-                _ = self.auth_tick.tick() => {},
+                () = tokio::time::sleep_until(self.heartbeat_due) => {},
             };
         }
     }
@@ -480,7 +447,6 @@ async fn events(
         Start::Resume(cursor) => cursor,
         _ => hub.journal().head,
     };
-    let (auth_tick, heartbeat_due) = timers();
     let connection = Connection {
         hub: Arc::clone(&hub),
         changed,
@@ -488,13 +454,17 @@ async fn events(
         start: Some(start),
         permissions_sent: false,
         last,
-        access: state.write_access.clone(),
-        auth_headers: stream_auth_headers(&headers),
-        auth_tick,
-        heartbeat_due,
-        shutdown: shutdown.clone(),
-        closed: false,
+        heartbeat_due: Instant::now() + HEARTBEAT_INTERVAL,
     };
+    let stream = supervise(
+        stream::unfold(connection, |mut connection| async {
+            connection.next().await.map(|frame| (frame, connection))
+        }),
+        state.write_access.clone(),
+        stream_auth_headers(&headers),
+        shutdown.clone(),
+        Some(revoked),
+    );
     hub.start_poller(state, shutdown);
     (
         [
@@ -504,12 +474,7 @@ async fn events(
                 HeaderValue::from_static("no"),
             ),
         ],
-        Sse::new(stream::unfold(connection, |mut connection| async {
-            connection
-                .next()
-                .await
-                .map(|frame| (Ok::<_, Infallible>(frame), connection))
-        })),
+        Sse::new(stream),
     )
         .into_response()
 }

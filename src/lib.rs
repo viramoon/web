@@ -27,6 +27,7 @@ mod option_flow_stream;
 mod portfolio;
 mod research;
 mod spa;
+mod sse_session;
 pub mod telemetry;
 #[cfg(test)]
 #[path = "../tests/api/postgres.rs"]

@@ -25,8 +25,6 @@ use serde::Deserialize;
 use serde_json::value::RawValue;
 use std::{
     collections::VecDeque,
-    convert::Infallible,
-    future::pending,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
@@ -43,7 +41,7 @@ const MAX_CONNECTIONS: usize = 16;
 const MAX_OPENS_PER_MINUTE: usize = 120;
 const MAX_FRAME_BYTES: usize = 256 * 1024;
 const MAX_CURSOR_BYTES: usize = 512;
-const UPSTREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(45);
+const UPSTREAM_IDLE_TIMEOUT: Duration = crate::sse_session::IDLE_TIMEOUT;
 
 pub(crate) fn routes() -> Router<AppState> {
     let limits = Arc::new(Limits {
@@ -183,12 +181,7 @@ impl Access {
         loop {
             tokio::select! {
                 biased;
-                () = async {
-                    match &mut self.shutdown {
-                        Some(shutdown) => { let _ = shutdown.0.wait_for(|stop| *stop).await; }
-                        None => pending().await,
-                    }
-                } => return,
+                () = crate::sse_session::wait_for_shutdown(&mut self.shutdown) => return,
                 _ = tick.tick() => if self.check().is_err() { return; },
             }
         }
@@ -239,28 +232,23 @@ async fn events(
     };
     access.check().map_err(IntoResponse::into_response)?;
     let frames = stream::unfold(
-        (sse::SseReader::new(response), access, false),
-        move |(mut reader, mut access, done)| async move {
-            if done {
-                return None;
-            }
-            let frame = tokio::select! {
-                biased;
-                () = access.stopped() => return None,
-                frame = timeout(UPSTREAM_IDLE_TIMEOUT, reader.next()) => frame.ok()?.ok()??,
-            };
-            access.check().ok()?;
+        Some((sse::SseReader::new(response), access._permit)),
+        move |open| async move {
+            let (mut reader, permit) = open?;
+            let frame = timeout(UPSTREAM_IDLE_TIMEOUT, reader.next())
+                .await
+                .ok()?
+                .ok()??;
             let reset = if let Some(dispatch) = frame.dispatch() {
                 wire::check(dispatch.event, dispatch.id, dispatch.data, query.con_id).ok()?
             } else {
                 false
             };
-            Some((
-                Ok::<_, Infallible>(frame.into_bytes()),
-                (reader, access, reset),
-            ))
+            Some((frame.into_bytes(), (!reset).then_some((reader, permit))))
         },
     );
+    let frames =
+        crate::sse_session::supervise(frames, access.policy, access.headers, access.shutdown, None);
     Ok((
         [
             (header::CONTENT_TYPE, "text/event-stream"),
