@@ -41,6 +41,11 @@ struct Bar {
     volume: Decimal,
 }
 
+struct Observation {
+    previous: Option<Bar>,
+    current: Bar,
+}
+
 // Compare scaled, nonnegative 96-bit decimal coefficients exactly. The
 // configured multipliers fit in 16 bits, so each product fits in u128.
 fn scaled_cmp(a: Decimal, a_factor: u32, b: Decimal, b_factor: u32) -> Ordering {
@@ -58,18 +63,25 @@ fn scaled_cmp(a: Decimal, a_factor: u32, b: Decimal, b_factor: u32) -> Ordering 
     a.len().cmp(&b.len()).then_with(|| a.cmp(&b))
 }
 
-fn evaluate(watch: &Watch, previous: Bar, current: Bar) -> Vec<(Condition, bool)> {
+// A valid close can confirm a return to the configured level on its own.
+// A new crossing always needs a consecutive, trustworthy pair.
+fn price_levels(watch: &Watch, previous: Option<Bar>, current: Bar) -> Vec<(Condition, bool)> {
     let mut signals = Vec::with_capacity(4);
     if let Some(level) = watch.above.as_deref().and_then(positive)
-        && (current.close <= level || previous.close <= level)
+        && (current.close <= level || previous.is_some_and(|bar| bar.close <= level))
     {
         signals.push((Condition::PriceBreakout, current.close > level));
     }
     if let Some(level) = watch.below.as_deref().and_then(positive)
-        && (current.close >= level || previous.close >= level)
+        && (current.close >= level || previous.is_some_and(|bar| bar.close >= level))
     {
         signals.push((Condition::PriceBreakdown, current.close < level));
     }
+    signals
+}
+
+fn evaluate(watch: &Watch, previous: Bar, current: Bar) -> Vec<(Condition, bool)> {
+    let mut signals = price_levels(watch, Some(previous), current);
     if let Some(points) = watch.move_basis_points {
         let up = scaled_cmp(
             current.close,
@@ -250,10 +262,10 @@ impl Bars {
                 for (key, watch) in group {
                     let progress = self.0.entry(key).or_default();
                     let mut chain = progress.chain.clone();
-                    let Some(pairs) = chain.pairs(&records, watch, now) else {
+                    let Some(observations) = chain.observations(&records, watch, now) else {
                         continue;
                     };
-                    if publish(state, rules, watch, key, pairs).await {
+                    if publish(state, rules, watch, key, observations).await {
                         progress.position = Some(end);
                         progress.chain = chain;
                     }
@@ -268,11 +280,14 @@ async fn publish(
     rules: &Rules,
     watch: &Watch,
     key: Uuid,
-    pairs: Vec<(Bar, Bar)>,
+    observations: Vec<Observation>,
 ) -> bool {
     let period = TimeDelta::seconds(i64::from(watch.bar_seconds));
-    for (previous, current) in pairs {
-        let signals = evaluate(watch, previous, current);
+    for Observation { previous, current } in observations {
+        let signals = match previous {
+            Some(previous) => evaluate(watch, previous, current),
+            None => price_levels(watch, None, current),
+        };
         let anomaly = signals
             .iter()
             .filter(|(condition, _)| {

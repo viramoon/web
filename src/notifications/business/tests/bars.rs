@@ -27,6 +27,10 @@ impl Drop for Run {
 
 impl Run {
     async fn start(now: DateTime<Utc>, rows: Vec<Value>) -> Self {
+        Self::start_for(now, rows, Condition::PriceBreakout).await
+    }
+
+    async fn start_for(now: DateTime<Utc>, rows: Vec<Value>, condition: Condition) -> Self {
         let cluster = Cluster::create();
         let wait = Duration::from_secs(3);
         let db = Database::new(&cluster.url(), wait, wait).unwrap();
@@ -107,7 +111,6 @@ impl Run {
             started_at: now,
         };
         let id = Uuid::new_v4();
-        let condition = Condition::PriceBreakout;
         store::put_rule(
             &state.db,
             id,
@@ -379,4 +382,273 @@ async fn conflicts_and_corrections_late_in_the_page_cancel_only_affected_crossin
         .poll(&run.state, &run.rules, &watches, now)
         .await;
     run.assert_triggers(&[&watches[0], &watches[3]]).await;
+}
+
+#[tokio::test]
+async fn heartbeats_preserve_baseline_evidence_until_the_next_page_is_checked() {
+    let now = timestamp("2026-05-01T12:02:05Z").unwrap();
+    let start = now - TimeDelta::seconds(125);
+    let watches = ["BEFORE", "AFTER", "CLASH", "REVISED"].map(watch);
+    let mut rows = Vec::new();
+    let mut next = Vec::new();
+    for (i, w) in watches.iter().enumerate() {
+        let mut first = sample(w, 1, start, "100");
+        let mut beat = sample(w, 2, start, "100");
+        beat["event"]["kind"] = json!("heartbeat");
+        beat["event"]["payload"] = json!({});
+        rows.extend([first.clone(), beat]);
+        let crossing = sample(w, 3, start + TimeDelta::minutes(1), "102");
+        first["event"]["receive_ts"] = json!(now.timestamp_nanos_opt().unwrap().to_string());
+        match i {
+            0 => next.extend([first, crossing]),
+            1 => next.extend([crossing, first]),
+            2 => next.extend([crossing, sample(w, 1, start, "103")]),
+            _ => {
+                let mut correction = sample(w, 4, start, "103");
+                correction["event"]["kind"] = json!("correction");
+                correction["event"]["revision"] = json!("1");
+                correction["event"]["payload"] = json!({
+                    "target_epoch":"1","target_seq":"1",
+                    "replacement":{"kind":"bar_closed","payload":correction["event"]["payload"]}
+                });
+                next.extend([crossing, correction]);
+            }
+        }
+    }
+    let cut = rows.len();
+    rows.extend(next);
+    number(&mut rows);
+    let run = Run::start(now, rows).await;
+    run.feed.lock().unwrap().limit = cut;
+    let mut bars = market::Bars::default();
+    bars.poll(&run.state, &run.rules, &watches, now).await;
+    run.assert_triggers(&[]).await;
+    bars.poll(&run.state, &run.rules, &watches, now).await;
+    run.assert_triggers(&[&watches[0], &watches[1]]).await;
+    let db = &run.state.db;
+    let committed = store::list_alerts(db, 10, None, false).await.unwrap();
+    assert_eq!(committed.len(), 2);
+    // A conflict on a later page must not rewrite either committed delivery.
+    {
+        let mut feed = run.feed.lock().unwrap();
+        feed.rows
+            .push(sample(&watches[0], 3, start + TimeDelta::minutes(1), "99"));
+        number(&mut feed.rows);
+    }
+    bars.poll(&run.state, &run.rules, &watches, now).await;
+    let current = store::list_alerts(db, 10, None, false).await.unwrap();
+    assert_eq!(current.len(), 2);
+    for (old, new) in committed.iter().zip(&current) {
+        assert_eq!(new.id, old.id);
+        assert_eq!(new.deliveries.len(), 1);
+        assert_eq!(new.deliveries[0].id, old.deliveries[0].id);
+        assert_eq!(new.duplicate_count, 0);
+    }
+}
+
+#[tokio::test]
+async fn a_confirmed_return_after_a_gap_rearms_the_alert_and_retries_the_same_page() {
+    use crate::notifications::{model::DeliveryStatus, store::silence};
+    let now = timestamp("2026-05-01T12:02:05Z").unwrap();
+    let start = now - TimeDelta::seconds(125);
+    let watches = [watch("UP")];
+    let mut rows = vec![
+        sample(&watches[0], 1, start, "100"),
+        sample(&watches[0], 2, start + TimeDelta::minutes(1), "102"),
+        sample(&watches[0], 4, start + TimeDelta::minutes(2), "103"),
+        sample(&watches[0], 6, start + TimeDelta::minutes(3), "101"),
+        sample(&watches[0], 7, start + TimeDelta::minutes(4), "102"),
+    ];
+    number(&mut rows);
+    let run = Run::start(now, rows).await;
+    let db = &run.state.db;
+    let mut bars = market::Bars::default();
+    run.feed.lock().unwrap().limit = 2;
+    bars.poll(&run.state, &run.rules, &watches, now).await;
+    let first = store::list_alerts(db, 10, None, false)
+        .await
+        .unwrap()
+        .pop()
+        .unwrap();
+    let request = serde_json::from_value(json!({
+        "until": Utc::now() + TimeDelta::hours(1), "reason": "synthetic first crossing"
+    }))
+    .unwrap();
+    silence::change(
+        db,
+        silence::Target::Alert(first.id.parse().unwrap()),
+        Some(request),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    run.feed.lock().unwrap().limit = 1;
+    bars.poll(
+        &run.state,
+        &run.rules,
+        &watches,
+        now + TimeDelta::minutes(1),
+    )
+    .await;
+    let unchanged = store::list_alerts(db, 10, None, false).await.unwrap();
+    assert_eq!(unchanged.len(), 1);
+    assert_eq!(unchanged[0].incident_active, Some(true));
+
+    // Let the recovery commit, then fail the new alert's outbox insert.
+    let mut conn = db.connection().await.unwrap();
+    sqlx::query("ALTER TABLE app.notification_outbox ADD CONSTRAINT stop_alert CHECK (kind <> 'alert') NOT VALID")
+        .execute(&mut *conn).await.unwrap();
+    run.feed.lock().unwrap().limit = 2;
+    let later = now + TimeDelta::minutes(3);
+    bars.poll(&run.state, &run.rules, &watches, later).await;
+    let partial = store::list_alerts(db, 10, None, false).await.unwrap();
+    assert_eq!(partial.len(), 2);
+    assert_eq!(partial[0].phase, Phase::Recovered);
+    assert_eq!(partial[0].incident_active, Some(false));
+    sqlx::query("ALTER TABLE app.notification_outbox DROP CONSTRAINT stop_alert")
+        .execute(&mut *conn)
+        .await
+        .unwrap();
+    drop(conn);
+    bars.poll(&run.state, &run.rules, &watches, later).await;
+    assert_eq!(
+        run.feed.lock().unwrap().calls,
+        [None, Some(0), None, Some(2), None, Some(3), None, Some(3)]
+    );
+    run.feed.lock().unwrap().limit = usize::MAX;
+    market::Bars::default()
+        .poll(&run.state, &run.rules, &watches, later)
+        .await;
+    let alerts = store::list_alerts(db, 10, None, false).await.unwrap();
+    assert_eq!(alerts.len(), 3);
+    assert_eq!(alerts[2].id, first.id);
+    assert_eq!(alerts[1].id, partial[0].id);
+    assert!(alerts[2].silenced_until.is_some());
+    assert!(alerts[0].silenced_until.is_none() && alerts[1].silenced_until.is_none());
+    for (alert, (minute, kind, active)) in alerts.iter().zip([
+        (5, DeliveryKind::Alert, true),
+        (4, DeliveryKind::Recovery, false),
+        (2, DeliveryKind::Alert, false),
+    ]) {
+        assert_eq!(alert.observed_at, start + TimeDelta::minutes(minute));
+        assert_eq!(alert.incident_active, Some(active));
+        assert_eq!(alert.duplicate_count, 0);
+        assert_eq!(alert.deliveries.len(), 1);
+        assert_eq!(alert.deliveries[0].kind, kind);
+        assert_eq!(alert.deliveries[0].status, DeliveryStatus::Pending);
+    }
+}
+
+#[tokio::test]
+async fn a_breakdown_recovers_only_on_a_trustworthy_new_baseline() {
+    let now = timestamp("2026-05-01T12:02:05Z").unwrap();
+    let start = now - TimeDelta::seconds(125);
+    let mut w = watch("DOWN");
+    w.above = None;
+    w.below = Some("99".into());
+    let mut rows = vec![
+        sample(&w, 1, start, "100"),
+        sample(&w, 2, start + TimeDelta::minutes(1), "98"),
+        sample(&w, 4, start + TimeDelta::minutes(2), "99"),
+        sample(&w, 4, start + TimeDelta::minutes(2), "98"),
+        sample(&w, 6, start + TimeDelta::minutes(3), "99"),
+        sample(&w, 7, start + TimeDelta::minutes(4), "98"),
+    ];
+    number(&mut rows);
+    let run = Run::start_for(now, rows, Condition::PriceBreakdown).await;
+    let watches = [w];
+    let mut bars = market::Bars::default();
+    run.feed.lock().unwrap().limit = 2;
+    for offset in 0..=1 {
+        bars.poll(
+            &run.state,
+            &run.rules,
+            &watches,
+            now + TimeDelta::minutes(offset),
+        )
+        .await;
+    }
+    let db = &run.state.db;
+    let active = store::list_alerts(db, 10, None, false).await.unwrap();
+    assert_eq!(active.len(), 1);
+    assert_eq!(active[0].incident_active, Some(true));
+    run.feed.lock().unwrap().limit = 1;
+    bars.poll(
+        &run.state,
+        &run.rules,
+        &watches,
+        now + TimeDelta::minutes(2),
+    )
+    .await;
+    let recovered = store::list_alerts(db, 10, None, false).await.unwrap();
+    assert_eq!(recovered.len(), 2);
+    assert_eq!(recovered[0].deliveries[0].kind, DeliveryKind::Recovery);
+    assert_eq!(recovered[0].observed_at, start + TimeDelta::minutes(4));
+    bars.poll(
+        &run.state,
+        &run.rules,
+        &watches,
+        now + TimeDelta::minutes(3),
+    )
+    .await;
+    let latest = store::list_alerts(db, 10, None, false).await.unwrap();
+    assert_eq!(latest.len(), 3);
+    assert_eq!(latest[0].deliveries[0].kind, DeliveryKind::Alert);
+    assert_eq!(latest[0].incident_active, Some(true));
+    assert_eq!(latest[2].incident_active, Some(false));
+}
+
+#[tokio::test]
+async fn a_conflicting_heartbeat_invalidates_only_comparisons_spanning_its_position() {
+    let now = timestamp("2026-05-01T12:02:05Z").unwrap();
+    let start = now - TimeDelta::seconds(125);
+    let watches = ["SAMEPAGE", "ACROSS", "REPLAY", "AFTER", "BEFORE"].map(watch);
+    let mut rows = Vec::new();
+    let mut beats = Vec::new();
+    let mut final_page = Vec::new();
+    for (i, w) in watches.iter().enumerate() {
+        let heartbeat = |seq| {
+            let mut beat = sample(w, seq, start, "100");
+            beat["event"]["kind"] = json!("heartbeat");
+            beat["event"]["payload"] = json!({});
+            beat
+        };
+        let prefix = [sample(w, 1, start, "100"), heartbeat(2)];
+        if i == 0 {
+            final_page.extend(prefix);
+            final_page.push(heartbeat(3));
+        } else {
+            rows.extend(prefix);
+            beats.push(heartbeat(3));
+        }
+        let crossing = sample(w, 4, start + TimeDelta::minutes(1), "102");
+        let mut repeat = heartbeat(if i == 3 { 5 } else { 2 });
+        repeat["event"]["receive_ts"] = json!(now.timestamp_nanos_opt().unwrap().to_string());
+        if matches!(i, 0 | 1 | 3) {
+            repeat["event"]["kind"] = json!("status");
+            repeat["event"]["payload"] = json!({"state":"disconnected"});
+        }
+        if i == 4 {
+            final_page.extend([repeat, crossing]);
+        } else {
+            final_page.extend([crossing, repeat]);
+        }
+    }
+    let limits = [rows.len(), beats.len(), final_page.len()];
+    rows.extend(beats);
+    rows.extend(final_page);
+    number(&mut rows);
+    let run = Run::start(now, rows).await;
+    let mut bars = market::Bars::default();
+    for limit in limits {
+        run.feed.lock().unwrap().limit = limit;
+        bars.poll(&run.state, &run.rules, &watches, now).await;
+    }
+    run.assert_triggers(&[&watches[2], &watches[3], &watches[4]])
+        .await;
+    let alerts = store::list_alerts(&run.state.db, 10, None, false)
+        .await
+        .unwrap();
+    assert_eq!(alerts.len(), 3);
+    assert!(alerts.iter().all(|alert| alert.deliveries.len() == 1));
 }
