@@ -20,7 +20,7 @@
       "source": "运行 cargo test --locked --offline market_stream::replay。用固定时钟、十进制和超出 JavaScript 安全整数的序号构造合成快照、增量、重置和永续合约上下文。"
     },
     "src/market_stream/transport_tests.rs": {
-      "sha256": "b2cca04ddffb4798fab2f4fffd8fdf4df32bb3069264f9dc879c124115d565d3",
+      "sha256": "c109c527b8fa586fd523049d9669d329f856cd4d0281f88a3a9a97c6d1e7fdd6",
       "generator": "src/market_stream/fixture.rs",
       "seed": "fixed",
       "source": "运行 cargo test --lib --locked --offline websocket_。通过随机数字回环端口投递固定 F1 快照和 WAL 位置，验证两种回环 Host 的浏览器会话升级、许可、续接、重置与额度。 另以受控等待、心跳和固定长度的合成游标验证在途退出、退订、分页写入、超长帧和重置。"

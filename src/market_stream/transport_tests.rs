@@ -19,6 +19,7 @@ struct Browser {
 #[derive(Default)]
 struct InitialPage {
     requests: AtomicUsize,
+    total_requests: AtomicUsize,
     cursor_bytes: AtomicUsize,
     pause: AtomicBool,
     started: Notify,
@@ -83,6 +84,7 @@ impl Fixture {
                             assert_private_proxy(&headers);
                             assert_eq!(params["source"], "synthetic");
                             assert_eq!(params["limit"], "64");
+                            initial.total_requests.fetch_add(1, Ordering::SeqCst);
                             let mut reply = match params["after"].as_str() {
                                 "0" => {
                                     if initial.requests.fetch_add(1, Ordering::SeqCst) == 0
@@ -554,4 +556,73 @@ async fn websocket_upgrade_reports_503_only_after_finance_failure() {
         StatusCode::SERVICE_UNAVAILABLE,
     )
     .await;
+}
+
+#[tokio::test]
+async fn websocket_server_ping_keeps_the_same_pending_read() {
+    let fixture = Fixture::start(false).await;
+    let browser = fixture.login().await;
+    let mut client = fixture.connect(&browser).await;
+    // Establish the connection's heartbeat clock before moving near the first Ping.
+    command(&mut client, r#"{"type":"unsubscribe"}"#).await;
+    assert_eq!(frame(&mut client).await["type"], "unsubscribed");
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(14)).await;
+    tokio::time::resume();
+
+    fixture.initial.pause.store(true, Ordering::SeqCst);
+    command(&mut client, SUBSCRIBE).await;
+    timeout(IO_TIMEOUT, fixture.initial.started.notified())
+        .await
+        .unwrap();
+    let ping = timeout(IO_TIMEOUT, client.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(matches!(ping, SocketMessage::Ping(_)));
+    // As in a browser, Tungstenite replies without an application command.
+    client.flush().await.unwrap();
+    fixture.initial.release.notify_one();
+    expect_snapshot_and_checkpoint(&mut client, SEQ, "1").await;
+    assert_eq!(fixture.initial.requests.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn websocket_unresponsive_peer_releases_its_subscription_and_stops_wal_reads() {
+    let fixture = Fixture::start(false).await;
+    let browser = fixture.login().await;
+    let mut client = fixture.connect(&browser).await;
+    command(&mut client, SUBSCRIBE).await;
+    expect_snapshot_and_checkpoint(&mut client, SEQ, "1").await;
+    assert_eq!(fixture.quota_active(&browser).await, 1);
+    // Observe the Ping at the TCP boundary, without polling Tungstenite.
+    // Its next WebSocket read would automatically reply.
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(16)).await;
+    tokio::time::resume();
+    let MaybeTlsStream::Plain(tcp) = client.get_ref() else {
+        panic!("expected a loopback stream");
+    };
+    let mut header = [0u8; 1];
+    assert_eq!(
+        timeout(IO_TIMEOUT, tcp.peek(&mut header))
+            .await
+            .unwrap()
+            .unwrap(),
+        1
+    );
+    assert_eq!(header[0], 0x89); // FIN and the RFC 6455 Ping opcode
+    assert_eq!(fixture.quota_active(&browser).await, 1);
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(31)).await;
+    tokio::time::resume();
+    fixture.wait_for_quota(&browser, 0).await;
+    let reads = fixture.initial.total_requests.load(Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_millis(350)).await;
+    assert_eq!(fixture.initial.total_requests.load(Ordering::SeqCst), reads);
+    let mut replacement = fixture.connect(&browser).await;
+    command(&mut replacement, SUBSCRIBE).await;
+    expect_snapshot_and_checkpoint(&mut replacement, SEQ, "1").await;
+    assert_eq!(fixture.quota_active(&browser).await, 1);
 }
