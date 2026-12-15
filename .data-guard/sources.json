@@ -121,6 +121,12 @@
       "seed": "fixed",
       "source": "手写的 HTTPS 投递与重试源码。tests/test_site_watchdog_notify.py 使用临时配置及传输替身生成固定状态、合成请求与投递结果。"
     },
+    "src/notifications/worker/quiet.sql": {
+      "sha256": "cfa40092fd49b7cfcf0f5f35d46ac895b30806b1c79e6ea939c82edb6566ea61",
+      "generator": "src/notifications/worker/store.rs",
+      "seed": "fixed",
+      "source": "手写的每日静默边界 SQL，按非默认源码路径登记。store.rs 在编译时包含查询。运行 cargo test --locked --offline --test api notifications_worker::quiet，在隔离 PostgreSQL 中用合成事件、固定 UTC 时钟和模拟邮件通道验证领取时刻及延迟审计。文件中不含实际投递数据。"
+    },
     "src/notifications/worker/reserve.sql": {
       "sha256": "6099c5b8568646714e6598ca4ba9aa0b7f1fb4881b669bd9b4977b72b0d45d5f",
       "generator": "src/notifications/worker/store.rs",
