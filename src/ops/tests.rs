@@ -273,6 +273,112 @@ fn quality_rejects_unknown_fields_excess_size_and_impossible_counts() {
     assert_eq!(read(&config), unavailable);
 }
 
+fn read_quality_page(config: &OpsConfig, query: Value) -> Value {
+    serde_json::to_value(quality::QualityGapsPage::read(
+        config,
+        serde_json::from_value(query).unwrap(),
+    ))
+    .unwrap()
+}
+
+#[test]
+fn quality_pages_keep_file_order_for_ties_across_streams() {
+    let directory = tempfile::tempdir_in("/tmp").unwrap();
+    let path = directory.path().join("quality.json");
+    let config = OpsConfig {
+        quality_status_file: Some(path.clone()),
+        ..Default::default()
+    };
+    let mut snapshot = quality_fixture();
+    // Count identifies the original position. Each timestamp spans both streams.
+    for (index, stream) in snapshot["streams"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .enumerate()
+    {
+        let sample = stream["reports"][0].clone();
+        stream["reports"] = Value::Array(
+            (0..64)
+                .map(|row| {
+                    let position = index * 64 + row;
+                    let mut report = sample.clone();
+                    report["count"] = json!(position.to_string());
+                    report["from_ts"] = json!((position % 3).to_string());
+                    report["to_ts"] = report["from_ts"].clone();
+                    report
+                })
+                .collect(),
+        );
+    }
+    write(&path, snapshot);
+    let expected: Vec<_> = (0..3)
+        .rev()
+        .flat_map(|tick| (tick..128).step_by(3))
+        .map(|position| position.to_string())
+        .collect();
+    for (offset, limit) in [
+        (0, 20),
+        (20, 20),
+        (39, 20),
+        (0, 100),
+        (100, 100),
+        (127, 1),
+        (128, 20),
+        (usize::MAX, 20),
+    ] {
+        let page = read_quality_page(&config, json!({"offset":offset, "limit":limit}));
+        let start = offset.min(expected.len());
+        let end = (start + limit).min(expected.len());
+        let positions: Vec<_> = page["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| item["count"].as_str().unwrap())
+            .collect();
+        assert_eq!(positions, &expected[start..end]);
+        assert_eq!(
+            page["next_offset"],
+            json!((end < expected.len()).then_some(end))
+        );
+        assert_eq!(page["coverage"][0]["product"], "trades");
+        assert_eq!(page["coverage"][1]["product"], "book");
+    }
+}
+
+#[test]
+fn quality_accepts_escaped_counts_and_validates_excluded_reports() {
+    let directory = tempfile::tempdir_in("/tmp").unwrap();
+    let path = directory.path().join("quality.json");
+    let config = OpsConfig {
+        quality_status_file: Some(path.clone()),
+        ..Default::default()
+    };
+    let mut snapshot = quality_fixture();
+    let page = || read_quality_page(&config, json!({"product":"trades", "offset":1}));
+    let escaped = snapshot
+        .to_string()
+        .replace("9007199254740997", r"900719925474099\u0037");
+    fs::write(&path, escaped).unwrap();
+    assert_eq!(page()["items"][0]["count"], "9007199254740997");
+
+    for invalid in [
+        json!(1),
+        json!("01"),
+        json!("+1"),
+        json!("1 "),
+        json!("18446744073709551616"),
+    ] {
+        snapshot["streams"][1]["reports"][0]["count"] = invalid;
+        write(&path, snapshot.clone());
+        assert_eq!(page()["state"], "unavailable");
+    }
+    let mut snapshot = quality_fixture();
+    snapshot["streams"][0]["reports"][1]["to_ts"] = json!("0");
+    write(&path, snapshot);
+    assert_eq!(page()["state"], "unavailable");
+}
+
 #[test]
 fn ops_paths_are_absolute_private_and_require_a_status_for_restore() {
     let directory = tempfile::tempdir_in("/tmp").unwrap();
