@@ -125,3 +125,164 @@ fn book_conflicting_or_regressed_snapshots_cannot_restore_synchronization() {
     assert!(matches!(book.state(), BookState::SnapshotRequired));
     assert!(book.levels.is_none());
 }
+
+fn levels_at(prices: &[&str]) -> Vec<BookLevel> {
+    prices
+        .iter()
+        .map(|price| BookLevel::new((*price).into(), "1.0000".into()))
+        .collect()
+}
+
+fn depth(seq: u64, bids: Vec<BookLevel>, asks: Vec<BookLevel>) -> WalRecord {
+    record(
+        seq,
+        "SYNTH.XNYS",
+        Message::MarketMessageOneOf2(Box::new(MarketMessageOneOf2::new(
+            market_message_one_of_2::Kind::Snapshot,
+            BookSnapshot::new(asks, bids),
+        ))),
+    )
+}
+
+#[test]
+fn quote_matches_ordered_depth_and_keeps_the_last_accepted_observation() {
+    let initial = depth(
+        1,
+        levels_at(&["9.80", "10.00", "9.9"]),
+        levels_at(&["11", "10.0500", "10.300"]),
+    );
+    let mut change = delta(2, "SYNTH.XNYS");
+    let Message::MarketMessageOneOf3(updates) = change.event.message.as_mut() else {
+        unreachable!();
+    };
+    updates.payload.updates.push(BookUpdate::new(
+        "9.9000".into(),
+        "3.400".into(),
+        BookSide::Bid,
+    ));
+    change.event.exchange_ts = Some("100".into());
+    change.event.receive_ts = "101".into();
+    let mut repeat = change.clone();
+    repeat.position = "3".into();
+    repeat.event.exchange_ts = None;
+    repeat.event.receive_ts = "102".into();
+    let page = [initial, change, repeat];
+    let read = || FoldedBook::read(&query(), &page).ok().unwrap();
+    let full = read();
+    let observed = full.observation.unwrap();
+    assert_eq!(observed.position, "2");
+    assert_eq!(observed.exchange_ts.as_deref(), Some("100"));
+    assert_eq!(observed.receive_ts, "101");
+    let (bids, asks) = full.levels.unwrap().into_book();
+    assert_eq!(bids.len(), 2);
+    assert_eq!(bids[0], BookLevel::new("9.9000".into(), "3.400".into()));
+    assert_eq!(bids[1].price, "9.80");
+    assert_eq!(asks.len(), 3);
+    assert_eq!(asks[0], BookLevel::new("10.05".into(), "2.1000".into()));
+    assert_eq!(asks[1].price, "10.300");
+    assert_eq!(asks[2].price, "11");
+    let (bid, ask) = read().levels.unwrap().into_quote();
+    assert_eq!(bid.as_ref(), bids.first());
+    assert_eq!(ask.as_ref(), asks.first());
+}
+
+#[test]
+fn rejects_bad_snapshot_levels_even_when_replaced_by_a_later_snapshot() {
+    for (price, quantity) in [
+        ("10.0", "1"), // Decimal duplicate of 10.00 on the same side.
+        ("01", "1"),
+        ("12.", "1"),
+        ("+1", "1"),
+        ("11", "0.00"),
+        ("11", "-0.1"),
+        ("11", "1e2"),
+        ("11", "12345678901234567890123456789"),
+    ] {
+        let mut bids = levels_at(&["10.00"]);
+        bids.push(BookLevel::new(price.into(), quantity.into()));
+        let page = [depth(1, bids, vec![]), snapshot(2, "SYNTH.XNYS")];
+        assert!(matches!(
+            FoldedBook::read(&query(), &page),
+            Err(MarketReadError::InvalidResponse)
+        ));
+    }
+}
+
+#[test]
+fn each_side_can_hold_the_limit_but_an_extra_distinct_price_is_rejected() {
+    let side = |start: usize| {
+        (start..start + MAX_BOOK_LEVELS)
+            .map(|n| BookLevel::new(n.to_string(), "1".into()))
+            .collect()
+    };
+    let mut page = vec![depth(1, side(1), side(1 + MAX_BOOK_LEVELS))];
+    let (bid, ask) = FoldedBook::read(&query(), &page)
+        .ok()
+        .unwrap()
+        .levels
+        .unwrap()
+        .into_quote();
+    assert_eq!(bid.unwrap().price, MAX_BOOK_LEVELS.to_string());
+    assert_eq!(ask.unwrap().price, (1 + MAX_BOOK_LEVELS).to_string());
+    let update = |seq, price: &str| {
+        let one = BookUpdate::new(price.into(), "2.0".into(), BookSide::Bid);
+        record(
+            seq,
+            "SYNTH.XNYS",
+            Message::MarketMessageOneOf3(Box::new(MarketMessageOneOf3::new(
+                market_message_one_of_3::Kind::Delta,
+                BookDelta::new(vec![one]),
+            ))),
+        )
+    };
+    page.push(update(2, "1.00"));
+    assert!(FoldedBook::read(&query(), &page).is_ok());
+    page.push(update(3, "1.01"));
+    assert!(matches!(
+        FoldedBook::read(&query(), &page),
+        Err(MarketReadError::InvalidResponse)
+    ));
+}
+
+#[test]
+fn full_wal_window_projects_the_last_updates_after_repeated_deletions() {
+    let side = |start: i32| {
+        (start..start + 20)
+            .map(|price| BookLevel::new(price.to_string(), "1".into()))
+            .collect()
+    };
+    let mut page = vec![depth(1, side(980), side(1001))];
+    for seq in 2..=128 {
+        let mut updates = Vec::with_capacity(8);
+        for offset in 1_i32..=4 {
+            for (side, price) in [
+                (BookSide::Bid, 1000 - offset),
+                (BookSide::Ask, 1000 + offset),
+            ] {
+                let quantity = if seq % 23 == 0 {
+                    "0.0000".into()
+                } else {
+                    format!("{seq}.{offset:04}")
+                };
+                updates.push(BookUpdate::new(price.to_string(), quantity, side));
+            }
+        }
+        page.push(record(
+            seq,
+            "SYNTH.XNYS",
+            Message::MarketMessageOneOf3(Box::new(MarketMessageOneOf3::new(
+                market_message_one_of_3::Kind::Delta,
+                BookDelta::new(updates),
+            ))),
+        ));
+    }
+    let observed = FoldedBook::read(&query(), &page).ok().unwrap();
+    assert_eq!(observed.observation.unwrap().seq, "128");
+    let (bids, asks) = observed.levels.unwrap().into_book();
+    assert_eq!((bids.len(), asks.len()), (20, 20));
+    for side in [bids, asks] {
+        assert_eq!(side[0].quantity, "128.0001");
+        assert_eq!(side[3].quantity, "128.0004");
+        assert_eq!(side[4].quantity, "1");
+    }
+}

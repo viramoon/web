@@ -55,10 +55,23 @@ impl From<&WalRecord> for Observation {
     }
 }
 
+// The WAL window owns the text until the response is built. A quote only
+// needs the two best prices, and a later delta can replace either side.
+struct Level<'a> {
+    price: &'a str,
+    quantity: &'a str,
+}
+
+impl Level<'_> {
+    fn into_owned(self) -> BookLevel {
+        BookLevel::new(self.price.into(), self.quantity.into())
+    }
+}
+
 #[derive(Default)]
-struct Levels {
-    bids: BTreeMap<Decimal, BookLevel>,
-    asks: BTreeMap<Decimal, BookLevel>,
+struct Levels<'a> {
+    bids: BTreeMap<Decimal, Level<'a>>,
+    asks: BTreeMap<Decimal, Level<'a>>,
 }
 
 fn decimal(value: &str) -> Result<Decimal, MarketReadError> {
@@ -78,12 +91,12 @@ fn decimal(value: &str) -> Result<Decimal, MarketReadError> {
     Decimal::from_str_exact(value).map_err(|_| MarketReadError::InvalidResponse)
 }
 
-impl Levels {
+impl<'a> Levels<'a> {
     fn update(
         &mut self,
         side: BookSide,
-        price: &str,
-        quantity: &str,
+        price: &'a str,
+        quantity: &'a str,
         snapshot: bool,
     ) -> Result<(), MarketReadError> {
         let number = decimal(price)?;
@@ -92,29 +105,47 @@ impl Levels {
             BookSide::Bid => &mut self.bids,
             BookSide::Ask => &mut self.asks,
         };
-        if amount < Decimal::ZERO
-            || (snapshot && (amount.is_zero() || levels.contains_key(&number)))
-        {
+        if amount < Decimal::ZERO || (snapshot && amount.is_zero()) {
             return Err(MarketReadError::InvalidResponse);
         }
         if amount.is_zero() {
             levels.remove(&number);
         } else {
-            levels.insert(number, BookLevel::new(price.into(), quantity.into()));
-        }
-        if levels.len() > MAX_BOOK_LEVELS {
-            return Err(MarketReadError::InvalidResponse);
+            // A failed snapshot is discarded as a whole. The insertion also
+            // detects duplicate decimal prices, including a change of scale.
+            let previous = levels.insert(number, Level { price, quantity });
+            if (snapshot && previous.is_some()) || levels.len() > MAX_BOOK_LEVELS {
+                return Err(MarketReadError::InvalidResponse);
+            }
         }
         Ok(())
     }
+
+    fn into_book(self) -> (Vec<BookLevel>, Vec<BookLevel>) {
+        (
+            self.bids
+                .into_values()
+                .rev()
+                .map(Level::into_owned)
+                .collect(),
+            self.asks.into_values().map(Level::into_owned).collect(),
+        )
+    }
+
+    fn into_quote(self) -> (Option<BookLevel>, Option<BookLevel>) {
+        (
+            self.bids.into_values().next_back().map(Level::into_owned),
+            self.asks.into_values().next().map(Level::into_owned),
+        )
+    }
 }
 
-struct FoldedBook {
-    levels: Option<Levels>,
+struct FoldedBook<'a> {
+    levels: Option<Levels<'a>>,
     observation: Option<Observation>,
 }
 
-impl FoldedBook {
+impl<'a> FoldedBook<'a> {
     fn state(&self) -> BookState {
         match (&self.levels, &self.observation) {
             (Some(_), _) => BookState::Observed,
@@ -123,8 +154,8 @@ impl FoldedBook {
         }
     }
 
-    fn read(query: &WindowQuery, records: &[WalRecord]) -> Result<Self, MarketReadError> {
-        let mut levels: Option<Levels> = None;
+    fn read(query: &WindowQuery, records: &'a [WalRecord]) -> Result<Self, MarketReadError> {
+        let mut levels: Option<Levels<'_>> = None;
         let mut observation = None;
         let mut prior: Option<(u64, u64, &Message)> = None;
         for record in records
@@ -151,12 +182,12 @@ impl FoldedBook {
                 if (epoch, seq) <= (old_epoch, old_seq) {
                     // A regressed position or conflicting repeat cannot establish a new baseline.
                     levels = None;
-                    observation = Some(record.into());
+                    observation = Some(record);
                     continue;
                 }
                 if epoch != old_epoch || old_seq.checked_add(1) != Some(seq) {
                     levels = None;
-                    observation = Some(record.into());
+                    observation = Some(record);
                 }
             }
             prior = Some((epoch, seq, message));
@@ -172,7 +203,7 @@ impl FoldedBook {
                         }
                     }
                     levels = Some(next);
-                    observation = Some(record.into());
+                    observation = Some(record);
                 }
                 Message::MarketMessageOneOf3(delta) => {
                     if let Some(current) = &mut levels {
@@ -180,11 +211,11 @@ impl FoldedBook {
                             current.update(update.side, &update.price, &update.quantity, false)?;
                         }
                     }
-                    observation = Some(record.into());
+                    observation = Some(record);
                 }
                 Message::MessageOneOf3(_) | Message::MessageOneOf4(_) => {
                     levels = None;
-                    observation = Some(record.into());
+                    observation = Some(record);
                 }
                 Message::MessageOneOf2(correction)
                     if matches!(
@@ -194,20 +225,20 @@ impl FoldedBook {
                     ) =>
                 {
                     levels = None;
-                    observation = Some(record.into());
+                    observation = Some(record);
                 }
                 Message::MessageOneOf6(status)
                     if status.payload.state == ConnectionState::Disconnected =>
                 {
                     levels = None;
-                    observation = Some(record.into());
+                    observation = Some(record);
                 }
                 _ => {}
             }
         }
         Ok(Self {
             levels,
-            observation,
+            observation: observation.map(Observation::from),
         })
     }
 }
@@ -254,10 +285,10 @@ fn book_level_array() -> RefOr<Schema> {
         .into()
 }
 
-async fn depth_observation(
+async fn depth_window(
     state: AppState,
-    query: WindowQuery,
-) -> Result<(MarketViewMetadata, FoldedBook), MarketReadError> {
+    query: &WindowQuery,
+) -> Result<(MarketViewMetadata, Vec<WalRecord>), MarketReadError> {
     if query.channel.is_none()
         || query.from.is_some()
         || query.until.is_some()
@@ -265,9 +296,7 @@ async fn depth_observation(
     {
         return Err(MarketReadError::InvalidQuery);
     }
-    let (metadata, records) = read_window(&state, &query).await?;
-    let book = FoldedBook::read(&query, &records)?;
-    Ok((metadata, book))
+    read_window(&state, query).await
 }
 
 #[utoipa::path(get, path = "/api/v1/market/book", operation_id = "marketBook", params(WindowQuery),
@@ -289,15 +318,10 @@ pub(super) async fn book(
                 .ok_or(MarketReadError::DepthFocusRequired)?,
         );
     }
-    let (metadata, book) = depth_observation(state, query).await?;
+    let (metadata, records) = depth_window(state, &query).await?;
+    let book = FoldedBook::read(&query, &records)?;
     let state = book.state();
-    let (bids, asks) = match book.levels {
-        Some(levels) => (
-            Some(levels.bids.into_values().rev().collect()),
-            Some(levels.asks.into_values().collect()),
-        ),
-        None => (None, None),
-    };
+    let (bids, asks) = book.levels.map(Levels::into_book).unzip();
     Ok(Json(MarketBook {
         metadata,
         state,
@@ -317,15 +341,11 @@ pub(super) async fn quotes(
     State(state): State<AppState>,
     query: Result<Query<WindowQuery>, QueryRejection>,
 ) -> Result<Json<MarketQuote>, MarketReadError> {
-    let (metadata, book) = depth_observation(state, parsed(query)?).await?;
+    let query = parsed(query)?;
+    let (metadata, records) = depth_window(state, &query).await?;
+    let book = FoldedBook::read(&query, &records)?;
     let state = book.state();
-    let (bid, ask) = match book.levels {
-        Some(levels) => (
-            levels.bids.into_values().next_back(),
-            levels.asks.into_values().next(),
-        ),
-        None => (None, None),
-    };
+    let (bid, ask) = book.levels.map(Levels::into_quote).unwrap_or_default();
     Ok(Json(MarketQuote {
         metadata,
         state,

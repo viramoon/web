@@ -39,8 +39,13 @@ pub(crate) fn valid_token(value: &str) -> bool {
 }
 
 pub(crate) fn parse_u64(value: &str) -> Option<u64> {
-    let number: u64 = value.parse().ok()?;
-    (number.to_string() == value).then_some(number)
+    // Rust's unsigned parser also accepts leading '+' and zeroes. A canonical
+    // nonzero integer starts with 1..9. The parser checks the rest and overflow.
+    match value.as_bytes() {
+        b"0" => Some(0),
+        [b'1'..=b'9', ..] => value.parse().ok(),
+        _ => None,
+    }
 }
 
 #[derive(Clone, Serialize, ToSchema)]
@@ -94,5 +99,24 @@ impl<'de> Deserialize<'de> for InstrumentId {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         Self::parse(String::deserialize(deserializer)?)
             .ok_or_else(|| de::Error::custom("invalid instrument identifier"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_u64;
+
+    #[test]
+    fn accepts_only_canonical_unsigned_decimal_strings() {
+        for number in [0, 1, 9, 10, 100, u64::MAX - 1, u64::MAX] {
+            let plain = number.to_string();
+            assert_eq!(parse_u64(&plain), Some(number));
+            for extra in ["+", "-", " ", "0", "0x", "０"] {
+                assert_eq!(parse_u64(&format!("{extra}{plain}")), None);
+            }
+        }
+        for invalid in ["", "1 ", "1.0", "1_0", "1e0", "1\n", "18446744073709551616"] {
+            assert_eq!(parse_u64(invalid), None);
+        }
     }
 }
