@@ -134,10 +134,10 @@
       "source": "手写的投递领取 SQL 模板，按非默认源码路径登记。store.rs 在编译时包含模板，使用固定 SMTP_ROUTE 生成查询。运行 cargo test --locked --test api notifications_worker，在隔离 PostgreSQL 中用合成事件、固定时钟和模拟邮件通道验证预留与延迟审计。文件中不含实际投递数据。"
     },
     "src/notifications/business/tests/bars.rs": {
-      "sha256": "cc1a3f8230384a99903c157c6403cb74e0bdc7a4f2c15528eecca4fe72707a94",
+      "sha256": "db43ad47647248936ed5ab9cb20c09fb432f34756e7829bc2e24e01ecf29bce9",
       "generator": "src/notifications/business/tests/synthetic.rs",
       "seed": "固定分区、价格、UTC 分钟和重放顺序",
-      "source": "运行 cargo test --locked --lib notifications::business::tests::bars。按测试中定义的代次、时间和位置构造合成 WAL 记录，使用随机回环端口、临时令牌与隔离 PostgreSQL，核对多标的共用读取、分区连续性、撤权后恢复和告警业务键。跨页回归覆盖心跳与相同重投、冲突与更正、断档后的上下穿恢复、实例静默及发件箱写入失败后的重试。还核对同页和跨页心跳与断线状态的冲突。"
+      "source": "运行 cargo test --locked --lib notifications::business::tests::bars。按测试中定义的代次、时间和位置构造合成 WAL 记录，使用随机回环端口、临时令牌与隔离 PostgreSQL，核对多标的共用读取、分区连续性、撤权后恢复和告警业务键。跨页回归覆盖心跳与相同重投、冲突与更正、断档后的上下穿恢复、实例静默及发件箱写入失败后的重试。还核对同页及跨页心跳冲突、更正先后次序、有效恢复与失效柱、跨代次更正、非法更正重试及异动依据。"
     }
   }
 }
