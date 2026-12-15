@@ -198,6 +198,8 @@ W14 引入的 finance 提交 `7b874d7` 包含 F14 公开回测筛选与 FCI2 的
 
 `/api/v1/stream/market` 在既有 web 端口升级。入口代理应保留 WebSocket 升级头与浏览器 Origin。握手返回 `503 finance_unavailable` 时先恢复受控的 finance API，再重连。收到重置时清空旧盘口，再以有效快照或游标建立新的订阅。各路径、节流和接续语义见[行情网关接口](docs/api.md#行情自选与推送)。
 
+代理应保留 RFC 6455 Ping/Pong，空闲超时须覆盖探测周期和应答窗口，建议至少 60 秒。若由代理终止 WebSocket 并代答心跳，请在下游独立检测断线并及时断开上游。静止行情时保持一个正常订阅，浏览器应自动回包，无需新增业务帧。模拟静默断链后，首个 Ping 约在 15 秒内发出，再过 30 秒应停止 WAL 请求并释放订阅，可通过 `GET /api/v1/market/subscriptions` 核对。慢读时还要考虑当前页的有界发送和命令排队，队列满时在页尾重新确认连接状态。
+
 ## W8 期权和场所深度
 
 先部署含 F10c 的 finance，再切换 web。使用现有 `FINANCE_BASE_URL`，由 finance 的已授权 IBKR paper 只读行情所有者接入链和调度器、Nasdaq 深度回调、敞口输入快照及已取得的历史链批次。单独启动 finance API 时，这些来源可能未装配。若新读路径返回 `503 finance_unavailable`，除连通性和熔断外，还应检查该来源是否已接入且具有展示许可。上游已接入但不存在相应快照或历史窗口时，保留 404。

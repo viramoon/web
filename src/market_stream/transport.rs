@@ -14,12 +14,15 @@ use axum::{
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
 };
-use futures_util::{Sink, SinkExt};
+use futures_util::{Sink, SinkExt, StreamExt};
 use std::{future::pending, sync::Arc, time::Duration};
 use tokio::{
     sync::{OwnedSemaphorePermit, Semaphore},
-    time::{MissedTickBehavior, interval, timeout},
+    time::timeout,
 };
+
+mod heartbeat;
+use heartbeat::{Activity, Incoming};
 
 const MAX_CONNECTIONS: usize = 16;
 const MAX_WRITE_BYTES: usize = 256 * 1024;
@@ -103,17 +106,6 @@ async fn stopping(shutdown: &mut Option<StreamShutdown>) {
     }
 }
 
-async fn next_command(peer: &mut WebSocket) -> Option<Message> {
-    // Tungstenite queues the pong and flushes it on the next read. Keep
-    // polling here so heartbeats do not cancel the concurrent WAL request.
-    loop {
-        match peer.recv().await?.ok()? {
-            Message::Ping(_) | Message::Pong(_) => continue,
-            message => return Some(message),
-        }
-    }
-}
-
 #[derive(Debug, PartialEq, Eq)]
 enum SendFailure {
     Interrupted,
@@ -129,14 +121,14 @@ fn encode(frame: MarketStreamFrame) -> Result<String, SendFailure> {
     Ok(text)
 }
 
-async fn send(
+async fn send<M: Into<Message>>(
     peer: &mut (impl Sink<Message> + Unpin),
-    messages: impl IntoIterator<Item = String>,
+    messages: impl IntoIterator<Item = M>,
     shutdown: &mut Option<StreamShutdown>,
 ) -> Result<(), SendFailure> {
     let write = async {
         for message in messages {
-            peer.feed(Message::Text(message.into())).await?;
+            peer.feed(message.into()).await?;
         }
         peer.flush().await
     };
@@ -151,7 +143,7 @@ async fn send(
 }
 
 async fn send_control(
-    peer: &mut WebSocket,
+    peer: &mut (impl Sink<Message> + Unpin),
     control: MarketStreamControl,
     shutdown: &mut Option<StreamShutdown>,
 ) -> Result<(), SendFailure> {
@@ -169,39 +161,60 @@ async fn exchange(
     finance: &crate::finance::Finance,
     shutdown: &mut Option<StreamShutdown>,
 ) -> Result<(), SendFailure> {
-    let mut idle_auth = interval(AUTH_INTERVAL);
-    idle_auth.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    let (mut writer, reader) = peer.split();
+    let mut incoming = Incoming::new(reader);
     loop {
-        let subscribed = session.is_subscribed();
-        tokio::select! {
-            () = stopping(shutdown) => return Ok(()),
-            _ = idle_auth.tick(), if !subscribed => {
+        let Some(activity) = incoming
+            .next(
+                &mut writer,
+                session.is_subscribed(),
+                session.poll(finance),
+                shutdown,
+            )
+            .await?
+        else {
+            return Ok(());
+        };
+        match activity {
+            Activity::IdleCheck => {
                 if let Err(code) = session.authorize() {
-                    return send_control(peer, MarketStreamControl::Error { code }, shutdown).await;
+                    return send_control(
+                        &mut writer,
+                        MarketStreamControl::Error { code },
+                        shutdown,
+                    )
+                    .await;
                 }
             }
-            input = next_command(peer) => {
+            Activity::Command(input) => {
                 let control = match input {
-                    Some(Message::Text(text)) => match session.command(text.as_str()) {
+                    Message::Text(text) => match session.command(text.as_str()) {
                         Ok(control) => control,
                         Err(code) => Some(MarketStreamControl::Error { code }),
                     },
-                    Some(Message::Binary(_)) => Some(MarketStreamControl::Error {
+                    Message::Binary(_) => Some(MarketStreamControl::Error {
                         code: MarketStreamError::InvalidSubscription,
                     }),
                     _ => return Ok(()),
                 };
                 if let Some(control) = control {
-                    let revoked = control == (MarketStreamControl::Error {
-                        code: MarketStreamError::AuthorizationRevoked,
-                    });
-                    send_control(peer, control, shutdown).await?;
+                    let revoked = control
+                        == (MarketStreamControl::Error {
+                            code: MarketStreamError::AuthorizationRevoked,
+                        });
                     if revoked {
-                        return Ok(());
+                        return send_control(&mut writer, control, shutdown).await;
                     }
+                    incoming
+                        .write_batch(
+                            &mut writer,
+                            [encode(MarketStreamFrame::Control(control))?],
+                            shutdown,
+                        )
+                        .await?;
                 }
             }
-            frames = session.poll(finance), if subscribed => {
+            Activity::Page(frames) => {
                 // Flush a page together when it fits. Keep the original
                 // message boundaries and never wait for the next page.
                 let mut messages = Vec::with_capacity(frames.len());
@@ -209,17 +222,26 @@ async fn exchange(
                 for frame in frames {
                     let message = encode(frame)?;
                     if bytes + message.len() > MAX_EVENT_BYTES {
-                        send(peer, messages.drain(..), shutdown).await?;
+                        incoming
+                            .write_batch(&mut writer, messages.drain(..), shutdown)
+                            .await?;
                         bytes = 0;
                     }
                     if let Err(code) = session.authorize() {
-                        return send_control(peer, MarketStreamControl::Error { code }, shutdown).await;
+                        return send_control(
+                            &mut writer,
+                            MarketStreamControl::Error { code },
+                            shutdown,
+                        )
+                        .await;
                     }
                     bytes += FRAME_OVERHEAD + message.len();
                     messages.push(message);
                 }
                 if !messages.is_empty() {
-                    send(peer, messages, shutdown).await?;
+                    incoming
+                        .write_batch(&mut writer, messages, shutdown)
+                        .await?;
                 }
             }
         }
