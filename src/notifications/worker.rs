@@ -385,12 +385,9 @@ async fn dispatch(
         .map_err(|_| sqlx::Error::PoolTimedOut)??;
     }
     let outcome = send(channel, &job).await;
-    time::timeout(
-        DB_DEADLINE,
-        store::finish(&mut lock, &job, outcome, clock()),
-    )
-    .await
-    .map_err(|_| sqlx::Error::PoolTimedOut)??;
+    time::timeout(DB_DEADLINE, store::finish(db, lock, &job, outcome, clock()))
+        .await
+        .map_err(|_| sqlx::Error::PoolTimedOut)??;
     if outcome == DeliveryOutcome::SnapshotUnavailable && job.integration_test_id.is_some() {
         tracing::warn!(
             stage = "smtp_configuration",

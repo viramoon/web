@@ -465,24 +465,66 @@ pub(super) async fn pin_snapshot(
 }
 
 pub(super) async fn finish(
-    db: &mut PgConnection,
+    db: &Database,
+    mut sender: PoolConnection<Postgres>,
     job: &Job,
     delivery: DeliveryOutcome,
     now: DateTime<Utc>,
 ) -> Result<(), sqlx::Error> {
     let (outcome, retry_after) =
         delivery_settlement(delivery, job.attempt, job.integration_test_id.is_some());
-    let mut tx = db.begin().await?;
-    settle(
-        &mut tx,
-        job,
-        outcome,
-        now,
-        retry_after.map(|delay| now + delay),
+    let retry_at = retry_after.map(|delay| now + delay);
+    let result = async {
+        let mut tx = sender.begin().await?;
+        settle(&mut tx, job, outcome, now, retry_at).await?;
+        tx.commit().await?;
+        unlock_sender(&mut sender).await
+    }
+    .await;
+    let Err(error) = result else { return Ok(()) };
+    if !disconnected(&error) {
+        return Err(error);
+    }
+    drop(sender);
+
+    // SMTP can outlive an idle sender session. Reconcile once, inside the
+    // original settlement deadline. The old COMMIT might already be durable.
+    let mut connection = db.transaction_connection().await?;
+    let mut tx = connection.begin().await?;
+    sqlx::query("SELECT pg_advisory_xact_lock($1)")
+        .bind(SENDER_LOCK)
+        .execute(&mut *tx)
+        .await?;
+    let current = sqlx::query_as::<_, (AttemptOutcome, bool)>(
+        "SELECT attempt.outcome, job.status = 'sending'
+         FROM app.notification_outbox job
+         JOIN app.notification_attempts attempt
+           ON attempt.outbox_id = job.id AND attempt.attempt = job.attempts
+         WHERE job.id = $1 AND job.attempts = $2
+         FOR UPDATE OF job, attempt",
     )
+    .bind(job.id)
+    .bind(job.attempt)
+    .fetch_optional(&mut *tx)
     .await?;
-    tx.commit().await?;
-    unlock_sender(db).await
+    match current {
+        Some((AttemptOutcome::Sending, true)) => {
+            settle(&mut tx, job, outcome, now, retry_at).await?;
+        }
+        Some((saved, false)) if saved == outcome => {}
+        _ => return Err(error),
+    }
+    tx.commit().await
+}
+
+fn disconnected(error: &sqlx::Error) -> bool {
+    match error {
+        sqlx::Error::Io(_) | sqlx::Error::Tls(_) => true,
+        sqlx::Error::Database(error) => error.code().is_some_and(|code| {
+            code.starts_with("08") || matches!(&*code, "57P01" | "57P02" | "57P05" | "25P03")
+        }),
+        _ => false,
+    }
 }
 
 async fn unlock_sender(db: &mut PgConnection) -> Result<(), sqlx::Error> {
