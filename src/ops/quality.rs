@@ -1,5 +1,5 @@
 use super::{OpsConfig, read_snapshot};
-use crate::{AppState, ErrorBody, api_error};
+use crate::{AppState, ErrorBody, api_error, market_types::parse_u64};
 use axum::{
     Json,
     extract::{Query, State, rejection::QueryRejection},
@@ -7,7 +7,7 @@ use axum::{
     response::Response,
 };
 use chrono::{DateTime, TimeDelta, Utc};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, de};
 use std::{cmp::Reverse, collections::HashSet};
 use utoipa::{IntoParams, ToSchema};
 
@@ -100,7 +100,7 @@ struct QualityGap {
     count: Option<ExactCount>,
 }
 
-#[derive(Deserialize, Serialize, ToSchema)]
+#[derive(Clone, Copy, Deserialize, Serialize, ToSchema)]
 #[serde(rename_all = "snake_case")]
 enum GapCause {
     LicenseSkip,
@@ -121,21 +121,31 @@ enum GapRecovery {
 }
 
 /// An F3 unsigned 64-bit count, position or timestamp transported as decimal text.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize, ToSchema)]
-#[serde(try_from = "String", into = "String")]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, ToSchema)]
+#[serde(into = "String")]
 #[schema(value_type = String, pattern = r"^(?:0|[1-9][0-9]{0,19})(?![\s\S])")]
 struct ExactCount(u64);
 
-impl TryFrom<String> for ExactCount {
-    type Error = &'static str;
+impl<'de> Deserialize<'de> for ExactCount {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Count;
 
-    fn try_from(value: String) -> Result<Self, Self::Error> {
-        value
-            .parse::<u64>()
-            .ok()
-            .filter(|count| count.to_string() == value)
-            .map(Self)
-            .ok_or("invalid F3 decimal integer")
+        impl de::Visitor<'_> for Count {
+            type Value = ExactCount;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("an F3 unsigned decimal string")
+            }
+
+            // Accept both borrowed JSON strings and unescaped text from the decoder.
+            fn visit_str<E: de::Error>(self, value: &str) -> Result<ExactCount, E> {
+                parse_u64(value)
+                    .map(ExactCount)
+                    .ok_or_else(|| E::custom("invalid F3 decimal integer"))
+            }
+        }
+
+        deserializer.deserialize_str(Count)
     }
 }
 
@@ -164,6 +174,18 @@ pub(super) struct ReportFile {
     cause: GapCause,
     outcome: Option<GapRecovery>,
     count: Option<ExactCount>,
+}
+
+impl ReportFile {
+    fn end(&self) -> DateTime<Utc> {
+        // F3 intervals are closed. UTC also represents the tick after u64::MAX.
+        timestamp(self.to_ts) + TimeDelta::nanoseconds(1)
+    }
+
+    fn overlaps(&self, query: &GapsQuery) -> bool {
+        query.from.is_none_or(|start| self.end() > start)
+            && query.to.is_none_or(|end| timestamp(self.from_ts) < end)
+    }
 }
 
 #[derive(Deserialize, Serialize)]
@@ -247,9 +269,8 @@ impl QualityGapsPage {
             return Self::unavailable();
         };
 
-        let mut coverage = Vec::new();
-        let mut items = Vec::new();
-        for stream in file.streams.into_iter().filter(|stream| {
+        let mut streams = file.streams;
+        streams.retain(|stream| {
             query
                 .source
                 .as_ref()
@@ -258,40 +279,61 @@ impl QualityGapsPage {
                     .product
                     .as_ref()
                     .is_none_or(|product| product == &stream.product)
-        }) {
-            for report in stream.reports {
-                let from = timestamp(report.from_ts);
-                // F3 uses a closed nanosecond interval. UTC DateTime can represent the tick
-                // after u64::MAX, which keeps the half-open browser interval exact.
-                let to = timestamp(report.to_ts) + TimeDelta::nanoseconds(1);
-                if query.from.is_none_or(|start| to > start)
-                    && query.to.is_none_or(|end| from < end)
-                {
-                    items.push(QualityGap {
-                        source: stream.source.clone(),
-                        product: stream.product.clone(),
-                        channel: report.channel,
-                        instrument_id: report.instrument_id,
-                        from,
-                        to,
-                        cause: report.cause,
-                        outcome: report.outcome,
-                        count: report.count,
-                    });
-                }
+        });
+
+        if query.from.is_some() || query.to.is_some() {
+            for stream in &mut streams {
+                stream.reports.retain(|report| report.overlaps(&query));
             }
-            coverage.push(QualityCoverage {
+        }
+        let matches = streams.iter().map(|stream| stream.reports.len()).sum();
+        let mut order = Vec::with_capacity(matches);
+        for (stream_index, stream) in streams.iter().enumerate() {
+            for (report_index, report) in stream.reports.iter().enumerate() {
+                // Both filters preserve file order, so these positions break ties across pages.
+                order.push((Reverse(report.from_ts), stream_index, report_index));
+            }
+        }
+        let offset = query.offset.unwrap_or(0).min(order.len());
+        let end = (offset + query.limit.unwrap_or(20)).min(order.len());
+        let next_offset = (end < order.len()).then_some(end);
+
+        // Partition around both boundaries and sort only the requested page.
+        if end < order.len() {
+            order.select_nth_unstable(end);
+        }
+        if offset > 0 && offset < end {
+            order[..end].select_nth_unstable(offset);
+        }
+        let page = &mut order[offset..end];
+        page.sort_unstable();
+        let items = page
+            .iter()
+            .map(|&(_, stream_index, report_index)| {
+                let stream = &mut streams[stream_index];
+                let report = &mut stream.reports[report_index];
+                QualityGap {
+                    source: stream.source.clone(),
+                    product: stream.product.clone(),
+                    channel: std::mem::take(&mut report.channel),
+                    instrument_id: std::mem::take(&mut report.instrument_id),
+                    from: timestamp(report.from_ts),
+                    to: report.end(),
+                    cause: report.cause,
+                    outcome: report.outcome.take(),
+                    count: report.count,
+                }
+            })
+            .collect();
+        let coverage = streams
+            .into_iter()
+            .map(|stream| QualityCoverage {
                 source: stream.source,
                 product: stream.product,
                 license: stream.license,
                 watermarks: stream.watermarks,
-            });
-        }
-        items.sort_by_key(|gap| Reverse(gap.from));
-        let offset = query.offset.unwrap_or(0).min(items.len());
-        let end = (offset + query.limit.unwrap_or(20)).min(items.len());
-        let next_offset = (end < items.len()).then_some(end);
-        let items = items.drain(offset..end).collect();
+            })
+            .collect();
         Self {
             state: QualityState::Available,
             as_of: Some(file.observed_at),
