@@ -26,6 +26,7 @@ use crate::{
     AppState,
     backtests::poll::{self, ACTIVE_JOBS, Observation},
     config::business_alerts::subject,
+    database::background_query,
 };
 
 const POLL_INTERVAL: Duration = Duration::from_secs(15);
@@ -43,16 +44,15 @@ pub async fn monitor(state: AppState, mut shutdown: watch::Receiver<bool>) {
         tokio::select! {
             biased;
             () = async { let _ = shutdown.wait_for(|stopping| *stopping).await; } => return,
-            _ = tick.tick() => {
-                let mut connection = match state.db.connection().await {
-                    Ok(connection) => connection,
-                    Err(_) => continue,
-                };
-                let rules = sqlx::query_as::<_, (Condition, Uuid)>(
-                    "SELECT condition, id FROM app.notification_rules WHERE enabled ORDER BY id",
-                ).fetch_all(&mut *connection).await;
-                drop(connection);
-                let Ok(rules) = rules else { continue; };
+            _ = async {
+                tick.tick().await;
+                let rules = background_query(async {
+                    let mut connection = state.db.connection().await?;
+                    sqlx::query_as::<_, (Condition, Uuid)>(
+                        "SELECT condition, id FROM app.notification_rules WHERE enabled ORDER BY id",
+                    ).fetch_all(&mut *connection).await
+                }).await;
+                let Ok(Ok(rules)) = rules else { return; };
                 let mut by_condition = Rules::new();
                 for (condition, id) in rules {
                     by_condition.entry(condition).or_default().push(id);
@@ -64,7 +64,7 @@ pub async fn monitor(state: AppState, mut shutdown: watch::Receiver<bool>) {
                     premiums.poll(&state, &by_condition, &config.premiums, now),
                     exposure.poll(&state, &by_condition, &config.exposure, now),
                 );
-            }
+            } => {}
         }
     }
 }
@@ -74,7 +74,8 @@ async fn emit(state: &AppState, rules: &Rules, signal: AlertSignal) -> bool {
         return true;
     };
     for &id in ids {
-        if record_business_signal(&state.db, id, signal).await.is_err() {
+        let result = background_query(record_business_signal(&state.db, id, signal)).await;
+        if !matches!(result, Ok(Ok(()))) {
             tracing::warn!("business alert persistence failed");
             return false;
         }

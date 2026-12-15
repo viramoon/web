@@ -702,7 +702,8 @@ pub(crate) async fn start_test(
                     Outcome::Unavailable,
                     TestEvidence::Adapter(AdapterResult::DeadlineExceeded),
                 ));
-            store::finish_test(&s.db, id, test_id, result).await
+            crate::database::background_query(store::finish_test(&s.db, id, test_id, result))
+                .await?
         })
         .await
         .map_err(|_| Error::Internal)??

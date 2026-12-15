@@ -17,7 +17,9 @@ use uuid::Uuid;
 
 pub use crate::config::CalendarProviderSettings;
 use crate::{
-    AppState, api_error, config::CALENDAR_MONTHLY_LIMIT, database::Database,
+    AppState, api_error,
+    config::CALENDAR_MONTHLY_LIMIT,
+    database::{Database, background_query},
     market_event::MarketEvent,
 };
 
@@ -219,8 +221,9 @@ async fn refresh<P: EventProvider>(
     now: DateTime<Utc>,
     ceiling: i64,
 ) -> Result<(), sqlx::Error> {
-    if let Some(attempt) = reserve(db, now, ceiling).await? {
-        finish(db, attempt, now, provider.pull(now).await).await?;
+    if let Some(attempt) = background_query(reserve(db, now, ceiling)).await?? {
+        let result = provider.pull(now).await;
+        background_query(finish(db, attempt, now, result)).await??;
     }
     Ok(())
 }

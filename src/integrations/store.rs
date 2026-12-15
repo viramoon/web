@@ -119,6 +119,7 @@ impl From<sqlx::Error> for Error {
             sqlx::Error::Database(error)
                 if error.code().is_some_and(|code| {
                     code.starts_with("08")
+                        || crate::database::is_timeout(&code)
                         || matches!(code.as_ref(), "42P01" | "57P01" | "57P02" | "57P03")
                 }) =>
             {

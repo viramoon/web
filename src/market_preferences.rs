@@ -213,7 +213,9 @@ impl MarketPreferences {
                         return;
                     }
                     let mut updates = self.demand_updates.lock().await;
-                    let Ok(watchlist) = watchlists::demand_ids(&state.db).await else { return };
+                    let Ok(Ok(watchlist)) = crate::database::background_query(
+                        watchlists::demand_ids(&state.db),
+                    ).await else { return };
                     // Reassert empty demand too, so a restarted web can clear a stale remote focus.
                     let _ = self.forward_demand(&state, &mut updates, watchlist).await;
                 } => {}

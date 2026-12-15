@@ -269,6 +269,106 @@ impl NotificationChannel for FakeSmtp {
 }
 
 #[tokio::test]
+async fn cancelled_reservation_releases_both_locks_before_retrying_the_same_job() {
+    let fixture = Fixture::create().await;
+    let now = at("2026-11-27T02:00:00Z");
+    let mail = FakeSmtp::default();
+    let editor = RuleEditor::new(&fixture.db, now);
+    let rule = fixture.rule(false).await;
+    let other = fixture.rule(false).await;
+    let id = fixture
+        .queue_event(rule, Uuid::new_v4(), "alert", now)
+        .await;
+    let mut gate = fixture.pool.begin().await.unwrap();
+    sqlx::query("LOCK TABLE app.notification_attempts IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *gate)
+        .await
+        .unwrap();
+    // Cancel only after the real claim owns both advisory locks and is
+    // waiting for the attempts table. Keep that gate closed during recovery.
+    let blocked = async {
+        loop {
+            if sqlx::query_scalar::<_, bool>(
+                "SELECT count(*) = 2 FROM pg_locks
+                 WHERE locktype = 'advisory' AND granted
+                   AND pg_backend_pid() = ANY(pg_blocking_pids(pid))",
+            )
+            .fetch_one(&mut *gate)
+            .await
+            .unwrap()
+            {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    tokio::select! {
+        _ = fixture.next(&mail, now) => panic!("reservation ended before cancellation"),
+        _ = blocked => {}
+    }
+    tokio::time::timeout(Duration::from_secs(6), async {
+        while sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS (SELECT FROM pg_locks WHERE locktype = 'advisory')",
+        )
+        .fetch_one(&fixture.pool)
+        .await
+        .unwrap()
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        editor.set_enabled(other, 1, false).await;
+    })
+    .await
+    .expect("a cancelled reservation prevented a rule edit");
+    gate.rollback().await.unwrap();
+    assert!(mail.sent.lock().unwrap().is_empty());
+    assert!(fixture.attempts(id).await.is_empty());
+    assert!(fixture.next(&mail, now).await);
+    assert!(!fixture.next(&mail, now).await);
+    assert_eq!(fixture.attempts(id).await, [AttemptOutcome::Accepted]);
+    assert_eq!(mail.sent.lock().unwrap()[0].0, id);
+}
+
+#[tokio::test]
+async fn blocked_admin_reads_report_unavailable_and_recover_without_restart() {
+    let fixture = Fixture::create().await;
+    let editor = RuleEditor::new(&fixture.db, Utc::now());
+    let mut gate = fixture.pool.begin().await.unwrap();
+    sqlx::query(
+        "LOCK TABLE app.notification_rules, app.integration_configs IN ACCESS EXCLUSIVE MODE",
+    )
+    .execute(&mut *gate)
+    .await
+    .unwrap();
+    let read = |path: &'static str| {
+        let request = Request::get(path)
+            .header("Authorization", format!("Bearer {}", editor.token))
+            .body(Body::empty())
+            .unwrap();
+        editor.app.clone().oneshot(request)
+    };
+    let blocked = async {
+        tokio::join!(
+            read("/api/v1/notification-rules"),
+            read("/api/v1/integrations")
+        )
+    };
+    let (rules, integrations) = tokio::time::timeout(Duration::from_secs(6), blocked)
+        .await
+        .expect("blocked reads should finish before the HTTP request deadline");
+    for response in [rules.unwrap(), integrations.unwrap()] {
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let body = to_bytes(response.into_body(), 4096).await.unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(json["error"]["code"], "database_unavailable");
+    }
+    gate.rollback().await.unwrap();
+    for path in ["/api/v1/notification-rules", "/api/v1/integrations"] {
+        assert_eq!(read(path).await.unwrap().status(), StatusCode::OK);
+    }
+}
+
+#[tokio::test]
 async fn versioned_smtp_test_uses_candidate_and_rollback_controls_delivery_profile() {
     use serde_json::{Value, json};
 
