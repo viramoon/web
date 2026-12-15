@@ -171,16 +171,22 @@ impl Chain {
                 {
                     previous = None;
                 }
-                Message::MessageOneOf2(correction)
-                    if matches!(
-                        correction.payload.replacement.as_ref(),
-                        MarketMessage::MarketMessageOneOf(_)
-                    ) =>
-                {
+                Message::MessageOneOf2(correction) => {
                     let target = (
                         parse_u64(&correction.payload.target_epoch)?,
                         parse_u64(&correction.payload.target_seq)?,
                     );
+                    // F1 revisions refer to an earlier position, possibly in an older epoch.
+                    // Never retain a baseline from a page that contradicts this ordering.
+                    if target.0 == 0 || target >= position || parse_u64(&event.revision)? == 0 {
+                        return None;
+                    }
+                    if !matches!(
+                        correction.payload.replacement.as_ref(),
+                        MarketMessage::MarketMessageOneOf(_)
+                    ) {
+                        continue;
+                    }
                     rejected.insert(target);
                     if previous.is_some_and(|bar| bar.position == target) {
                         previous = None;
@@ -209,18 +215,22 @@ impl Chain {
             }
         }
         self.remember(previous, prior, &seen)?;
-        // A conflicting heartbeat between two bars can hide a disconnect.
-        // Check the entire interval before publishing a baseline or crossing.
+        // The close can confirm a return on its own. A crossing also needs
+        // the previous bar and every intervening heartbeat to be trustworthy.
         Some(
             candidates
                 .into_iter()
-                .filter(|(a, b)| {
-                    let start = a.map_or(b.position, |s| s.position);
-                    rejected.range(start..=b.position).next().is_none()
-                })
-                .map(|(a, b)| Observation {
-                    previous: a.map(|s| s.bar),
-                    current: b.bar,
+                .filter(|(_, current)| !rejected.contains(&current.position))
+                .map(|(previous, current)| Observation {
+                    previous: previous
+                        .filter(|p| {
+                            rejected
+                                .range(p.position..current.position)
+                                .next()
+                                .is_none()
+                        })
+                        .map(|p| p.bar),
+                    current: current.bar,
                 })
                 .collect(),
         )

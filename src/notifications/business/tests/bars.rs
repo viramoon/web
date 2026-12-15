@@ -652,3 +652,173 @@ async fn a_conflicting_heartbeat_invalidates_only_comparisons_spanning_its_posit
     assert_eq!(alerts.len(), 3);
     assert!(alerts.iter().all(|alert| alert.deliveries.len() == 1));
 }
+
+fn correction(w: &MarketWatch, seq: u64, target: u64, opened: DateTime<Utc>) -> Value {
+    let mut row = sample(w, seq, opened, "103");
+    row["event"]["kind"] = json!("correction");
+    row["event"]["revision"] = json!("1");
+    row["event"]["payload"] = json!({
+        "target_epoch": "1", "target_seq": target.to_string(),
+        "replacement": {"kind": "bar_closed", "payload": row["event"]["payload"]}
+    });
+    row
+}
+
+#[tokio::test]
+async fn a_return_survives_a_revision_of_the_previous_bar_or_a_conflicting_heartbeat() {
+    let now = timestamp("2026-05-01T12:02:05Z").unwrap();
+    let at = |minute| now - TimeDelta::seconds(125) + TimeDelta::minutes(minute);
+    let watches = ["EARLY", "LATE", "HEARTBEAT", "BOTH", "TARGET"].map(watch);
+    let mut rows = Vec::new();
+    let mut next = Vec::new();
+    for (i, w) in watches.iter().enumerate() {
+        rows.extend([sample(w, 1, at(0), "100"), sample(w, 2, at(1), "102")]);
+        match i {
+            0 => next.extend([correction(w, 3, 2, at(1)), sample(w, 4, at(2), "100")]),
+            1 => next.extend([sample(w, 3, at(2), "100"), correction(w, 4, 2, at(1))]),
+            2 | 3 => {
+                let mut beat = sample(w, 3, at(1), "100");
+                beat["event"]["kind"] = json!("heartbeat");
+                beat["event"]["payload"] = json!({});
+                next.extend([beat.clone(), sample(w, 4, at(2), "100")]);
+                if i == 3 {
+                    next.push(correction(w, 5, 2, at(1)));
+                }
+                next.push(sample(w, if i == 3 { 6 } else { 5 }, at(3), "102"));
+                beat["event"]["kind"] = json!("status");
+                beat["event"]["payload"] = json!({"state": "disconnected"});
+                next.push(beat);
+                continue;
+            }
+            _ => next.extend([sample(w, 3, at(2), "100"), correction(w, 4, 3, at(2))]),
+        }
+        next.push(sample(w, 5, at(3), "102"));
+    }
+    let cut = rows.len();
+    rows.extend(next);
+    number(&mut rows);
+    let run = Run::start(now, rows).await;
+    let db = &run.state.db;
+    let mut bars = market::Bars::default();
+    run.feed.lock().unwrap().limit = cut;
+    bars.poll(&run.state, &run.rules, &watches, now).await;
+    let original = store::list_alerts(db, 20, None, false).await.unwrap();
+    assert_eq!(original.len(), watches.len());
+
+    // Fail the recovery itself, then retry from the same committed prefix.
+    run.feed.lock().unwrap().limit = usize::MAX;
+    let mut conn = db.connection().await.unwrap();
+    sqlx::query("ALTER TABLE app.notification_outbox ADD CONSTRAINT stop_recovery CHECK (kind <> 'recovery') NOT VALID")
+        .execute(&mut *conn).await.unwrap();
+    let later = now + TimeDelta::minutes(2);
+    bars.poll(&run.state, &run.rules, &watches, later).await;
+    assert_eq!(
+        store::list_alerts(db, 20, None, false).await.unwrap().len(),
+        original.len()
+    );
+    sqlx::query("ALTER TABLE app.notification_outbox DROP CONSTRAINT stop_recovery")
+        .execute(&mut *conn)
+        .await
+        .unwrap();
+    drop(conn);
+    bars.poll(&run.state, &run.rules, &watches, later).await;
+    assert_eq!(
+        run.feed.lock().unwrap().calls,
+        [None, Some(0), None, Some(cut), None, Some(cut)]
+    );
+    let expected = watches.iter().chain(&watches[..4]).collect::<Vec<_>>();
+    run.assert_triggers(&expected).await;
+    let latest = store::list_alerts(db, 20, None, false).await.unwrap();
+    assert_eq!(latest.len(), original.len() + 8);
+    for (old, new) in original.iter().zip(&latest[8..]) {
+        assert_eq!(old.id, new.id);
+        assert_eq!(old.deliveries[0].id, new.deliveries[0].id);
+    }
+    for event in &latest {
+        assert_eq!(event.deliveries.len(), 1);
+        assert_eq!(event.duplicate_count, 0);
+        assert_eq!(event.disposition, Disposition::Pending);
+    }
+    for pair in latest[..8].chunks_exact(2) {
+        assert_eq!(pair[0].observed_at, at(4));
+        assert_eq!(pair[0].deliveries[0].kind, DeliveryKind::Alert);
+        assert_eq!(pair[1].observed_at, at(3));
+        assert_eq!(pair[1].deliveries[0].kind, DeliveryKind::Recovery);
+    }
+}
+
+#[tokio::test]
+async fn invalid_corrections_do_not_advance_the_cursor_or_seed_the_next_page() {
+    let now = timestamp("2026-05-01T12:02:05Z").unwrap();
+    let start = now - TimeDelta::seconds(125);
+    let w = watch("BOUNDARY");
+    let mut rows = vec![
+        sample(&w, 10, start - TimeDelta::minutes(1), "100"),
+        correction(&w, 1, 10, start - TimeDelta::minutes(1)),
+        sample(&w, 2, start, "100"),
+        sample(&w, 3, start + TimeDelta::minutes(1), "102"),
+    ];
+    for row in &mut rows[1..] {
+        row["event"]["epoch"] = json!("2");
+    }
+    number(&mut rows);
+    let run = Run::start(now, rows).await;
+    let watches = [w];
+    let mut bars = market::Bars::default();
+    run.feed.lock().unwrap().limit = 1;
+    bars.poll(&run.state, &run.rules, &watches, now).await;
+    run.feed.lock().unwrap().limit = 2;
+    for (epoch, seq, revision) in [
+        ("2", "2", "1"),
+        ("2", "1", "1"),
+        ("3", "0", "1"),
+        ("0", "10", "1"),
+        ("1", "10", "0"),
+        ("1", "10", "-1"),
+        ("1", "10", "1"),
+    ] {
+        {
+            let mut feed = run.feed.lock().unwrap();
+            let event = &mut feed.rows[1]["event"];
+            event["payload"]["target_epoch"] = json!(epoch);
+            event["payload"]["target_seq"] = json!(seq);
+            event["revision"] = json!(revision);
+        }
+        bars.poll(&run.state, &run.rules, &watches, now).await;
+        assert_eq!(run.feed.lock().unwrap().calls.last(), Some(&Some(1)));
+        run.assert_triggers(&[]).await;
+    }
+    // The last correction targets epoch 1, position 10 from epoch 2, position 1.
+    bars.poll(&run.state, &run.rules, &watches, now).await;
+    assert_eq!(run.feed.lock().unwrap().calls.last(), Some(&Some(3)));
+    run.assert_triggers(&[&watches[0]]).await;
+}
+
+#[tokio::test]
+async fn a_standalone_close_cannot_trigger_a_price_or_volume_anomaly() {
+    let now = timestamp("2026-05-01T12:02:05Z").unwrap();
+    let start = now - TimeDelta::seconds(125);
+    let mut watches = ["BOTH", "PREVIOUS", "CURRENT"].map(watch);
+    let mut rows = Vec::new();
+    for (i, w) in watches.iter_mut().enumerate() {
+        w.move_basis_points = Some(100);
+        w.volume_multiple = Some(2);
+        let mut last = sample(w, 2, start + TimeDelta::minutes(1), "102");
+        last["event"]["payload"]["volume"] = json!("20");
+        rows.extend([sample(w, 1, start, "100"), last]);
+        if i > 0 {
+            rows.push(correction(
+                w,
+                3,
+                i as u64,
+                start + TimeDelta::minutes(i as i64 - 1),
+            ));
+        }
+    }
+    number(&mut rows);
+    let run = Run::start_for(now, rows, Condition::MarketAnomaly).await;
+    market::Bars::default()
+        .poll(&run.state, &run.rules, &watches, now)
+        .await;
+    run.assert_triggers(&[&watches[0]]).await;
+}

@@ -1,5 +1,6 @@
 //! Synthetic alert metadata with a process-local SMTP substitute and isolated PostgreSQL.
 
+mod ordering;
 mod quiet;
 mod silence;
 
