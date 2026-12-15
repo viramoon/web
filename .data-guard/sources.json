@@ -44,10 +44,10 @@
       "source": "运行 scripts/gen-finance-client.sh from-finance LOCAL_FINANCE fc5e153e9727181f5748659c0610b2fbc2b49769。finance-api export-read-stream 从已提交的合成 F1 种子构造 WS 回放，并用固定时钟、虚构标的和大整数文本生成 SSE 样本。"
     },
     "src/market_reads/tests/options.rs": {
-      "sha256": "f9b49c5e08509fccf9921f5bb3d2117e4344e9964495b63c73991cf94dc15cdd",
+      "sha256": "7618007bfce3b83076004d046e68968aa37c527487e54b4ec58992f290e8441f",
       "generator": "src/market_reads/tests/synthetic.rs",
       "seed": "固定虚构标的、十进制文本、UTC 时钟和券商标识",
-      "source": "运行 cargo test --locked --offline --lib f10c_。期权、深度、敞口、历史、预算、覆盖和版本 3.0 的证据都在测试运行时构造。"
+      "source": "运行 cargo test --locked --offline --lib f10c_。期权、深度、敞口、历史、预算、覆盖和版本 3.0 的证据都在测试运行时构造。回环替身按固定错误码构造读源未接入响应，随后返回空产品目录，核对六条查询路径。"
     },
     "openapi/finance.openapi.json": {
       "sha256": "3416f672779f9473f5926a3ad564c8166e508e8f89ac74b44ced5f76d38cb288",
@@ -62,10 +62,10 @@
       "source": "运行 scripts/gen-finance-client.sh from-finance LOCAL_FINANCE 676dee8480ec998302282c86592fe8ab8c020482。finance-api export-read-stream 从 wire.rs 的固定输入生成续传、乱序、重复、游标过期、停用和 u64 边界样本。"
     },
     "src/market_reads/tests/flow.rs": {
-      "sha256": "8cdb4c75f61b4cffc5e4acbf4ed1c1e735cd13be67571c61a813e5f469b4dd29",
+      "sha256": "d7c10c36956e15251c81dd8b925f55ba19f8bf55da293c62903eeb86056daa56",
       "generator": "src/market_reads/tests/synthetic.rs",
       "seed": "固定合约 ID 201、UTC 时钟和精确数字文本",
-      "source": "运行 cargo test --locked --offline --lib f10d_。测试代码以固定字面量在内存中构造观察、核验、预算和覆盖响应，使用随机回环端口上的替身验证转发。"
+      "source": "运行 cargo test --locked --offline --lib f10d_。测试代码以固定字面量在内存中构造观察、核验、预算和覆盖响应，使用随机回环端口上的替身验证转发。复用期权查询测试的固定错误码和空产品目录，核对观察与核验接口。"
     },
     "tests/api/watchlists.rs": {
       "sha256": "18890545a95d33739b7bf23af78cab4653b84b01e0ed821c0df0960d6a1e0c2e",
@@ -74,10 +74,10 @@
       "source": "运行 cargo test --locked --offline --test api market_demand_，由随机回环端口的 F15 替身按测试请求生成接收或关闭状态。自选列表及测试凭据在临时目录或临时数据库生成。 替身也用合法的合成状态正文模拟 302 和 201。 使用同一组固定标的验证无效标的隔离、超时后同步、恢复空列表和关闭的采集器。"
     },
     "src/finance.rs": {
-      "sha256": "fc7ab27ffb4a3f685a61d0ed5cac97ec99656dde68dbf4d863f9e1cadc3c89dc",
+      "sha256": "bddd9c5e7bb10178f63ffea42b048052622a0074f83078ee678d56c1082944b4",
       "generator": "tests/api/subscription_demand_fixture.rs",
       "seed": "固定的合成错误包络和 HTTP 状态",
-      "source": "运行 cargo test --locked --offline --lib subscription_demand_errors。共享 F15 替身生成固定错误正文，测试验证状态映射和错误字段脱敏。运行 cargo test --locked --offline --lib finance::tests::w17_，源码用固定的 503 和进程内 I/O 错误验证路由组隔离。"
+      "source": "运行 cargo test --locked --offline --lib subscription_demand_errors。共享 F15 替身生成固定错误正文，测试验证状态映射和错误字段脱敏。运行 cargo test --locked --offline --lib finance::tests::w17_，源码用固定的 503 和进程内 I/O 错误验证路由组隔离。运行 cargo test --locked --offline --lib optional_market_source，使用暂停的时钟和固定错误正文检查两种配置的请求次数及熔断恢复。"
     },
     "src/notifications/business/tests.rs": {
       "sha256": "ed21b5a51e4a3278b1bef7b97ff63ca1cdefecf3ed4cd89d7bc2ed1a6d023152",

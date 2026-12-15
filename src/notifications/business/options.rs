@@ -169,7 +169,7 @@ async fn premium_page(
         PremiumSource::Observation { .. } => {
             let page: OptionFlowObservationPage = state
                 .finance
-                .read_market(|cfg| async move {
+                .read_optional_market(|cfg| async move {
                     market_options_flow_api::observations(
                         &cfg,
                         contract,
@@ -199,7 +199,7 @@ async fn premium_page(
         PremiumSource::Verification { .. } => {
             let page: OptionFlowVerificationPage = state
                 .finance
-                .read_market(|cfg| async move {
+                .read_optional_market(|cfg| async move {
                     market_options_flow_api::verification(
                         &cfg,
                         contract,
@@ -341,7 +341,7 @@ impl Exposure {
         for watch in watches {
             let response: Result<OptionExposureResponse, _> = state
                 .finance
-                .read_market(|cfg| async move {
+                .read_optional_market(|cfg| async move {
                     market_options_analytics_api::exposure(
                         &cfg,
                         &watch.underlying,
