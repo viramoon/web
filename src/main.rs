@@ -42,11 +42,20 @@ fn main() -> ExitCode {
 }
 
 fn share_generic_openapi_errors(spec: &mut Value) {
-    let response = json!({
-        "description": "",
+    let common = [
+        ("Error", ""),
+        ("FinanceResponseError", "Finance response error"),
+        ("FinanceUnavailable", "Finance unavailable"),
+        ("AuthenticationRequired", "Authentication required"),
+        ("FinanceReadTimeout", "Finance read timed out"),
+        ("AccessDenied", "Product access denied"),
+        ("ReadRateLimit", "Read rate limit exceeded"),
+        ("FinanceTimeout", "Finance request timed out"),
+    ].map(|(name, description)| (name, json!({
+        "description": description,
         "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ErrorBody"}}}
-    });
-    let reference = json!({"$ref": "#/components/responses/Error"});
+    })));
+    let mut used = std::collections::BTreeSet::new();
     for path in spec["paths"]
         .as_object_mut()
         .expect("OpenAPI paths")
@@ -64,15 +73,21 @@ fn share_generic_openapi_errors(spec: &mut Value) {
                 continue;
             };
             for value in responses.values_mut() {
-                if *value == response {
-                    value.clone_from(&reference);
+                // Compare the entire response so additional headers and content stay intact.
+                if let Some((name, _)) = common.iter().find(|(_, response)| response == value) {
+                    used.insert(*name);
+                    *value = json!({"$ref": format!("#/components/responses/{name}")});
                 }
             }
         }
     }
-    let component = &mut spec["components"]["responses"]["Error"];
-    assert!(component.is_null(), "OpenAPI response name already used");
-    *component = response;
+    for (name, response) in common {
+        if used.contains(name) {
+            let component = &mut spec["components"]["responses"][name];
+            assert!(component.is_null(), "OpenAPI response name already used");
+            *component = response;
+        }
+    }
 }
 
 fn run() -> Result<(), Failure> {
@@ -235,6 +250,32 @@ async fn serve_or_migrate(s: Settings, migrate: bool) -> Result<(), &'static str
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exported_response_references_are_lossless() {
+        let original = openapi();
+        let mut compact = original.clone();
+        share_generic_openapi_errors(&mut compact);
+        let components = compact["components"]
+            .as_object_mut()
+            .unwrap()
+            .remove("responses")
+            .unwrap();
+        for path in compact["paths"].as_object_mut().unwrap().values_mut() {
+            for op in path.as_object_mut().unwrap().values_mut() {
+                for value in op["responses"].as_object_mut().unwrap().values_mut() {
+                    if let Some(name) = value
+                        .get("$ref")
+                        .and_then(Value::as_str)
+                        .and_then(|s| s.strip_prefix("#/components/responses/"))
+                    {
+                        *value = components[name].clone();
+                    }
+                }
+            }
+        }
+        assert_eq!(original, compact);
+    }
 
     #[test]
     fn openapi_shares_only_generic_errors() {

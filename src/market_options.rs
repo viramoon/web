@@ -28,7 +28,13 @@ use crate::{
 };
 
 mod flow;
+mod interest;
+mod radar;
+const RADAR: &str = "/api/v1/market/radar";
+const RADAR_ALERTS: &str = "/api/v1/market/radar/alerts";
+const RADAR_OI: &str = "/api/v1/market/radar/interest";
 
+const INTEREST: &str = "/api/v1/options/open-interest";
 const CHAIN: &str = "/api/v1/options/chain";
 const DEPTH: &str = "/api/v1/market/depth";
 const EXPOSURE: &str = "/api/v1/options/exposure";
@@ -304,6 +310,10 @@ async fn coverage(
 pub(crate) fn routes() -> Router<AppState> {
     Router::new()
         .route(CHAIN, get(chain))
+        .route(INTEREST, get(interest::read))
+        .route(RADAR, get(radar::read))
+        .route(RADAR_OI, get(radar::interest))
+        .route(RADAR_ALERTS, get(radar::alerts::read))
         .route(DEPTH, get(depth))
         .route(EXPOSURE, get(exposure))
         .route(flow::FLOW, get(flow::legacy))
@@ -318,6 +328,10 @@ pub(crate) fn is_private(path: &str) -> bool {
     matches!(
         path,
         CHAIN
+            | INTEREST
+            | RADAR
+            | RADAR_OI
+            | RADAR_ALERTS
             | DEPTH
             | EXPOSURE
             | HISTORY
@@ -339,6 +353,10 @@ pub(crate) struct MarketOptionsApi;
 pub(crate) fn register_openapi(spec: &mut Value, upstream: &Value) {
     for (path, source, operation_id) in [
         (CHAIN, CHAIN, "optionsChain"),
+        (INTEREST, INTEREST, "optionsOpenInterest"),
+        (RADAR, RADAR, "marketRadar"),
+        (RADAR_OI, RADAR_OI, "marketRadarInterest"),
+        (RADAR_ALERTS, RADAR_ALERTS, "marketRadarAlerts"),
         (DEPTH, "/api/v1/market/book", "marketVenueDepth"),
         (EXPOSURE, EXPOSURE, "optionsExposure"),
         (HISTORY, HISTORY, "optionsHistory"),
@@ -433,6 +451,12 @@ pub(crate) fn register_openapi(spec: &mut Value, upstream: &Value) {
             );
         }
         let success = operation["responses"]["200"].clone();
+        // A query-only enum (e.g. RadarScope) may not occur in the response.
+        register_referenced_schemas(
+            &upstream["paths"][source]["get"]["parameters"],
+            &mut spec["components"]["schemas"],
+            &upstream["components"]["schemas"],
+        );
         register_referenced_schemas(
             &success,
             &mut spec["components"]["schemas"],
