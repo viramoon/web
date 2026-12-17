@@ -25,6 +25,9 @@ pub enum RadarGroup {
     #[serde(rename = "flow")]
     Flow,
 
+    #[serde(rename = "scanner")]
+    Scanner,
+
     #[serde(rename = "expiring")]
     Expiring,
 
@@ -38,6 +41,7 @@ impl std::fmt::Display for RadarGroup {
             Self::Locked => write!(f, "locked"),
             Self::Core => write!(f, "core"),
             Self::Flow => write!(f, "flow"),
+            Self::Scanner => write!(f, "scanner"),
             Self::Expiring => write!(f, "expiring"),
             Self::Premarket => write!(f, "premarket"),
         }

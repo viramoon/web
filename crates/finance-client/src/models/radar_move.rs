@@ -19,6 +19,13 @@ pub struct RadarMove {
     pub joined: bool,
     #[serde(rename = "minute")]
     pub minute: u32,
+    #[serde(
+        rename = "scan_hit",
+        default,
+        with = "::serde_with::rust::double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub scan_hit: Option<Option<Box<models::RadarHit>>>,
     #[serde(rename = "symbol")]
     pub symbol: String,
 }
@@ -29,6 +36,7 @@ impl RadarMove {
             group,
             joined,
             minute,
+            scan_hit: None,
             symbol,
         }
     }

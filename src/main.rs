@@ -90,6 +90,64 @@ fn share_generic_openapi_errors(spec: &mut Value) {
     }
 }
 
+// Reuse frequent full Parameter Objects on export. Keep different ranges,
+// authentication requirements and descriptions independent even when a
+// parameter has the same location and name in two operations.
+fn share_openapi_parameters(spec: &mut Value) {
+    use std::collections::BTreeMap;
+    let mut uses = BTreeMap::new();
+    let paths = spec["paths"].as_object().expect("OpenAPI paths");
+    for item in paths.values() {
+        for op in item.as_object().expect("OpenAPI path item").values() {
+            for parameter in op
+                .get("parameters")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+            {
+                if parameter.get("$ref").is_none() {
+                    let key = parameter.to_string();
+                    if key.len() >= 120 {
+                        *uses.entry(key).or_insert(0usize) += 1;
+                    }
+                }
+            }
+        }
+    }
+    let mut components = BTreeMap::new();
+    for item in spec["paths"].as_object_mut().unwrap().values_mut() {
+        for op in item.as_object_mut().unwrap().values_mut() {
+            let Some(params) = op.get_mut("parameters").and_then(Value::as_array_mut) else {
+                continue;
+            };
+            for p in params {
+                if uses.get(&p.to_string()).copied().unwrap_or(0) < 4 {
+                    continue;
+                }
+                let (Some(location), Some(name)) = (p["in"].as_str(), p["name"].as_str()) else {
+                    continue;
+                };
+                let id = format!("{location}_{name}");
+                if !id
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+                {
+                    continue;
+                }
+                let original = components.entry(id.clone()).or_insert_with(|| p.clone());
+                if original == p {
+                    *p = json!({"$ref":format!("#/components/parameters/{id}")});
+                }
+            }
+        }
+    }
+    for (name, value) in components {
+        let entry = &mut spec["components"]["parameters"][&name];
+        assert!(entry.is_null(), "OpenAPI parameter name already used");
+        *entry = value;
+    }
+}
+
 fn run() -> Result<(), Failure> {
     let args = std::env::args_os().skip(1).collect::<Vec<_>>();
     if args == ["export-openapi"] {
@@ -97,6 +155,7 @@ fn run() -> Result<(), Failure> {
         // Keep the combined browser contract within the repository's data guard size limit.
         let mut spec = openapi();
         share_generic_openapi_errors(&mut spec);
+        share_openapi_parameters(&mut spec);
         serde_json::to_writer(&mut output, &spec).map_err(|_| ("openapi_export", None))?;
         writeln!(output).map_err(|_| ("openapi_export", None))?;
         return Ok(());
@@ -250,6 +309,36 @@ async fn serve_or_migrate(s: Settings, migrate: bool) -> Result<(), &'static str
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exported_parameters_preserve_every_operation_including_header_variants() {
+        let original = openapi();
+        let mut compact = original.clone();
+        share_openapi_parameters(&mut compact);
+        let parameters = compact["components"]
+            .as_object_mut()
+            .unwrap()
+            .remove("parameters")
+            .unwrap();
+        assert!(parameters.as_object().unwrap().len() >= 2);
+        for item in compact["paths"].as_object_mut().unwrap().values_mut() {
+            for op in item.as_object_mut().unwrap().values_mut() {
+                let Some(params) = op.get_mut("parameters").and_then(Value::as_array_mut) else {
+                    continue;
+                };
+                for param in params {
+                    if let Some(name) = param
+                        .get("$ref")
+                        .and_then(Value::as_str)
+                        .and_then(|s| s.strip_prefix("#/components/parameters/"))
+                    {
+                        *param = parameters[name].clone();
+                    }
+                }
+            }
+        }
+        assert_eq!(original, compact);
+    }
 
     #[test]
     fn exported_response_references_are_lossless() {

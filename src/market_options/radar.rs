@@ -1,6 +1,7 @@
 //! Administrator-only market radar. Bind results to the requested symbol and
 //! session, verify every contributing product, and serialize only public DTOs.
 pub(super) mod alerts;
+mod scanner;
 use super::{AppState, MarketReadError, OptionReadError, parsed, valid_token};
 use axum::{
     Json,
@@ -11,8 +12,8 @@ use chrono_tz::America::New_York;
 use finance_client::{
     apis::{radar_api, radar_interest_api},
     models::{
-        FeedState, LineState, PrintKind, ProductPolicy, RadarAlert, RadarOiWindow, RadarResponse,
-        RadarRow, RadarScope, TakerSide,
+        FeedState, LineState, PrintKind, ProductPolicy, RadarAlert, RadarFocus, RadarOiWindow,
+        RadarResponse, RadarRow, RadarScope, ScannerCode, TakerSide,
     },
 };
 use rust_decimal::Decimal;
@@ -24,6 +25,8 @@ use std::collections::HashSet;
 #[serde(deny_unknown_fields)]
 pub(super) struct RadarQuery {
     scope: Option<RadarScope>,
+    focus: Option<RadarFocus>,
+    board: Option<ScannerCode>,
     symbol: Option<String>,
     offset: Option<u64>,
     limit: Option<u64>,
@@ -264,7 +267,7 @@ fn valid_row(row: &RadarRow, page: &RadarResponse, scope: Option<RadarScope>, no
 }
 
 impl RadarQuery {
-    fn validates(&self, p: &RadarResponse) -> bool {
+    fn validates(&self, p: &RadarResponse, received: DateTime<Utc>) -> bool {
         let Ok(at) = p.generated_at.parse::<DateTime<Utc>>() else {
             return false;
         };
@@ -356,7 +359,14 @@ impl RadarQuery {
                 > t.selected
             || (t.live > 0
                 && (p.ib != FeedState::Connected
-                    || (Utc::now() - at).num_seconds().unsigned_abs() > 30))
+                    || (received - at).num_seconds().unsigned_abs() > 30))
+            || !scanner::valid(
+                self,
+                p,
+                authorized("ibkr"),
+                now_ms,
+                (received - at).num_seconds().unsigned_abs() <= 30,
+            )
             || [&t.trades, &t.invalid, &t.corrections]
                 .into_iter()
                 .any(|v| !unsigned(v))
@@ -424,6 +434,7 @@ impl RadarQuery {
                 && r.captured.checked_add(r.missed) == Some(r.detected)
                 && r.via_flow
                     .checked_add(r.via_premarket)
+                    .and_then(|n| n.checked_add(r.via_scanner.unwrap_or_default()))
                     .is_some_and(|n| n <= r.captured)
                 && r.outcomes.len() <= 100
                 && r.outcomes.iter().all(|o| {
@@ -450,14 +461,15 @@ pub(super) async fn read(
     let raw: Box<RawValue> = state
         .finance
         .read_optional_market(|cfg| async move {
-            radar_api::market_radar(&cfg, q.scope, symbol, q.offset, q.limit).await
+            radar_api::market_radar(&cfg, q.scope, q.focus, q.board, symbol, q.offset, q.limit)
+                .await
         })
         .await?;
     let page: RadarResponse = serde_json::from_str(raw.get()).map_err(|_| invalid())?;
     for g in &page.access {
         grant(g)?;
     }
-    if !q.validates(&page) {
+    if !q.validates(&page, Utc::now()) {
         return Err(invalid());
     }
     Ok(Json(page))

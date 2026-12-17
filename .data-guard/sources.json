@@ -50,10 +50,10 @@
       "source": "运行 cargo test --locked --offline --lib f10c_。期权、深度、敞口、历史、预算、覆盖和版本 3.0 的证据都在测试运行时构造。回环替身按固定错误码构造读源未接入响应，随后返回空产品目录，核对六条查询路径。 合成持仓量比较跨美东夏令时并保留超过安全整数的张数。"
     },
     "openapi/finance.openapi.json": {
-      "sha256": "3a0dfaf8490ef9faca8bdc3cccff4941ce950045af02565aa4673c10af536805",
+      "sha256": "329838fc29195c26e17ce7f559039681a224a02be16654b4f12846f00073ea83",
       "generator": "scripts/gen-finance-client.sh",
       "seed": "openapi/finance.commit 记录的 Finance 提交",
-      "source": "运行 scripts/gen-finance-client.sh from-finance LOCAL_FINANCE SHA，其中 SHA 取自 openapi/finance.commit。finance-api 从 handler 和类型紧凑导出 HTTP 契约，包含指标目录、逐笔与跨市场分析、索引行情分区查询、回测轻量列表与复盘，以及自选订阅的部分接受结果。 新增同一到期日的两日持仓量窗口、市场雷达、按日大单归档和 Theta 公布日比较。"
+      "source": "运行 scripts/gen-finance-client.sh from-finance LOCAL_FINANCE SHA，其中 SHA 取自 openapi/finance.commit。finance-api 从 handler 和类型紧凑导出 HTTP 契约，包含指标目录、逐笔与跨市场分析、索引行情分区查询、回测轻量列表与复盘，以及自选订阅的部分接受结果。 新增同一到期日的两日持仓量窗口、市场雷达、按日大单归档和 Theta 公布日比较。扫描器增加只读榜单、名次、筛选与实时覆盖结构。"
     },
     "openapi/finance.option-flow-stream-examples.json": {
       "sha256": "ccaa760e1b7f854a9a612df0053d4660f73592839bb5100241a84b3d77399450",
@@ -140,10 +140,10 @@
       "source": "运行 cargo test --locked --lib notifications::business::tests::bars。按测试中定义的代次、时间和位置构造合成 WAL 记录，使用随机回环端口、临时令牌与隔离 PostgreSQL，核对多标的共用读取、分区连续性、撤权后恢复和告警业务键。跨页回归覆盖心跳与相同重投、冲突与更正、断档后的上下穿恢复、实例静默及发件箱写入失败后的重试。还核对同页及跨页心跳冲突、更正先后次序、有效恢复与失效柱、跨代次更正、非法更正重试及异动依据。"
     },
     "src/market_reads/tests/radar.rs": {
-      "sha256": "4793ab9a8f8a5b3a6fcace64c63e19b413db85767197fa472a88da46884de650",
+      "sha256": "18e4a00a8da464ef9dedcabcc866276b2f16f9310c03eba1ce3480f30dd34e1b",
       "generator": "src/market_reads/tests.rs",
       "seed": "fixed",
-      "source": "运行 cargo test --locked --offline market_reads::tests::radar，以手写固定虚构标的和日期构建回环 HTTP 只读替身，验证候选、许可、精确数值、跨标的污染、无效统计和公布日 OI。"
+      "source": "运行 cargo test --locked --offline market_reads::tests::radar，以手写固定虚构标的和日期构建回环 HTTP 只读替身，验证候选、许可、精确数值、跨标的污染、无效统计和公布日 OI。使用合成空榜验证扫描筛选、授权、更新时钟、候选与额度。"
     }
   }
 }

@@ -37,6 +37,13 @@ pub struct RadarResponse {
     pub minute: u32,
     #[serde(rename = "minutes")]
     pub minutes: models::FeedState,
+    #[serde(
+        rename = "motion",
+        default,
+        with = "::serde_with::rust::double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub motion: Option<Option<Box<models::RadarMotion>>>,
     #[serde(rename = "offset")]
     pub offset: u64,
     #[serde(rename = "positions")]
@@ -52,6 +59,13 @@ pub struct RadarResponse {
     pub review: Option<Option<Box<models::RadarReview>>>,
     #[serde(rename = "rows")]
     pub rows: Vec<models::RadarRow>,
+    #[serde(
+        rename = "scanner",
+        default,
+        with = "::serde_with::rust::double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub scanner: Option<Option<Box<models::RadarScanner>>>,
     #[serde(rename = "session")]
     pub session: String,
     #[serde(rename = "signals")]
@@ -98,11 +112,13 @@ impl RadarResponse {
             matched,
             minute,
             minutes,
+            motion: None,
             offset,
             positions,
             regular,
             review: None,
             rows,
+            scanner: None,
             session,
             signals,
             theta,
