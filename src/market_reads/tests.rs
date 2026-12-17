@@ -30,6 +30,7 @@ mod chart;
 mod flow;
 mod indexed_partitions;
 mod options;
+mod radar;
 mod synthetic;
 use synthetic::*;
 

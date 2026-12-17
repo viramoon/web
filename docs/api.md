@@ -238,17 +238,30 @@ finance 的 `200` 和合法的部分接纳正文共同确认转发结果。收�
 | 路径 | 查询与输出 |
 | --- | --- |
 | `/options/chain` | 传已确认的正整数 `underlying_con_id`。可选 `expiry`（YYYY-MM-DD）、排他的 `after_con_id`、`limit`（默认 100，最大 500）。返回当前候选集的未到期期权、`as_of`、`discovery_complete` 和 `next_after_con_id`。续页沿用筛选条件，游标为 `null` 时结束。 |
+| `/options/open-interest` | 可选正整数 `underlying_con_id` 或股票 `symbol`，两者互斥。不指定时默认优先 SPY。可选 YYYY-MM-DD 的 `expiry`、`session_date`、`compare_date`。默认 0DTE。观察日默认美东今日和到期日中较早的一天，即使没有读数也不回退。对比日默认同一到期日下此前最近有读数的一天。用 `window` 读取目录、观测点、覆盖、可比变化及各合约最后读数。 |
 | `/options/exposure` | 传 F1 `underlying_id`，旧参数 `instrument_id` 仍可使用；两个参数同时出现时须相等。可选 `as_of` 查询精确估值时点，缺省取最新。OpenAPI 的 `scenario` 参数沿用 `ProductToken`。当前支持 `absolute`（默认）、`dealer_short`、`dealer_long`、`call_long_put_short`。web 在调用 finance 前校验情景。符合 `ProductToken` 但尚不支持的值（如 `fixture`）直接返回基线的 `503 finance_contract_pending`。语法无效的值返回 `400 invalid_market_request`。返回 `report` 的全链、0DTE 和其他到期桶，含 GEX、wall、flip 状态、OI 日期和局部覆盖。 |
 | `/options/history` | 传正整数 `underlying_con_id`、纳秒十进制字符串 `start` 和 `end` 查询已取得的半开窗口 `[start, end)`。支持 `offset`、`limit`（默认 20，最大 50）。响应保留 `available`、`no_bars`、`expired`、`request_failed`、`as_of` 和 `next_offset`。批次变化后从头分页。 |
 | `/market/depth` | `symbol` 为 QQQ、AAPL、MSFT、NVDA、AMZN、GOOGL、META 或 TSLA。读取 Nasdaq TotalView 场所深度，含权限确认、同步状态、档数、`received_at` 及可空的 `market_data_type`。W2a 的 `/market/book` 继续提供含 focus 的 WAL 盘口。 |
 | `/market/subscriptions/budget` | 返回账户线路上限、预留、常驻股票、热点期权、轮换占用、调度阶段、发现及观察计数。 |
 | `/market/subscriptions/coverage` | 传正整数 `con_id` 和 RFC 3339 的 `start`、`end`。返回观察区间 `covered`、`uncovered`、`unknown` 及可空的 `last_observed_at`。 |
 
+持仓量的观察日默认为美东今天与到期日中较早的一天。到期日缺省时等于观察日。比较日必须更早，省略时选最近一个有同到期日观测的更早日期。无样本的日期保留空数组。每个五分钟桶保留最后的接收时间和当天已观测合约的最新张数汇总，缺少一侧为 `null`。该字段以精确整数字符串传递。分时 `change` 与各自末次读数的 `latest_change` 只比较两日相同合约。当前 IB 回调无法证实 OI 业务日期。网关核对选择条件、时间桶和数字格式后透传原文。窗口只保留在 finance 进程内，未获录制许可。
+
 旧期权链占位参数 `instrument_id`、`as_of`、`offset` 已弃用。仅提交有效的旧请求形式时仍返回 `503 finance_contract_pending`。成功读取需从行情所有者取得已确认的 `underlying_con_id`，并使用游标分页。两种查询形式的专用参数须分别使用。
 
 参数校验失败返回 400。展示未获准返回 `403 market_display_denied`，上游查无快照或窗口的 404 保留，错误响应仍使用 `error.code` 与 `error.message`。上游异常归为 502，来源未接线、连接失败或熔断为 `503 finance_unavailable`，超时为 `504 finance_timeout`。接口使用 finance 已取得的数据，历史读取不触发下载。
 
 部署前置条件见[运行手册](../RUNBOOK.md#w8-期权和场所深度)。
+
+## 市场雷达
+
+以下读取限管理员，沿用同源检查、行情 REST 每分钟 120 次共享限额、禁止缓存以及行情熔断器。不会由请求启动新的券商订阅或回补任务。实际展示的每一项产品须允许本地记录、计算和实时展示，禁止个人网盘备份。仅接受 `local/ohlcv`、`ibkr/underlying`、`thetadata/options` 对应来源。通过校验后仅返回公开契约中的字段，保留价量、大整数和收益的字符串精度。
+
+- `GET /api/v1/market/radar` 返回纽约时钟、来源状态、全池统计、配额、分页候选、最近的异动、切换、闭合分钟信号和最近一次盘后复盘。可选 `scope=all|selected|live|waiting|expiring|flow|premarket` 过滤候选页，`symbol` 为精确大写底层代码并同时过滤各明细。默认 `offset=0`、`limit=50`，分别允许 0～100000 与 1～100。汇总不随筛选变化。订阅、实时、指标就绪分开统计。`totals.daily_ready` 指可计算日 RSI 数，`quote_ms` 指本机接收最新价的时刻。`history_stopped` 表示 IBKR 当日已停止该标的的历史分钟请求，可与仍有 L1 行情同时存在。主动方与假定对手方张数为报价估计，无法确认做市商身份或总 GEX。0DTE 按最后交易日归组，上午结算系列可能显示次日到期。
+- `GET /api/v1/market/radar/alerts` 使用 `session_date` 查询当天或过去 14 个自然日中任一日的已观察大单。可选 `symbol`、`expiry`、`kind`、`taker` 和 `min_premium`（整美元，最多 12 位），先过滤，后按时间倒序返回至多 100 行。将 `next_cursor` 原样作为 `before` 续页并保留其它条件。网关核对逐笔方向、下限、时序和续页键。覆盖信息包括首末观察时刻、连接、中断和丢弃的迟到数，不能推断中间无缺口。
+- `GET /api/v1/market/radar/interest` 必填实际期权根 `root` 与到期日 `expiry`，支持指定公布日 `session_date` 和更早的 `compare_date`，日期均为 YYYY-MM-DD。返回两日持仓量、推定业务日和按可比合约计算的变化，明细最多 500 行。缺测保持为空。分时接收轨迹另见 `/api/v1/options/open-interest`，两者不可拼接为实时 OI。
+
+不合法的参数返回 400，访问或展示许可不足为 401 或 403，限流为 429。上游未启用时返回 503。上游标的、日期、状态和数量冲突时按无效响应处理。[部署与排查](../RUNBOOK.md#市场雷达)
 
 ## W9 期权流观察与历史核验
 

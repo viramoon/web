@@ -349,6 +349,23 @@ impl Finance {
         .ok_or_else(Fault::unavailable)
     }
 
+    /// A cold OI lookup can require two historical requests. Share the existing
+    /// market breaker, but use one bounded attempt and no duplicate upstream work.
+    pub(crate) async fn read_radar_interest<T, E, F, Fut>(&self, call: F) -> Result<T, Fault>
+    where
+        F: FnOnce(Arc<Configuration>) -> Fut,
+        Fut: Future<Output = Result<T, Error<E>>>,
+    {
+        let permit = self.market_circuit.admit().ok_or_else(Fault::unavailable)?;
+        let request = call(Arc::clone(&self.stream_connection));
+        let result = match tokio::time::timeout(Duration::from_secs(10), request).await {
+            Ok(v) => classify_optional_market_read(v).map_err(Fault::upstream),
+            Err(_) => Err(Fault::timeout()),
+        };
+        permit.finish(!result.as_ref().is_err_and(|fault| fault.transient));
+        result?.ok_or_else(Fault::unavailable)
+    }
+
     pub(crate) async fn get_subscription_demand(
         &self,
     ) -> Result<models::SubscriptionDemandStatus, Fault> {
@@ -767,6 +784,28 @@ mod tests {
             content: body.into(),
             entity: None,
         }))
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn radar_interest_uses_one_bounded_attempt_for_both_days() {
+        let mut config = crate::config::Settings::load(std::path::Path::new("config"), |_| None)
+            .unwrap()
+            .finance;
+        config.request_timeout_ms = 2_000;
+        config.max_retries = 2;
+        let finance = Finance::new(&config).unwrap();
+        let attempts = std::cell::Cell::new(0);
+        let lookup = |seconds| {
+            attempts.set(attempts.get() + 1);
+            async move {
+                tokio::time::sleep(Duration::from_secs(seconds)).await;
+                Ok::<_, Error<()>>(())
+            }
+        };
+        assert!(finance.read_radar_interest(|_| lookup(5)).await.is_ok());
+        let result = finance.read_radar_interest(|_| lookup(11)).await;
+        assert!(matches!(result, Err(fault) if fault.status == StatusCode::GATEWAY_TIMEOUT));
+        assert_eq!(attempts.get(), 2);
     }
 
     #[tokio::test(start_paused = true)]

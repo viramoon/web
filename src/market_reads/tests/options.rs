@@ -1,5 +1,6 @@
 use super::*;
 
+const INTEREST: &str = "/api/v1/options/open-interest?underlying_con_id=101&expiry=2025-03-10&session_date=2025-03-10&compare_date=2025-03-07";
 const CHAIN: &str =
     "/api/v1/options/chain?underlying_con_id=101&expiry=2026-01-02&after_con_id=200&limit=2";
 const EXPOSURE: &str = "/api/v1/options/exposure?underlying_id=SYNTH.XNYS&as_of=2026-01-01T00%3A00%3A00Z&scenario=dealer_short";
@@ -12,8 +13,9 @@ const UPSTREAM_BUDGET: &str = "/api/v1/market/subscriptions";
 const COVERAGE: &str = "/api/v1/market/subscriptions/coverage?con_id=201&start=2026-01-01T00%3A00%3A00Z&end=2026-01-01T01%3A00%3A00Z";
 const FLOW: &str = "/api/v1/options/flow?instrument_id=SYNTH.XNYS&mode=verified";
 
-const READS: [(&str, &str); 6] = [
+const READS: [(&str, &str); 7] = [
     (CHAIN, CHAIN),
+    (INTEREST, INTEREST),
     (EXPOSURE, EXPOSURE),
     (HISTORY, HISTORY),
     (DEPTH, UPSTREAM_DEPTH),
@@ -39,6 +41,144 @@ fn chain_page() -> Value {
         }],
         "next_after_con_id": 201
     })
+}
+
+fn interest_page() -> Value {
+    let mark = json!({"observed_at":"2025-03-10T13:31:00Z", "value":"9007199254740993"});
+    let old = json!({"observed_at":"2025-03-07T14:32:00Z", "value":"9007199254740994"});
+    let change = json!({"matched_contracts":1,"calls":"-1","puts":null});
+    let day = |date: &str, mark: &Value, change: Value| {
+        json!({
+            "session_date":date,"business_date":null,"candidate_contracts":1,"discovery_complete":true,
+            "truncated":false,"points":[{"minute":570, "observed_at":mark["observed_at"],
+            "observed_contracts":1,"calls":mark["value"],"puts":null,"change":change}]
+        })
+    };
+    json!({
+        "access": display_access("opra"), "window": {
+            "as_of":"2025-03-10T13:32:00Z","started_at":"2025-03-07T12:00:00Z",
+            "market_date":"2025-03-10", "retained_from":"2025-03-04","bucket_minutes":5,
+            "phase":"online", "underlyings":[{"con_id":101,"symbol":"SYNTH","instrument_id":"SYNTH.XNYS"}],
+            "underlying_con_id":101,"expiry":"2025-03-10",
+            "available_expiries":["2025-03-10"],"available_dates":["2025-03-07","2025-03-10"],
+            "current":day("2025-03-10",&mark,change.clone()),"previous":day("2025-03-07",&old,Value::Null),
+            "latest_change":change,"contracts":[{
+                "con_id":201,"strike":PRICE,"multiplier":"100","right":"call","current":mark,"previous":old
+            }]
+        }
+    })
+}
+
+#[tokio::test]
+async fn interest_receipts_may_exceed_unsigned_64_bits() {
+    let mut p = interest_page();
+    for (day, value) in [
+        ("current", "18446744073709551616"),
+        ("previous", "18446744073709551617"),
+    ] {
+        p["window"][day]["points"][0]["calls"] = json!(value);
+        p["window"]["contracts"][0][day]["value"] = json!(value);
+    }
+    let fixture = Fixture::start(vec![Exchange::ok(INTEREST.into(), p.clone())]).await;
+    assert_eq!(fixture.get_json(INTEREST, StatusCode::OK).await, p);
+    fixture.upstream_expectations_met();
+}
+
+#[tokio::test]
+async fn interest_boundaries_reject_mismatched_or_unsafe_private_data() {
+    let mut denied = interest_page();
+    denied["access"]["display_live"] = json!(false);
+    let mut other = interest_page();
+    other["window"]["underlying_con_id"] = json!(999);
+    let mut wrong_day = interest_page();
+    wrong_day["window"]["previous"]["session_date"] = json!("2025-03-08");
+    let mut invalid = interest_page();
+    invalid["window"]["current"]["points"][0]["calls"] = json!("1e10");
+    let mut clock = interest_page();
+    clock["window"]["current"]["points"][0]["minute"] = json!(630);
+    let mut wrong_product = interest_page();
+    wrong_product["access"]["product"] = json!("other");
+    let symbol = "/api/v1/options/open-interest?symbol=SYNTH";
+    let fixture = Fixture::start(vec![
+        Exchange::ok(symbol.into(), interest_page()),
+        Exchange::ok(INTEREST.into(), denied),
+        Exchange::ok(INTEREST.into(), other),
+        Exchange::ok(INTEREST.into(), wrong_day),
+        Exchange::ok(INTEREST.into(), invalid),
+        Exchange::ok(INTEREST.into(), clock),
+        Exchange::ok(INTEREST.into(), wrong_product),
+    ])
+    .await;
+    assert_eq!(
+        fixture.get_json(symbol, StatusCode::OK).await,
+        interest_page()
+    );
+    assert_eq!(
+        fixture.get_json(INTEREST, StatusCode::FORBIDDEN).await["error"]["code"],
+        "market_display_denied"
+    );
+    for _ in 0..5 {
+        assert_eq!(
+            fixture.get_json(INTEREST, StatusCode::BAD_GATEWAY).await["error"]["code"],
+            "finance_invalid_response"
+        );
+    }
+    fixture.upstream_expectations_met();
+}
+
+#[tokio::test]
+async fn interest_requires_unique_contracts_consistent_times_and_matched_coverage() {
+    let mut duplicate = interest_page();
+    let row = duplicate["window"]["contracts"][0].clone();
+    duplicate["window"]["contracts"] = json!([row, row]);
+    let mut cases = vec![duplicate];
+    for (path, value) in [
+        (
+            "/window/contracts/0/current/observed_at",
+            json!("2025-03-07T14:31:00Z"),
+        ),
+        (
+            "/window/contracts/0/previous/observed_at",
+            json!("2025-03-10T13:31:00Z"),
+        ),
+        (
+            "/window/contracts/0/current/observed_at",
+            json!("2025-03-10T13:33:00Z"),
+        ),
+        ("/window/latest_change/matched_contracts", json!(2)),
+        ("/window/latest_change/calls", Value::Null),
+        ("/window/latest_change/calls", json!("99")),
+        ("/window/latest_change", Value::Null),
+        ("/window/contracts/0/previous", Value::Null),
+        (
+            "/window/current/points/0/change/matched_contracts",
+            json!(2),
+        ),
+        (
+            "/window/previous/points/0/change",
+            interest_page()["window"]["latest_change"].clone(),
+        ),
+        ("/window/previous/points", json!([])),
+    ] {
+        let mut page = interest_page();
+        *page.pointer_mut(path).unwrap() = value;
+        cases.push(page);
+    }
+    let count = cases.len();
+    let fixture = Fixture::start(
+        cases
+            .into_iter()
+            .map(|body| Exchange::ok(INTEREST.into(), body))
+            .collect(),
+    )
+    .await;
+    for _ in 0..count {
+        assert_eq!(
+            fixture.get_json(INTEREST, StatusCode::BAD_GATEWAY).await["error"]["code"],
+            "finance_invalid_response"
+        );
+    }
+    fixture.upstream_expectations_met();
 }
 
 fn exposure_report() -> Value {
@@ -117,6 +257,7 @@ async fn f10c_reads_forward_queries_and_preserve_display_evidence() {
     default_exposure["report"]["scenario"] = json!("absolute");
     let payloads = [
         chain_page(),
+        interest_page(),
         exposure_report(),
         history_page(),
         venue_book(),
@@ -337,6 +478,13 @@ async fn f10c_routes_share_anonymous_denial_and_throttle_before_finance() {
 async fn f10c_validates_query_bounds_and_preserves_legacy_pending() {
     let gateway = Gateway::new("http://127.0.0.1:1".into());
     for path in [
+        "/api/v1/options/open-interest?underlying_con_id=0",
+        "/api/v1/options/open-interest?underlying_con_id=1&symbol=SYNTH",
+        "/api/v1/options/open-interest?symbol=XX%20YY",
+        "/api/v1/options/open-interest?session_date=2025-03-10&compare_date=2025-03-10",
+        "/api/v1/options/open-interest?session_date=2025-03-10&expiry=2025-03-07",
+        "/api/v1/options/open-interest?expiry=2025-02-29",
+        "/api/v1/options/open-interest?unknown=true",
         "/api/v1/options/chain?underlying_con_id=2147483648",
         "/api/v1/options/chain?underlying_con_id=101&limit=501",
         "/api/v1/options/chain?underlying_con_id=101&after_con_id=0",
@@ -450,6 +598,7 @@ fn f10c_openapi_keeps_legacy_views_and_exports_read_schemas() {
 
     for ((path, _), expected) in READS.into_iter().zip([
         "OptionChainPage",
+        "OptionInterestResponse",
         "OptionExposureResponse",
         "OptionHistoryPage",
         "DepthBook",
