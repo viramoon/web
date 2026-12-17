@@ -273,3 +273,59 @@ async fn archive_bad_cursor_or_threshold_does_not_reach_source() {
     }
     super::options::check_unconfigured_source(ARCHIVE, ARCHIVE).await;
 }
+
+#[tokio::test]
+async fn scanner_filters_and_empty_unsupported_board_round_trip_on_the_admin_route() {
+    let path =
+        "/api/v1/market/radar?scope=waiting&focus=scanned&board=HOT_BY_VOLUME&offset=0&limit=10";
+    let mut clean = page();
+    let mut access = policy();
+    access["source"] = json!("ibkr");
+    access["product"] = json!("underlying");
+    clean["access"].as_array_mut().unwrap().push(access);
+    clean["budget"]["scanner"] = json!(20);
+    clean["ib"] = json!("connected");
+    clean["matched"] = json!(0);
+    clean["rows"] = json!([]);
+    clean["motion"] = json!({"measured":0,"up":0,"down":0});
+    clean["scanner"] = json!({"seen":3,"matched":0,"live":0,"selected":0,"multiple":0,"rows_per_board":50,
+        "boards":[{"code":"HOT_BY_VOLUME","state":"unsupported","updated_ms":null,"matched":0,"live":0,"selected":0}]});
+    let mut errors = Vec::new();
+    for (key, wrong) in [
+        ("/ib", json!("disabled")),
+        ("/budget/scanner", json!(96)),
+        ("/scanner/seen", json!(13)),
+        ("/scanner/rows_per_board", json!(51)),
+        ("/scanner/boards/0/matched", json!(2)),
+        ("/scanner/boards/0/state", json!("active")),
+        ("/scanner/boards/0/updated_ms", json!(39999000)),
+        ("/motion/up", json!(1)),
+        ("/matched", json!(1)),
+    ] {
+        let mut bad = clean.clone();
+        *bad.pointer_mut(key).unwrap() = wrong;
+        errors.push(Exchange::ok(path.into(), bad));
+    }
+    let count = errors.len();
+    let mut seq = vec![Exchange::ok(path.into(), clean.clone())];
+    seq.extend(errors);
+    let fixture = Fixture::start(seq).await;
+    assert_eq!(fixture.get_json(path, StatusCode::OK).await, clean);
+    for _ in 0..count {
+        fixture.get_json(path, StatusCode::BAD_GATEWAY).await;
+    }
+    fixture.upstream_expectations_met();
+    let gateway = Gateway::new("http://127.0.0.1:1".into());
+    for tail in [
+        "board=VIX",
+        "board=TOP_PERC_GAIN&board=HOT_BY_VOLUME",
+        "focus=unknown",
+    ] {
+        gateway
+            .get_json(
+                &format!("/api/v1/market/radar?{tail}"),
+                StatusCode::BAD_REQUEST,
+            )
+            .await;
+    }
+}

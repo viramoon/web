@@ -31,6 +31,13 @@ pub struct RadarBudget {
     pub replacement_margin: Option<u32>,
     #[serde(rename = "reserve", skip_serializing_if = "Option::is_none")]
     pub reserve: Option<u32>,
+    #[serde(
+        rename = "scanner",
+        default,
+        with = "::serde_with::rust::double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub scanner: Option<Option<u32>>,
 }
 
 impl RadarBudget {
@@ -45,6 +52,7 @@ impl RadarBudget {
             premarket: None,
             replacement_margin: None,
             reserve: None,
+            scanner: None,
         }
     }
 }

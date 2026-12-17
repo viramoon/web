@@ -44,6 +44,13 @@ pub struct RadarRow {
     #[serde(rename = "locked")]
     pub locked: bool,
     #[serde(
+        rename = "move_3m_pct",
+        default,
+        with = "::serde_with::rust::double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub move_3m_pct: Option<Option<String>>,
+    #[serde(
         rename = "premarket",
         default,
         with = "::serde_with::rust::double_option",
@@ -66,6 +73,13 @@ pub struct RadarRow {
     pub quote_ms: Option<Option<u32>>,
     #[serde(rename = "ready")]
     pub ready: bool,
+    #[serde(
+        rename = "scan_hits",
+        default,
+        with = "::serde_with::rust::double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub scan_hits: Option<Option<Vec<models::RadarHit>>>,
     #[serde(rename = "score")]
     pub score: u32,
     #[serde(
@@ -116,10 +130,12 @@ impl RadarRow {
             history_stopped,
             latest: None,
             locked,
+            move_3m_pct: None,
             premarket: None,
             price: None,
             quote_ms: None,
             ready,
+            scan_hits: None,
             score,
             selected_since: None,
             series,

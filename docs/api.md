@@ -16,6 +16,8 @@ OpenAPI 由 handler 注解和输出类型生成。执行下列命令可在不启
 
     cargo run --locked -q -- export-openapi > openapi/web.openapi.json
 
+导出时完全相同且频繁使用的参数会引用 `#/components/parameters/` 下的公共定义。名称相同、范围或必填性有差异的参数仍独立。单元测试展开全部引用并逐操作核对源契约，客户端由快照生成。
+
 CI 对同一提交导出两次，并与仓库中的[快照](../openapi/web.openapi.json)逐字节比对。正式集成时将本提交的生成物交给 fertile/contracts/web.openapi.json，再由 frontend 使用 Hey API 生成客户端。生成物只能经导出流程更新。
 
 导出时使用 OpenAPI 的 `components.responses.Error` 表示重复的通用错误响应，保留各操作的状态码、专用说明和响应头。
@@ -258,6 +260,9 @@ finance 的 `200` 和合法的部分接纳正文共同确认转发结果。收�
 以下读取限管理员，沿用同源检查、行情 REST 每分钟 120 次共享限额、禁止缓存以及行情熔断器。不会由请求启动新的券商订阅或回补任务。实际展示的每一项产品须允许本地记录、计算和实时展示，禁止个人网盘备份。仅接受 `local/ohlcv`、`ibkr/underlying`、`thetadata/options` 对应来源。通过校验后仅返回公开契约中的字段，保留价量、大整数和收益的字符串精度。
 
 - `GET /api/v1/market/radar` 返回纽约时钟、来源状态、全池统计、配额、分页候选、最近的异动、切换、闭合分钟信号和最近一次盘后复盘。可选 `scope=all|selected|live|waiting|expiring|flow|premarket` 过滤候选页，`symbol` 为精确大写底层代码并同时过滤各明细。默认 `offset=0`、`limit=50`，分别允许 0～100000 与 1～100。汇总不随筛选变化。订阅、实时、指标就绪分开统计。`totals.daily_ready` 指可计算日 RSI 数，`quote_ms` 指本机接收最新价的时刻。`history_stopped` 表示 IBKR 当日已停止该标的的历史分钟请求，可与仍有 L1 行情同时存在。主动方与假定对手方张数为报价估计，无法确认做市商身份或总 GEX。0DTE 按最后交易日归组，上午结算系列可能显示次日到期。
+- 主查询支持 `board` 和 `focus`。例如 `?board=HOT_BY_VOLUME&scope=waiting` 找异常放量榜上仍在候补的股票，`?focus=multiple&scope=expiring` 找同时上多个榜的 0DTE 标的。两项可与原范围和标的取交集，单榜按绝对名次分页。未知代码或重复参数返回 400。完整代码清单见[采集说明](https://github.com/viramoon/finance/blob/main/docs/integrations/market-radar.md#ibkr-市场扫描)。
+- 启用后 `scanner.boards` 含各榜状态、最近接收时间、命中、入池和实际实时数。汇总 `matched` 是跨榜去重后的上榜数，`seen` 是该日上过榜的股票数。行内 `scan_hits` 给出各榜名次、上一批名次和连续出现次数，`changes[].scan_hit` 保存加入时的主要榜单。复盘 `via_scanner` 按发出信号时的原始入池组计数。历史切换和当前上榜独立。
+- `focus=scanned|multiple` 只看当前在榜或多榜交集。`focus=rapid_up|rapid_down` 使用有实时覆盖和四个连续闭合收盘价的本地列表，阈值为三分钟正负 1%。`motion.measured` 表示可计算范围，`up`、`down` 分方向计数。变化百分比 `move_3m_pct` 以十进制字符串传输。缺失和零变化分开。
 - `GET /api/v1/market/radar/alerts` 使用 `session_date` 查询当天或过去 14 个自然日中任一日的已观察大单。可选 `symbol`、`expiry`、`kind`、`taker` 和 `min_premium`（整美元，最多 12 位），先过滤，后按时间倒序返回至多 100 行。将 `next_cursor` 原样作为 `before` 续页并保留其它条件。网关核对逐笔方向、下限、时序和续页键。覆盖信息包括首末观察时刻、连接、中断和丢弃的迟到数，不能推断中间无缺口。
 - `GET /api/v1/market/radar/interest` 必填实际期权根 `root` 与到期日 `expiry`，支持指定公布日 `session_date` 和更早的 `compare_date`，日期均为 YYYY-MM-DD。返回两日持仓量、推定业务日和按可比合约计算的变化，明细最多 500 行。缺测保持为空。分时接收轨迹另见 `/api/v1/options/open-interest`，两者不可拼接为实时 OI。
 

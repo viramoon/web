@@ -37,6 +37,8 @@ pub struct RadarReview {
     pub via_flow: u64,
     #[serde(rename = "via_premarket")]
     pub via_premarket: u64,
+    #[serde(rename = "via_scanner", skip_serializing_if = "Option::is_none")]
+    pub via_scanner: Option<u64>,
 }
 
 impl RadarReview {
@@ -67,6 +69,7 @@ impl RadarReview {
             unknown,
             via_flow,
             via_premarket,
+            via_scanner: None,
         }
     }
 }

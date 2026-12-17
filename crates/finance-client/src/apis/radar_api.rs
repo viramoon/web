@@ -25,12 +25,16 @@ pub enum MarketRadarError {
 pub async fn market_radar<T: serde::de::DeserializeOwned>(
     configuration: &configuration::Configuration,
     scope: Option<models::RadarScope>,
+    focus: Option<models::RadarFocus>,
+    board: Option<models::ScannerCode>,
     symbol: Option<&str>,
     offset: Option<u64>,
     limit: Option<u64>,
 ) -> Result<T, Error<MarketRadarError>> {
     // add a prefix to parameters to efficiently prevent name collisions
     let p_query_scope = scope;
+    let p_query_focus = focus;
+    let p_query_board = board;
     let p_query_symbol = symbol;
     let p_query_offset = offset;
     let p_query_limit = limit;
@@ -40,6 +44,12 @@ pub async fn market_radar<T: serde::de::DeserializeOwned>(
 
     if let Some(ref param_value) = p_query_scope {
         req_builder = req_builder.query(&[("scope", &param_value.to_string())]);
+    }
+    if let Some(ref param_value) = p_query_focus {
+        req_builder = req_builder.query(&[("focus", &param_value.to_string())]);
+    }
+    if let Some(ref param_value) = p_query_board {
+        req_builder = req_builder.query(&[("board", &param_value.to_string())]);
     }
     if let Some(ref param_value) = p_query_symbol {
         req_builder = req_builder.query(&[("symbol", &param_value.to_string())]);
