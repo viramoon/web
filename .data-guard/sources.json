@@ -2,7 +2,7 @@
   "version": 1,
   "fixtures": {
     "src/market_reads/tests.rs": {
-      "sha256": "48cd59f5d0ddebbf27fca6d82553d98066e7d7903c8d8bd5d9b8bfe136c8dfbe",
+      "sha256": "bd7154603c8eef1092c7f5574661937ce29c05ebd7c8e800010a63625a1f2bf9",
       "generator": "src/market_reads/tests/synthetic.rs",
       "seed": "fixed",
       "source": "运行 cargo test --locked --offline market_reads。在进程内用固定十进制、F1 信封和虚构标的生成 HTTP 响应，覆盖 WAL、投影、许可、缺口、focus 盘口和未知值。 W6 用相同固定值构造混合版本 WAL，包含资金费率、持仓量和控制帧。 使用同一组固定十进制与缺省交易所时间验证历史期权事件在旧展示边界的拒绝。 W15 的 focus 用固定槽位计数的 F15 替身接收，之后继续验证合成盘口。 补充分页只读查询的固定连续短页测试，并用相同替身验证按分区读取。"
@@ -50,7 +50,7 @@
       "source": "运行 cargo test --locked --offline --lib f10c_。期权、深度、敞口、历史、预算、覆盖和版本 3.0 的证据都在测试运行时构造。回环替身按固定错误码构造读源未接入响应，随后返回空产品目录，核对六条查询路径。 合成持仓量比较跨美东夏令时并保留超过安全整数的张数。"
     },
     "openapi/finance.openapi.json": {
-      "sha256": "6b1e192134287978bccca4e21d8a1d9d0c43acd7d3cb0dcbb67bd1a2ebfca776",
+      "sha256": "35705e3f991e0a8bf84cc5d49edd3a59ed67b127716ac5dcf84a3e68914764f3",
       "generator": "scripts/gen-finance-client.sh",
       "seed": "openapi/finance.commit 记录的 Finance 提交",
       "source": "运行 scripts/gen-finance-client.sh from-finance LOCAL_FINANCE SHA，其中 SHA 取自 openapi/finance.commit。finance-api 从 handler 和类型紧凑导出 HTTP 契约，包含指标目录、逐笔与跨市场分析、索引行情分区查询、回测轻量列表与复盘，以及自选订阅的部分接受结果。 新增同一到期日的两日持仓量窗口、市场雷达、按日大单归档和 Theta 公布日比较。扫描器增加只读榜单、名次、筛选与实时覆盖结构。账户总览、精确十进制、敞口、对账和明细分页查询。"
@@ -144,6 +144,12 @@
       "generator": "src/market_reads/tests.rs",
       "seed": "fixed",
       "source": "运行 cargo test --locked --offline market_reads::tests::radar，以手写固定虚构标的和日期构建回环 HTTP 只读替身，验证候选、许可、精确数值、跨标的污染、无效统计和公布日 OI。使用合成空榜验证扫描筛选、授权、更新时钟、候选与额度。"
+    },
+    "src/market_reads/tests/option_history.rs": {
+      "sha256": "253e580138641810dd234111cb4ba900949b1d1047197f66a751683289fc6651",
+      "generator": "src/market_reads/tests.rs",
+      "seed": "fixed",
+      "source": "运行 cargo test --locked --offline market_reads::tests::option_history。用固定的合成期权根、日期与精确十进制在进程内构造矩阵、逐笔和 6 组比较，仅通过回环替身复核管理员权限、报价时钟与分母。"
     }
   }
 }

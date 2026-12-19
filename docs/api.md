@@ -20,7 +20,7 @@ OpenAPI 由 handler 注解和输出类型生成。执行下列命令可在不启
 
 CI 对同一提交导出两次，并与仓库中的[快照](../openapi/web.openapi.json)逐字节比对。正式集成时将本提交的生成物交给 fertile/contracts/web.openapi.json，再由 frontend 使用 Hey API 生成客户端。生成物只能经导出流程更新。
 
-导出时使用 OpenAPI 的 `components.responses.Error` 表示重复的通用错误响应，保留各操作的状态码、专用说明和响应头。
+导出时使用 OpenAPI 的 `components.responses.Error` 表示重复的通用错误响应，保留各操作的状态码、专用说明和响应头。相同的 U64Text 约束与重复参数使用组件引用。仅查询参数的可选标记使用 OpenAPI 缺省值，必填参数与操作权限仍显式声明。导出测试将引用和默认值还原后与原对象逐项比对。
 
 本仓 CI 在临时目录校验导出内容，校验结果只显示状态。web 导出使用排序键和紧凑 JSON，保留上游 JSON Schema 关键字并符合 WG 的 256 KiB 文件上限。OpenAPI 中的 example、examples 和生成客户端的样例须登记合成来源。生成快照与客户端仍使用各自的既有导出和再生成流程。
 
@@ -272,6 +272,20 @@ finance 的 `200` 和合法的部分接纳正文共同确认转发结果。收�
 - `GET /api/v1/market/radar/interest` 必填实际期权根 `root` 与到期日 `expiry`，支持指定公布日 `session_date` 和更早的 `compare_date`，日期均为 YYYY-MM-DD。返回两日持仓量、推定业务日和按可比合约计算的变化，明细最多 500 行。缺测保持为空。分时接收轨迹另见 `/api/v1/options/open-interest`，两者不可拼接为实时 OI。
 
 不合法的参数返回 400，访问或展示许可不足为 401 或 403，限流为 429。上游未启用时返回 503。上游标的、日期、状态和数量冲突时按无效响应处理。[部署与排查](../RUNBOOK.md#市场雷达)
+
+### 本地期权研究
+
+以下 GET 接口共用上述管理员、同源、限流、禁缓存与可选行情断路保护。必须允许 ThetaData 期权本地记录、非展示计算和私有展示。没有云盘备份许可的本地账本不会通过这些接口传输到云盘。用户浏览仅查已保存数据，不发起上游采集或下单。与上面的实时榜单分开保存和分页。
+
+| 路径 | 必填条件 | 返回与限制 |
+| --- | --- | --- |
+| `/api/v1/market/radar/heatmap` | `root`、`session_date` | 每页至多 21 档行权价和 8 个到期日的双边合约。用 `expiry_offset` 换到期组，`strike_offset` 和 `center` 二选一。切换到期组后重新定位行权价。`zero_dte=true` 按最后交易日筛选，日报和曲线仍覆盖全根 |
+| `/api/v1/market/radar/prints` | 上述根与交易日，再给完整的 `expiry`、`strike`、`right=C或P`，或单独设置 `unusual=true` | 按时间倒序每页最多 50 笔。完整合约也可以只看异常大单。将 `next_cursor` 原样作为同一查询的 `before`，不跨合约复用。合约首页带分钟、近 62 个自然日的公布记录和截至所选日的累积观测 |
+| `/api/v1/market/radar/reconciliation` | `root`、`start`、`end` | 最多 62 个自然日，含首尾，仅返回已发布的日报。观察期内有无整天漏采须另外使用采集端 audit 验证 |
+
+`root` 是实际期权根，例如 SPXW 和 SPX 分开。观察日期从 2012 年起，至纽约当天为止。价格、张数、成交额、比率、序号、纳秒时钟使用生成契约中的精确字符串。当天毫秒按纽约时间解释。网关核对请求回显、合约身份、报价时间与顺序、可判向权重、分子分母边界及零分母。查询参数错误返回 400，非法上游响应不会作为行情透传。
+
+逐笔的 `live`、`ordered`、`strict`、`inclusive` 分别保留实收、当日顺序、历史严格早于和历史包含同毫秒的报价。成交笔数去重，不把同一成交的四份证据相加。日汇总和明细的更新可以错开，应检查 `pending`。连接仍在采集或未正常关闭时 `stream_open` 为真，`stream_invalid` 是全流的无效记录数，`source_conflicts` 为本根源冲突。缺失不能折算为零。两侧覆盖率分别以 `base`、`other` 为分母。按价差估算的流量和按 OI 假设的 Gamma 暴露均不能识别真实做市商持仓。
 
 ## W9 期权流观察与历史核验
 

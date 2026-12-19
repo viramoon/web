@@ -1,6 +1,7 @@
 //! Administrator-only market radar. Bind results to the requested symbol and
 //! session, verify every contributing product, and serialize only public DTOs.
 pub(super) mod alerts;
+pub(super) mod options;
 mod scanner;
 use super::{AppState, MarketReadError, OptionReadError, parsed, valid_token};
 use axum::{

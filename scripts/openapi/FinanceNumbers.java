@@ -12,7 +12,8 @@ public final class FinanceNumbers extends OpenAPINormalizer {
         flattenMarketEvent(api);
         for (String path : Set.of("/api/v1/options/chain", "/api/v1/options/exposure",
                 "/api/v1/options/open-interest", "/api/v1/market/radar", "/api/v1/market/radar/interest",
-                "/api/v1/market/radar/alerts",
+                "/api/v1/market/radar/alerts", "/api/v1/market/radar/heatmap",
+                "/api/v1/market/radar/prints", "/api/v1/market/radar/reconciliation",
                 "/api/v1/options/history", "/api/v1/options/flow/observations",
                 "/api/v1/options/flow/verification", "/api/v1/options/flow/snapshot", "/api/v1/market/book",
                 "/api/v1/market/subscriptions", "/api/v1/market/subscriptions/coverage",

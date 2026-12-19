@@ -44,13 +44,16 @@ fn main() -> ExitCode {
 fn share_generic_openapi_errors(spec: &mut Value) {
     let common = [
         ("Error", ""),
-        ("FinanceResponseError", "Finance response error"),
-        ("FinanceUnavailable", "Finance unavailable"),
-        ("AuthenticationRequired", "Authentication required"),
-        ("FinanceReadTimeout", "Finance read timed out"),
-        ("AccessDenied", "Product access denied"),
-        ("ReadRateLimit", "Read rate limit exceeded"),
-        ("FinanceTimeout", "Finance request timed out"),
+        ("E502", "Finance response error"),
+        ("E503", "Finance unavailable"),
+        ("E401", "Authentication required"),
+        ("Read504", "Finance read timed out"),
+        ("E403", "Product access denied"),
+        ("E429", "Read rate limit exceeded"),
+        ("E504", "Finance request timed out"),
+        ("Denied","Access denied"),
+        ("Timeout","request_timeout"),
+        ("RevisionTimeout","request_timeout. Read the integration revision before retrying"),
     ].map(|(name, description)| (name, json!({
         "description": description,
         "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ErrorBody"}}}
@@ -127,7 +130,13 @@ fn share_openapi_parameters(spec: &mut Value) {
                 let (Some(location), Some(name)) = (p["in"].as_str(), p["name"].as_str()) else {
                     continue;
                 };
-                let stem = format!("{location}_{name}");
+                let prefix = match location {
+                    "query" => "q",
+                    "header" => "h",
+                    "path" => "p",
+                    _ => location,
+                };
+                let stem = format!("{prefix}_{name}");
                 let mut id = stem.clone();
                 if !id
                     .bytes()
@@ -213,6 +222,72 @@ fn share_nullable_amounts(spec: &mut Value) {
     }
 }
 
+// Long exact uint64 patterns also occur inside described nullable schema
+// arms and query parameters. Only touch these Schema Object positions.
+// Leave examples, descriptions, other constraints and U64Text itself intact.
+fn share_exact_counts(spec: &mut Value) {
+    let target = spec["components"]["schemas"]["U64Text"].clone();
+    assert!(target["pattern"].is_string());
+    let replace = |v: &mut Value| {
+        if *v == target {
+            *v = json!({"$ref":"#/components/schemas/U64Text"});
+        }
+    };
+    for schema in spec["components"]["schemas"]
+        .as_object_mut()
+        .unwrap()
+        .values_mut()
+    {
+        if let Some(arms) = schema.get_mut("oneOf").and_then(Value::as_array_mut) {
+            arms.iter_mut().for_each(replace);
+        }
+        if let Some(properties) = schema.get_mut("properties").and_then(Value::as_object_mut) {
+            for property in properties.values_mut() {
+                if let Some(arms) = property.get_mut("oneOf").and_then(Value::as_array_mut) {
+                    arms.iter_mut().for_each(replace);
+                }
+            }
+        }
+    }
+    for item in spec["paths"].as_object_mut().unwrap().values_mut() {
+        for op in item.as_object_mut().unwrap().values_mut() {
+            if let Some(parameters) = op.get_mut("parameters").and_then(Value::as_array_mut) {
+                for param in parameters {
+                    if let Some(schema) = param.get_mut("schema") {
+                        replace(schema);
+                    }
+                }
+            }
+        }
+    }
+}
+
+// OpenAPI defaults a query Parameter Object to optional. This is not
+// true for path parameters. Do not change required inputs, schema flags,
+// component references, headers, or authentication declarations.
+fn omit_query_defaults(spec: &mut Value) {
+    fn clean(parameter: &mut Value) {
+        if parameter.get("in").and_then(Value::as_str) == Some("query")
+            && parameter.get("required") == Some(&Value::Bool(false))
+        {
+            parameter.as_object_mut().unwrap().remove("required");
+        }
+    }
+    if let Some(parameters) = spec["components"]
+        .get_mut("parameters")
+        .and_then(Value::as_object_mut)
+    {
+        parameters.values_mut().for_each(clean);
+    }
+    for item in spec["paths"].as_object_mut().unwrap().values_mut() {
+        for op in item.as_object_mut().unwrap().values_mut() {
+            if let Some(parameters) = op.get_mut("parameters").and_then(Value::as_array_mut) {
+                parameters.iter_mut().for_each(clean);
+            }
+        }
+    }
+}
+
 fn run() -> Result<(), Failure> {
     let args = std::env::args_os().skip(1).collect::<Vec<_>>();
     if args == ["export-openapi"] {
@@ -220,8 +295,10 @@ fn run() -> Result<(), Failure> {
         // Keep the combined browser contract within the repository's data guard size limit.
         let mut spec = openapi();
         share_generic_openapi_errors(&mut spec);
-        share_openapi_parameters(&mut spec);
         share_nullable_amounts(&mut spec);
+        share_exact_counts(&mut spec);
+        share_openapi_parameters(&mut spec);
+        omit_query_defaults(&mut spec);
         serde_json::to_writer(&mut output, &spec).map_err(|_| ("openapi_export", None))?;
         writeln!(output).map_err(|_| ("openapi_export", None))?;
         return Ok(());
@@ -404,6 +481,66 @@ mod tests {
             }
         }
         assert_eq!(original, compact);
+    }
+
+    #[test]
+    fn omitted_query_defaults_preserve_all_required_fields_and_permissions() {
+        let mut original = openapi();
+        share_openapi_parameters(&mut original);
+        let mut compact = original.clone();
+        omit_query_defaults(&mut compact);
+        assert_ne!(compact, original);
+        fn restore(value: &mut Value) {
+            if value.get("in").and_then(Value::as_str) == Some("query")
+                && value.get("required").is_none()
+            {
+                value["required"] = json!(false);
+            }
+        }
+        for parameter in compact["components"]["parameters"]
+            .as_object_mut()
+            .unwrap()
+            .values_mut()
+        {
+            restore(parameter);
+        }
+        for item in compact["paths"].as_object_mut().unwrap().values_mut() {
+            for op in item.as_object_mut().unwrap().values_mut() {
+                if let Some(params) = op.get_mut("parameters").and_then(Value::as_array_mut) {
+                    params.iter_mut().for_each(restore);
+                }
+            }
+        }
+        assert_eq!(compact, original);
+    }
+
+    #[test]
+    fn exact_count_references_expand_to_the_same_contract() {
+        let mut original = openapi();
+        share_nullable_amounts(&mut original);
+        let mut compact = original.clone();
+        share_exact_counts(&mut compact);
+        assert_ne!(original, compact);
+        let count = &original["components"]["schemas"]["U64Text"];
+        fn restore(v: &mut Value, original: &Value, count: &Value) {
+            if v == original {
+                return;
+            }
+            if v == &json!({"$ref":"#/components/schemas/U64Text"}) {
+                assert_eq!(original, count);
+                *v = count.clone();
+            } else if let Some(map) = v.as_object_mut() {
+                for (k, child) in map {
+                    restore(child, &original[k], count);
+                }
+            } else if let Some(items) = v.as_array_mut() {
+                for (i, child) in items.iter_mut().enumerate() {
+                    restore(child, &original[i], count);
+                }
+            }
+        }
+        restore(&mut compact, &original, count);
+        assert_eq!(compact, original);
     }
 
     #[test]

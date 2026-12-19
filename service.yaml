@@ -75,6 +75,12 @@ market_gateway:
     option_exposure: /api/v1/options/exposure
     option_history: /api/v1/options/history
     source: authorized_ibkr_paper_read_only_market_owner
+  option_research_reads:
+    source: licensed_local_thetadata_options
+    access: admin_only
+    heatmap: /api/v1/market/radar/heatmap
+    prints: /api/v1/market/radar/prints
+    reconciliation: /api/v1/market/radar/reconciliation
   legacy_option_chain_query: {path: /api/v1/options/chain, status: 503, code: finance_contract_pending}
   f10d_display_reads:
     legacy_option_flow: /api/v1/options/flow
