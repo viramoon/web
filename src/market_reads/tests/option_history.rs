@@ -73,6 +73,47 @@ async fn exact_options_private_pages_and_denominators() {
 }
 
 #[tokio::test]
+async fn previous_only_gaps_do_not_count_as_observed_sessions() {
+    let mut page = prints();
+    let contract =
+        json!({"expiry":"2025-12-15","strike":"12.125","right":"P","last_trade":"2025-12-15"});
+    let mut prior = contract.clone();
+    prior["oi"] = json!("0");
+    prior["oi_ns"] = json!("1800000000000000000");
+    prior["publication_ms"] = json!(21600000);
+    let mut gap = contract;
+    gap["previous"] = json!("0");
+    page["rows"] = json!([]);
+    page["minutes"] = json!([]);
+    page["history"] = json!([
+        {"session_date":"2025-12-12","pending":false,"cell":prior},
+        {"session_date":"2025-12-15","pending":true,"cell":gap}
+    ]);
+    page["observed"] = json!({"first":"2025-12-12","last":"2025-12-12","days":1,
+        "flow_days":0,"pending_days":0});
+    let mut only_gap = page.clone();
+    only_gap["history"] = json!([page["history"][1]]);
+    only_gap.as_object_mut().unwrap().remove("observed");
+    let mut undercount = page.clone();
+    undercount["history"][1]["cell"] = prior;
+    undercount["observed"]["last"] = json!("2025-12-15");
+    let mut missing = page.clone();
+    missing.as_object_mut().unwrap().remove("observed");
+    let f = Fixture::start(vec![
+        Exchange::ok(DETAIL.into(), page.clone()),
+        Exchange::ok(DETAIL.into(), only_gap.clone()),
+        Exchange::ok(DETAIL.into(), undercount),
+        Exchange::ok(DETAIL.into(), missing),
+    ])
+    .await;
+    assert_eq!(f.get_json(DETAIL, StatusCode::OK).await, page);
+    assert_eq!(f.get_json(DETAIL, StatusCode::OK).await, only_gap);
+    f.get_json(DETAIL, StatusCode::BAD_GATEWAY).await;
+    f.get_json(DETAIL, StatusCode::BAD_GATEWAY).await;
+    f.upstream_expectations_met();
+}
+
+#[tokio::test]
 async fn wrong_book_clock_contract_and_flip_are_blocked() {
     let variants = [
         (MATRIX, matrix(), "/root", json!("OTHER")),

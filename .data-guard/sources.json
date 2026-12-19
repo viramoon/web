@@ -146,7 +146,7 @@
       "source": "运行 cargo test --locked --offline market_reads::tests::radar，以手写固定虚构标的和日期构建回环 HTTP 只读替身，验证候选、许可、精确数值、跨标的污染、无效统计和公布日 OI。使用合成空榜验证扫描筛选、授权、更新时钟、候选与额度。"
     },
     "src/market_reads/tests/option_history.rs": {
-      "sha256": "3addb51f76de52bfa4a5ecd8903670f62e821ecc897148d399b3e1039614a9dd",
+      "sha256": "253e580138641810dd234111cb4ba900949b1d1047197f66a751683289fc6651",
       "generator": "src/market_reads/tests.rs",
       "seed": "fixed",
       "source": "运行 cargo test --locked --offline market_reads::tests::option_history。用固定的合成期权根、日期与精确十进制在进程内构造矩阵、逐笔和 6 组比较，仅通过回环替身复核管理员权限、报价时钟与分母。"

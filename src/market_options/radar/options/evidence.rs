@@ -31,6 +31,28 @@ fn minute(row: &OptionMinute) -> bool {
                 })
         })
 }
+fn history_matches(p: &OptionPrintPage) -> bool {
+    let coverage = opt(&p.observed);
+    if coverage.is_some_and(|o| !observed(o, &p.session_date)) {
+        return false;
+    }
+    // Finance keeps previous-only rows to show gaps in the 62-day timeline.
+    // Only days with evidence contribute to lifetime coverage (including zero OI).
+    let mut days = 0;
+    for h in &p.history {
+        let c = &h.cell;
+        if opt(&c.oi).is_none() && opt(&c.greek_source).is_none() && opt(&c.tape_volume).is_none() {
+            continue;
+        }
+        days += 1;
+        if coverage
+            .is_none_or(|o| days > o.days || h.session_date < o.first || h.session_date > o.last)
+        {
+            return false;
+        }
+    }
+    true
+}
 fn observed(o: &ContractCoverage, day: &str) -> bool {
     day_of(&o.first).is_some()
         && day_of(&o.last).is_some()
@@ -252,8 +274,7 @@ impl Prints {
             || p.minutes.len() > 1440
             || (self.expiry.is_none() || before.is_some())
                 && (!p.minutes.is_empty() || !p.history.is_empty() || opt(&p.observed).is_some())
-            || opt(&p.observed)
-                .is_some_and(|o| !observed(o, &p.session_date) || o.days < p.history.len() as u32)
+            || !history_matches(p)
             || !p
                 .history
                 .windows(2)
