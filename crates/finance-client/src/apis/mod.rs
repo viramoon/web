@@ -136,6 +136,7 @@ pub mod option_flow_stream_api;
 pub mod radar_alerts_api;
 pub mod radar_api;
 pub mod radar_interest_api;
+pub mod radar_options_api;
 pub mod research_api;
 
 pub mod configuration;
