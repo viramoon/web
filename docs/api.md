@@ -142,6 +142,21 @@ finance 返回 `state: unavailable` 和原因时，旧作业、尚无成功结�
 
 因子页的 `limit` 为 1 至 100，默认 50，`after` 使用上页的 `next_cursor`。发布快照提供 `as_of`、版本、覆盖、许可、成分范围和可用时间规则。没有已发布快照时，列表返回空 `items` 与 `as_of: null`。报告的成本、收益、IC 等精确数值保留十进制字符串，缺失指标保留 `null`。目录按原值返回 `state`、`tradable` 和 `selectable_for_backtest`，`research_only` 只用于研究展示。[web OpenAPI](../openapi/web.openapi.json)
 
+### Paper 分钟策略库
+
+与上表使用同样的 `/api/v1` 前缀、管理员和同源限制、会话写入 CSRF 校验及禁止缓存响应。只接受 `StrategyDocument` 的 `format` 和 `content`，解码后正文上限 **32 KiB**，整个请求仍受服务器上限约束。拒绝额外字段，不透传浏览器凭据。该库与日线回测版本独立，不能作为 `BundleSubmission` 发送。
+
+| 方法与路径 | 请求及响应 |
+| --- | --- |
+| `POST /paper-strategies/validate` | 只校验，返回 `PaperStrategyPreview`。含 `strategy` 元数据和 `canonical` 规范 JSON 字符串 |
+| `POST /paper-strategies` | 登记到本地私有库，返回 `PaperStrategyVersion`。同 ID、版本、摘要可重复登记，异内容返回 409 |
+| `GET /paper-strategies` | 返回 `PaperStrategyIndex.items`，最多 512 份本机版本摘要，无正文 |
+| `GET /paper-strategies/{id}/versions/{version}` | 读取指定版本的完整预览，未登记返回 404 |
+
+`content_sha256` 对 `canonical` 字符串的 UTF-8 字节求值，不带尾换行。`max_position_usd` 保持十进制字符串。`verified_at_ms` 为空表示没有云盘核对回执，有值仅表示上次成功核对的 Unix 毫秒。预览、登记、回执均不构成运行授权。云端同步、试跑固定版本和 Paper 授权独立操作。
+
+过大、格式无效分别检查 413、422。登记只转发一次。发生超时、断连或 409 时，按原 ID、版本回查并逐字核对摘要。同摘要无需重交，不同摘要应检查来源并使用新版本。回查失败或尚无记录须先确认写入结果，禁止自动再次登记。排障仅记录请求号、状态和诊断码，避免复制正文或凭据。
+
 ## 管理会话与产品权限
 
 | 方法与路径 | 请求及响应 |

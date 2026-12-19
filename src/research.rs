@@ -10,7 +10,7 @@ use axum::{
     routing::{get, post},
 };
 use finance_client::{
-    apis::{bundle_jobs_api, factor_read_api},
+    apis::{bundle_jobs_api, factor_read_api, paper_strategies_api},
     models,
 };
 use serde::Deserialize;
@@ -19,6 +19,10 @@ use serde_json::{Value, json};
 pub(crate) const STRATEGIES: &str = "/api/v1/strategies";
 pub(crate) const VALIDATE: &str = "/api/v1/strategies/validate";
 const VERSION: &str = "/api/v1/strategies/{id}/versions/{version}";
+pub(crate) const PAPER: &str = "/api/v1/paper-strategies";
+pub(crate) const PAPER_VALIDATE: &str = "/api/v1/paper-strategies/validate";
+const PAPER_VERSION: &str = "/api/v1/paper-strategies/{id}/versions/{version}";
+const PAPER_MAX_BYTES: usize = 32 * 1024;
 const FACTORS: &str = "/api/v1/factors";
 const EVALUATIONS: &str = "/api/v1/factors/{id}/evaluations";
 const EVALUATION: &str = "/api/v1/factors/{id}/evaluations/{evaluation_id}";
@@ -31,6 +35,9 @@ pub(crate) fn routes() -> Router<AppState> {
         .route(STRATEGIES, get(versions).post(register))
         .route(VALIDATE, post(validate))
         .route(VERSION, get(version))
+        .route(PAPER, get(paper_versions).post(register_paper))
+        .route(PAPER_VALIDATE, post(validate_paper))
+        .route(PAPER_VERSION, get(paper_version))
         .route(FACTORS, get(factors))
         .route(EVALUATIONS, get(evaluations))
         .route(EVALUATION, get(evaluation))
@@ -39,7 +46,15 @@ pub(crate) fn routes() -> Router<AppState> {
 pub(crate) fn is_private(path: &str) -> bool {
     matches!(
         path,
-        STRATEGIES | VALIDATE | VERSION | FACTORS | EVALUATIONS | EVALUATION
+        STRATEGIES
+            | VALIDATE
+            | VERSION
+            | PAPER
+            | PAPER_VALIDATE
+            | PAPER_VERSION
+            | FACTORS
+            | EVALUATIONS
+            | EVALUATION
     )
 }
 
@@ -113,6 +128,81 @@ fn document(
         Err(e) if e.status() == StatusCode::PAYLOAD_TOO_LARGE => Err(DocumentError::TooLarge),
         Err(_) => Err(DocumentError::Invalid),
     }
+}
+
+fn paper_document(
+    body: Result<Json<Document>, JsonRejection>,
+) -> Result<models::StrategyDocument, DocumentError> {
+    let input = document(body)?;
+    if input.content.len() > PAPER_MAX_BYTES {
+        return Err(DocumentError::TooLarge);
+    }
+    Ok(input)
+}
+
+async fn validate_paper(
+    State(s): State<AppState>,
+    body: Result<Json<Document>, JsonRejection>,
+) -> Response {
+    let input = match paper_document(body) {
+        Ok(input) => input,
+        Err(error) => return error.into_response(),
+    };
+    s.finance
+        .post_once(|cfg| {
+            let input = input.clone();
+            async move { paper_strategies_api::validate_paper_strategy(&cfg, input).await }
+        })
+        .await
+        .map(Json)
+        .into_response()
+}
+
+async fn register_paper(
+    State(s): State<AppState>,
+    body: Result<Json<Document>, JsonRejection>,
+) -> Response {
+    let input = match paper_document(body) {
+        Ok(input) => input,
+        Err(error) => return error.into_response(),
+    };
+    s.finance
+        .post_once(|cfg| {
+            let input = input.clone();
+            async move { paper_strategies_api::register_paper_strategy(&cfg, input).await }
+        })
+        .await
+        .map(Json)
+        .map_err(|fault| fault.with_timeout_hint(REGISTER_TIMEOUT_HINT))
+        .into_response()
+}
+
+async fn paper_versions(State(s): State<AppState>) -> Response {
+    s.finance
+        .read(|cfg| async move { paper_strategies_api::paper_strategy_versions(&cfg).await })
+        .await
+        .map(Json)
+        .into_response()
+}
+
+async fn paper_version(
+    State(s): State<AppState>,
+    path: Result<Path<(String, String)>, PathRejection>,
+) -> Response {
+    let Ok(Path((id, version))) = path else {
+        return invalid_strategy();
+    };
+    if !safe_segment(&id) || !safe_segment(&version) {
+        return invalid_strategy();
+    }
+    s.finance
+        .read(|cfg| {
+            let (id, version) = (&id, &version);
+            async move { paper_strategies_api::paper_strategy_version(&cfg, id, version).await }
+        })
+        .await
+        .map(Json)
+        .into_response()
 }
 
 async fn validate(
@@ -310,6 +400,9 @@ pub(crate) fn register_openapi(spec: &mut Value, upstream: &Value) {
         STRATEGIES,
         VALIDATE,
         VERSION,
+        PAPER,
+        PAPER_VALIDATE,
+        PAPER_VERSION,
         FACTORS,
         EVALUATIONS,
         EVALUATION,
@@ -382,6 +475,9 @@ pub(crate) fn register_openapi(spec: &mut Value, upstream: &Value) {
         "FactorWindowBounds",
         "FactorWindowSummary",
         "HistoricalDecision",
+        "PaperStrategyIndex",
+        "PaperStrategyPreview",
+        "PaperStrategyVersion",
         "Parameter",
         "RegisteredStrategy",
         "ResolvedInputs",
