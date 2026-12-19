@@ -107,9 +107,7 @@ fn share_openapi_parameters(spec: &mut Value) {
             {
                 if parameter.get("$ref").is_none() {
                     let key = parameter.to_string();
-                    if key.len() >= 120 {
-                        *uses.entry(key).or_insert(0usize) += 1;
-                    }
+                    *uses.entry(key).or_insert(0usize) += 1;
                 }
             }
         }
@@ -121,22 +119,33 @@ fn share_openapi_parameters(spec: &mut Value) {
                 continue;
             };
             for p in params {
-                if uses.get(&p.to_string()).copied().unwrap_or(0) < 4 {
+                let key = p.to_string();
+                let count = uses.get(&key).copied().unwrap_or(0);
+                if count < 2 {
                     continue;
                 }
                 let (Some(location), Some(name)) = (p["in"].as_str(), p["name"].as_str()) else {
                     continue;
                 };
-                let id = format!("{location}_{name}");
+                let stem = format!("{location}_{name}");
+                let mut id = stem.clone();
                 if !id
                     .bytes()
                     .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
                 {
                     continue;
                 }
-                let original = components.entry(id.clone()).or_insert_with(|| p.clone());
-                if original == p {
-                    *p = json!({"$ref":format!("#/components/parameters/{id}")});
+                let mut sequence = 1;
+                while components.get(&id).is_some_and(|original| original != p) {
+                    sequence += 1;
+                    id = format!("{stem}_{sequence}");
+                }
+                let reference = json!({"$ref":format!("#/components/parameters/{id}")});
+                if count * key.len()
+                    > count * reference.to_string().len() + key.len() + id.len() + 4
+                {
+                    components.entry(id).or_insert_with(|| p.clone());
+                    *p = reference;
                 }
             }
         }
@@ -148,6 +157,62 @@ fn share_openapi_parameters(spec: &mut Value) {
     }
 }
 
+// The browser contract now contains many optional exact amounts. Factor only
+// identical JSON Schemas, retaining the referenced decimal regex and null arm.
+fn share_nullable_amounts(spec: &mut Value) {
+    let mut common = vec![(
+        "MaybeU64",
+        json!({"oneOf":[{"type":"null"},spec["components"]["schemas"]["U64Text"]]}),
+    )];
+    for (name, base) in [
+        ("MaybeMoney", "MoneyText"),
+        ("MaybeReview", "ReviewDecimal"),
+        ("MaybePortfolio", "PortfolioDecimal"),
+        ("MaybeFactor", "FactorDecimal"),
+        ("MaybeDecimal", "DecimalText"),
+    ] {
+        common.push((
+            name,
+            json!({"oneOf":[{"type":"null"},{"$ref":format!("#/components/schemas/{base}")}]}),
+        ));
+    }
+    let mut used = std::collections::BTreeSet::new();
+    fn replace(
+        value: &mut Value,
+        common: &[(&str, Value)],
+        used: &mut std::collections::BTreeSet<String>,
+    ) {
+        match value {
+            Value::Object(map) if map.len() == 1 && map.contains_key("oneOf") => {
+                if let Some((alias, _)) = common.iter().find(|(_, v)| v == value) {
+                    used.insert((*alias).into());
+                    *value = json!({"$ref":format!("#/components/schemas/{alias}")})
+                }
+            }
+            Value::Object(map) => {
+                for v in map.values_mut() {
+                    replace(v, common, used);
+                }
+            }
+            Value::Array(list) => {
+                for v in list {
+                    replace(v, common, used);
+                }
+            }
+            _ => (),
+        }
+    }
+    let schemas = spec["components"]["schemas"].as_object_mut().unwrap();
+    for definition in schemas.values_mut() {
+        replace(definition, &common, &mut used);
+    }
+    for (alias, value) in common {
+        if used.contains(alias) {
+            assert!(schemas.insert(alias.into(), value).is_none());
+        }
+    }
+}
+
 fn run() -> Result<(), Failure> {
     let args = std::env::args_os().skip(1).collect::<Vec<_>>();
     if args == ["export-openapi"] {
@@ -156,6 +221,7 @@ fn run() -> Result<(), Failure> {
         let mut spec = openapi();
         share_generic_openapi_errors(&mut spec);
         share_openapi_parameters(&mut spec);
+        share_nullable_amounts(&mut spec);
         serde_json::to_writer(&mut output, &spec).map_err(|_| ("openapi_export", None))?;
         writeln!(output).map_err(|_| ("openapi_export", None))?;
         return Ok(());
@@ -337,6 +403,41 @@ mod tests {
                 }
             }
         }
+        assert_eq!(original, compact);
+    }
+
+    #[test]
+    fn shared_amounts_preserve_all_decimal_schemas() {
+        let original = openapi();
+        let mut compact = original.clone();
+        share_nullable_amounts(&mut compact);
+        let before = original["components"]["schemas"].as_object().unwrap();
+        let fields = compact["components"]["schemas"].as_object_mut().unwrap();
+        let aliases: std::collections::BTreeMap<_, _> = fields
+            .iter()
+            .filter(|(k, _)| !before.contains_key(*k))
+            .map(|(k, v)| (format!("#/components/schemas/{k}"), v.clone()))
+            .collect();
+        assert!(aliases.len() >= 2);
+        fields.retain(|k, _| before.contains_key(k));
+        fn expand(v: &mut Value, aliases: &std::collections::BTreeMap<String, Value>) {
+            if let Some(replacement) = v
+                .get("$ref")
+                .and_then(Value::as_str)
+                .and_then(|s| aliases.get(s))
+            {
+                *v = replacement.clone();
+            } else if let Some(map) = v.as_object_mut() {
+                for child in map.values_mut() {
+                    expand(child, aliases)
+                }
+            } else if let Some(list) = v.as_array_mut() {
+                for child in list {
+                    expand(child, aliases)
+                }
+            }
+        }
+        expand(&mut compact, &aliases);
         assert_eq!(original, compact);
     }
 

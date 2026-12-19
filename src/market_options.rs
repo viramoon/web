@@ -466,7 +466,7 @@ pub(crate) fn register_openapi(spec: &mut Value, upstream: &Value) {
     flow::register_legacy_openapi(spec);
 }
 
-fn register_referenced_schemas(value: &Value, schemas: &mut Value, upstream: &Value) {
+pub(crate) fn register_referenced_schemas(value: &Value, schemas: &mut Value, upstream: &Value) {
     match value {
         Value::Object(fields) => {
             if let Some(name) = fields

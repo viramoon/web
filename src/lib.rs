@@ -1,3 +1,4 @@
+mod accounts;
 pub mod auth;
 mod backtests;
 mod blog;
@@ -351,9 +352,10 @@ async fn check_access(State(s): State<AppState>, req: Request, next: Next) -> Re
         (&Method::GET | &Method::HEAD, path) if is_market_rest(path) => {
             s.write_access.authorize_market_read(headers)
         }
-        (&Method::GET | &Method::HEAD, portfolio::PATH) => {
-            s.write_access.authorize_stream(headers, false)
-        }
+        (
+            &Method::GET | &Method::HEAD,
+            portfolio::PATH | accounts::OVERVIEW | accounts::ACTIVITY,
+        ) => s.write_access.authorize_stream(headers, false),
         (&Method::GET | &Method::HEAD, path) if research::is_private(path) => {
             s.write_access.authorize_stream(headers, false)
         }
@@ -458,6 +460,8 @@ async fn request_controls(State(s): State<AppState>, mut req: Request, next: Nex
                 | "/api/v1/admin/session"
                 | "/api/v1/me/capabilities"
                 | portfolio::PATH
+                | accounts::OVERVIEW
+                | accounts::ACTIVITY
                 | blog::POSTS
                 | blog::POST
         );
@@ -567,6 +571,7 @@ fn router_with_market_preferences(
         )
         .route("/api/v1/me/capabilities", get(auth::capabilities))
         .route(portfolio::PATH, get(portfolio::portfolio))
+        .merge(accounts::routes())
         .merge(integrations::routes())
         .merge(notification_http::routes())
         .merge(ops::routes())
@@ -719,6 +724,7 @@ pub fn openapi() -> serde_json::Value {
             .expect("checked-in finance OpenAPI is valid");
     market_reads::register_openapi(&mut spec, &upstream);
     market_options::register_openapi(&mut spec, &upstream);
+    accounts::register_openapi(&mut spec, &upstream);
     research::register_openapi(&mut spec, &upstream);
     backtests::review::register_openapi(&mut spec, &upstream);
     calendar_ai::register_openapi(&mut spec);

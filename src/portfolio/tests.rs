@@ -143,3 +143,20 @@ async fn portfolio_is_private_no_store_and_read_only_without_an_account_source()
         assert_no_store(&response);
     }
 }
+
+#[test]
+fn foreign_contract_does_not_cancel_covered_base_currency_risk() {
+    let holding = || {
+        serde_json::from_value::<AccountHolding>(json!({
+            "symbol":"CONTRACT","currency":"EUR","asset":"option","sector":"other",
+            "bucket":"net","quantity":"-1","expected":"-1","multiplier":"100",
+            "mark":"1.01","value":"-101","vega":"-1"
+        }))
+        .unwrap()
+    };
+    assert!(position(holding(), "EUR").greeks.is_some());
+    let foreign = position(holding(), "USD");
+    assert!(foreign.greeks.is_none());
+    assert!(foreign.market_value.is_none());
+    assert!(foreign.mark_price.is_some());
+}
