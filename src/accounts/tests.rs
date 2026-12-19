@@ -5,7 +5,9 @@ use axum::{
     http::{HeaderValue, Request, header},
 };
 use serde_json::json;
-use std::{fs, path::Path, sync::Arc, time::Duration};
+use std::{
+    fs::OpenOptions, io::Write, os::unix::fs::OpenOptionsExt, path::Path, sync::Arc, time::Duration,
+};
 use tokio::net::UnixListener;
 use tower::ServiceExt;
 
@@ -80,7 +82,14 @@ fn fixture(
     .unwrap();
     let file = directory.path().join("admin");
     let token = uuid::Uuid::new_v4();
-    fs::write(&file, format!("WEB_ADMIN_TOKEN={token}")).unwrap();
+    OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&file)
+        .unwrap()
+        .write_all(format!("WEB_ADMIN_TOKEN={token}").as_bytes())
+        .unwrap();
     let mut auth = HeaderValue::from_str(&format!("Bearer {token}")).unwrap();
     auth.set_sensitive(true);
     let timeout = Duration::from_secs(1);
