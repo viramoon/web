@@ -48,7 +48,12 @@ GET /api/v1/backtests/sample 使用锁定版本的 finance 客户端转发回测
 
 ## 只读账户组合
 
-`GET /api/v1/portfolio` 使用管理员 Bearer 或同源会话，管理员能力包含 `portfolio`。接口返回 `Cache-Control: no-store`，记录通用请求元信息；没有写方法。当前未接入授权账户来源，200 只返回 `state: disconnected` 和 `reason: account_source_unconfigured`。
+以下接口使用管理员 Bearer 或同源会话，管理员能力包含 `portfolio`。所有响应返回 `Cache-Control: no-store`，通用请求日志不记录查询参数和账户内容。接口无写方法，不接收券商凭据。账户功能默认关闭。需在 web 与 finance 同时设置 `FERTILE_ENABLE_ACCOUNTS=1`，`FINANCE_BASE_URL` 必须使用回环 IP。未启用时直接返回断开状态，不发出账户上游请求。采集由 [finance 只读账户进程](https://github.com/viramoon/finance/blob/main/docs/accounts.md) 单独负责。
+
+- `GET /api/v1/accounts` 返回已配置的各账户和资料时间，支持 `account` 本地别名筛选。模式、资产类别、账户性质与结算币种分别保留。账户摘要包括净权益、余额、持仓、保证金、历史、按维度统计、资金与费用、对账差异和缺失原因。仅汇总可比范围，实盘与试跑、不同货币分别查看。无来源时 state 为 disconnected。来源存在时，各账户单独标注 ready、stale 或 error。错误时允许附上一次成功值，不能将其当作最新余额。
+- `GET /api/v1/accounts/activity` 需要 `account` 与 `kind`。trade 为 FIFO 匹配批次，fill 为成交，flow 为资金流水，group 为显式标注的组合，order 为 Paper 核验。以 UTC 毫秒 `from_ms`（含）、`until_ms`（不含）、`symbol`、`strategy`、`group_id` 筛选。时间和事件号降序。保持筛选条件并将 next_cursor 原样传回 cursor，limit 为 1～100，默认 50。明细缺失或未启用时为 404。客户端必须核对总览与明细中的账户别名及 `view_id`。后者是本地随机标识，切换同名账户的账本或配置后会变化。
+- `GET /api/v1/portfolio` 兼容单账户组合与风险视图。多账户时用 `account` 显式选择，无选择时返回 account_selection_required。未接入时为 account_source_unconfigured。失效、过期或缺少必要余额为 account_unavailable。所有这些响应均为 200 和 disconnected。缺数据的场景请在总览核对状态与最后快照。
+- 非法查询返回 400，权限失败返回 401 或 403。上游响应格式、账户、过滤结果错误返回 502，不可达或超时分别返回 503、504。账户读取有独立熔断器，禁用代理、跳转和应用重试，不转发上游错误正文。
 
 `state: available` 的快照契约包含已估值时刻、账户交易日、净权益、现金及保证金、当日及累计的已实现和未实现盈亏，以及按时间升序的净权益历史。持仓含带符号数量、成本、价格、市值、权重和盈亏，并按资产类别和行业提供敞口。账户金额、金额敞口和盈亏使用账户本位币；单价使用标的报价币。权重以账户权益百分比表示，方向由符号区分。不可用值以 `null` 表示，零保留为十进制零。期权 Greeks 属于可选数据，只有授权上游提供单合约值时才可附带。所有交易数值使用精确十进制字符串。
 

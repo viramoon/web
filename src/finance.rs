@@ -182,6 +182,7 @@ pub struct Finance {
     policy: FinanceConfig,
     research_circuit: Circuit,
     market_circuit: Circuit,
+    accounts_circuit: Circuit,
 }
 
 impl Finance {
@@ -240,6 +241,7 @@ impl Finance {
             policy: config.clone(),
             research_circuit: circuit("research"),
             market_circuit: circuit("market"),
+            accounts_circuit: circuit("accounts"),
         })
     }
 
@@ -317,6 +319,47 @@ impl Finance {
             job.summary = Some(None);
         }
         Ok(page)
+    }
+
+    /// Keep private reads on the local non-proxied client and independent of
+    /// the market and research circuits. Never forward provider error bodies.
+    pub(crate) async fn read_accounts<T, E, F, Fut>(&self, call: F) -> Result<T, Fault>
+    where
+        F: Fn(Arc<Configuration>) -> Fut,
+        Fut: Future<Output = Result<T, Error<E>>>,
+    {
+        if self.probe_client.is_none() {
+            return Err(Fault::unavailable());
+        }
+        self.execute(
+            &self.accounts_circuit,
+            call,
+            0,
+            self.policy.request_timeout_ms,
+            |err| match err {
+                Error::ResponseError(response) => match response.status {
+                    StatusCode::BAD_REQUEST => Fault::new(
+                        StatusCode::BAD_REQUEST,
+                        "invalid_account_query",
+                        "Invalid account filter",
+                        false,
+                    ),
+                    StatusCode::NOT_FOUND => Fault::new(
+                        StatusCode::NOT_FOUND,
+                        "account_unavailable",
+                        "Account unavailable",
+                        false,
+                    ),
+                    StatusCode::SERVICE_UNAVAILABLE => Fault::unavailable(),
+                    StatusCode::GATEWAY_TIMEOUT => Fault::timeout(),
+                    _ => Fault::invalid_response(),
+                },
+                Error::Reqwest(e) if e.is_timeout() => Fault::timeout(),
+                Error::Reqwest(e) if e.is_connect() => Fault::unavailable(),
+                _ => Fault::invalid_response(),
+            },
+        )
+        .await
     }
 
     pub(crate) async fn read_market<T, E, F, Fut>(&self, call: F) -> Result<T, Fault>
@@ -580,7 +623,7 @@ fn classify_optional_market_read<T, E>(
     }
 }
 
-fn loopback_endpoint(value: &str) -> bool {
+pub(crate) fn loopback_endpoint(value: &str) -> bool {
     url::Url::parse(value).is_ok_and(|url| {
         matches!(url.scheme(), "http" | "https")
             && url.username().is_empty()

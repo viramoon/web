@@ -16,7 +16,7 @@ main.rs 组装进程，lib.rs 管理路由、请求边界与健康检查。backt
 
 web 故障不影响 finance 交易核心，finance 不依赖 Tunnel。规划中的 Webhook 需先落盘再幂等处理。回测写请求超时后的查询与重试见 [运行手册](../RUNBOOK.md)。
 
-账户组合接口是独立的管理员只读视图。未接入账户来源时返回明确的断开状态。当前接口不访问交易进程、券商或数据库。[组合接口](api.md#只读账户组合)
+账户组合、明细和收益均为管理员只读视图。默认关闭，启用时只用生成的客户端查询本机 finance 的私有投影。凭据、券商回报、SQLite 与执行进程留在 finance 侧。独立熔断、同源鉴权和禁止缓存覆盖成功与失败响应。[组合接口](api.md#只读账户组合)
 
 frontend 不独立运行，由配置指定的静态目录提供资源，按 fertile tag 验证来源、切换与回滚；缓存和 SPA 回退见 [static](../src/static/README.md)。所有路径配置化并默认 /home/box 下，配置层分 profile，运行模式与 profile 独立。
 

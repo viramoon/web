@@ -113,6 +113,7 @@ impl From<&str> for ContentType {
     }
 }
 
+pub mod accounts_api;
 pub mod backtest_review_api;
 pub mod bars_api;
 pub mod binance_read_api;

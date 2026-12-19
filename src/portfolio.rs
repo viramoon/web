@@ -1,6 +1,14 @@
-use crate::ErrorBody;
-use axum::Json;
+use crate::{
+    AppState, ErrorBody,
+    accounts::{self, ReadError, Selection},
+};
+use axum::{
+    Json,
+    extract::{Query, State, rejection::QueryRejection},
+};
 use chrono::{DateTime, NaiveDate, Utc};
+use finance_client::models::{AccountDay, AccountHolding, AccountSummary};
+#[cfg(test)]
 use rust_decimal::Decimal;
 use serde::{Serialize, Serializer};
 use utoipa::ToSchema;
@@ -10,37 +18,44 @@ pub(crate) const PATH: &str = "/api/v1/portfolio";
 #[derive(Serialize, ToSchema)]
 #[serde(transparent)]
 #[schema(value_type = String, pattern = r"^-?[0-9]+(\.[0-9]+)?$")]
-struct PortfolioDecimal(#[serde(serialize_with = "decimal_text")] Decimal);
+struct PortfolioDecimal<T: std::fmt::Display = String>(#[serde(serialize_with = "decimal_text")] T);
 
-fn decimal_text<S: Serializer>(value: &Decimal, serializer: S) -> Result<S::Ok, S::Error> {
+fn decimal_text<S: Serializer, T: std::fmt::Display>(
+    value: &T,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
     serializer.collect_str(value)
 }
 
 #[derive(Serialize, ToSchema)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum PortfolioDisconnectReason {
-    AccountSourceUnconfigured,
+    #[serde(rename = "account_source_unconfigured")]
+    SourceUnconfigured,
+    #[serde(rename = "account_selection_required")]
+    SelectionRequired,
+    #[serde(rename = "account_unavailable")]
+    Unavailable,
 }
 
 #[derive(Serialize, ToSchema)]
 #[serde(tag = "state", rename_all = "snake_case")]
 pub(crate) enum PortfolioView {
-    Disconnected {
-        reason: PortfolioDisconnectReason,
-    },
-    // The schema includes the populated view for future authorized snapshots.
-    #[allow(dead_code)]
-    Available {
-        snapshot: Box<PortfolioSnapshot>,
-    },
+    Disconnected { reason: PortfolioDisconnectReason },
+    Available { snapshot: Box<PortfolioSnapshot> },
 }
 
 #[derive(Serialize, ToSchema)]
 pub(crate) struct PortfolioSnapshot {
+    /// Local alias and explicit wallet classification for the selected account.
+    account_id: Option<String>,
+    mode: Option<String>,
+    source: Option<String>,
+    account_type: Option<String>,
     as_of: DateTime<Utc>,
     session_date: NaiveDate,
     /// Base currency for account amounts, P&L, and exposure values.
-    #[schema(pattern = "^[A-Z]{3}$")]
+    #[schema(pattern = "^[A-Z][A-Z0-9]{1,14}$")]
     currency: String,
     equity: PortfolioDecimal,
     balances: PortfolioBalances,
@@ -74,7 +89,6 @@ struct PortfolioEquityPoint {
 
 #[derive(Serialize, ToSchema)]
 #[serde(rename_all = "snake_case")]
-#[allow(dead_code)] // The account source is not connected yet.
 enum PortfolioAssetClass {
     Stock,
     Etf,
@@ -90,7 +104,7 @@ struct PortfolioPosition {
     sector: Option<String>,
     quantity: PortfolioDecimal,
     /// Unit costs and quote prices use the instrument quote currency.
-    #[schema(pattern = "^[A-Z]{3}$")]
+    #[schema(pattern = "^[A-Z][A-Z0-9]{1,14}$")]
     quote_currency: String,
     average_cost: Option<PortfolioDecimal>,
     mark_price: Option<PortfolioDecimal>,
@@ -137,16 +151,173 @@ struct PortfolioSectorExposure {
     get,
     path = "/api/v1/portfolio",
     operation_id = "get_portfolio",
+    params(Selection),
     security(("adminBearer" = []), ("adminSession" = [])),
     responses(
         (status = 200, body = PortfolioView),
         (status = 401, body = ErrorBody),
-        (status = 403, body = ErrorBody)
+        (status = 403, body = ErrorBody),
+        (status = 400, body = ErrorBody),
+        (status = 502, body = ErrorBody),
+        (status = 503, body = ErrorBody),
+        (status = 504, body = ErrorBody)
     )
 )]
-pub(crate) async fn portfolio() -> Json<PortfolioView> {
-    Json(PortfolioView::Disconnected {
-        reason: PortfolioDisconnectReason::AccountSourceUnconfigured,
+pub(crate) async fn portfolio(
+    State(s): State<AppState>,
+    query: Result<Query<Selection>, QueryRejection>,
+) -> Result<Json<PortfolioView>, ReadError> {
+    let Query(selection) = query.map_err(|_| ReadError::Invalid)?;
+    let requested = selection.account.is_some();
+    let mut data = accounts::read(&s, selection.account).await?;
+    if data.accounts.len() > 1 {
+        return Ok(Json(PortfolioView::Disconnected {
+            reason: PortfolioDisconnectReason::SelectionRequired,
+        }));
+    }
+    let reason = if data.accounts.is_empty() && !requested {
+        PortfolioDisconnectReason::SourceUnconfigured
+    } else {
+        PortfolioDisconnectReason::Unavailable
+    };
+    // This compatibility view has no stale/error banner. Only expose a
+    // fresh, explicitly selected snapshot with all mandatory balances.
+    Ok(Json(match data.accounts.pop().and_then(snapshot) {
+        Some(snapshot) => PortfolioView::Available {
+            snapshot: Box::new(snapshot),
+        },
+        None => PortfolioView::Disconnected { reason },
+    }))
+}
+
+fn amount(input: Option<Option<String>>) -> Option<PortfolioDecimal> {
+    input.flatten().map(PortfolioDecimal)
+}
+
+fn classify(asset: &str) -> PortfolioAssetClass {
+    match asset {
+        "stock" => PortfolioAssetClass::Stock,
+        "etf" => PortfolioAssetClass::Etf,
+        "option" => PortfolioAssetClass::Option,
+        "crypto" | "spot" | "perpetual" => PortfolioAssetClass::Crypto,
+        _ => PortfolioAssetClass::Other,
+    }
+}
+
+fn position(h: AccountHolding, unit: &str) -> PortfolioPosition {
+    let greeks = if h.currency == unit
+        && [&h.delta, &h.gamma, &h.theta, &h.vega, &h.rho]
+            .iter()
+            .any(|x| matches!(x, Some(Some(_))))
+    {
+        Some(PortfolioPositionGreeks {
+            delta: amount(h.delta),
+            gamma: amount(h.gamma),
+            theta: amount(h.theta),
+            vega: amount(h.vega),
+            rho: amount(h.rho),
+        })
+    } else {
+        None
+    };
+    let instrument_id = if h.bucket == "net" {
+        h.symbol
+    } else {
+        format!("{} [{}]", h.symbol, h.bucket)
+    };
+    let same = h.currency == unit;
+    PortfolioPosition {
+        instrument_id,
+        asset_class: classify(&h.asset),
+        sector: (h.sector != "other").then_some(h.sector),
+        quantity: PortfolioDecimal(h.quantity),
+        quote_currency: h.currency,
+        average_cost: amount(h.cost),
+        mark_price: amount(h.mark),
+        market_value: amount(h.value).filter(|_| same),
+        weight_pct: amount(h.weight_pct).filter(|_| same),
+        realized_pnl: amount(h.realized).filter(|_| same),
+        unrealized_pnl: amount(h.unrealized).filter(|_| same),
+        greeks,
+    }
+}
+
+fn daily(point: Option<&AccountDay>) -> PortfolioPnl {
+    let row = point.filter(|v| !v.gap);
+    PortfolioPnl {
+        realized: amount(row.and_then(|v| v.realized.clone())),
+        unrealized: amount(row.and_then(|v| v.unrealized.clone())),
+    }
+}
+
+fn snapshot(a: AccountSummary) -> Option<PortfolioSnapshot> {
+    if a.state != "ready" {
+        return None;
+    }
+    let as_of = DateTime::from_timestamp_millis(a.as_of_ms.flatten()?)?;
+    let mut exposure = PortfolioExposure {
+        asset_classes: vec![],
+        sectors: vec![],
+    };
+    for e in a.exposures {
+        let market_value = amount(e.value);
+        let weight_pct = amount(e.weight_pct);
+        match e.axis.as_str() {
+            "asset" => exposure.asset_classes.push(PortfolioAssetExposure {
+                asset_class: classify(&e.name),
+                market_value,
+                weight_pct,
+            }),
+            "sector" => exposure.sectors.push(PortfolioSectorExposure {
+                sector: (e.name != "other").then_some(e.name),
+                market_value,
+                weight_pct,
+            }),
+            _ => return None,
+        }
+    }
+    let daily_pnl = daily(
+        a.history
+            .last()
+            .filter(|v| v.at_ms == as_of.timestamp_millis()),
+    );
+    let equity_history = a
+        .history
+        .into_iter()
+        .filter_map(|row| {
+            Some(PortfolioEquityPoint {
+                at: DateTime::from_timestamp_millis(row.at_ms)?,
+                daily_pnl: (!row.gap).then(|| daily(Some(&row))),
+                equity: amount(row.equity)?,
+            })
+        })
+        .collect();
+    Some(PortfolioSnapshot {
+        account_id: Some(a.id),
+        mode: Some(a.mode),
+        source: Some(a.source),
+        account_type: Some(a.account_type),
+        as_of,
+        session_date: as_of.date_naive(),
+        equity: amount(a.equity)?,
+        balances: PortfolioBalances {
+            cash: amount(a.cash)?,
+            margin_used: amount(a.margin_used),
+            margin_available: amount(a.margin_available),
+        },
+        daily_pnl,
+        cumulative_pnl: PortfolioPnl {
+            realized: amount(a.realized),
+            unrealized: amount(a.unrealized),
+        },
+        equity_history,
+        positions: a
+            .positions
+            .into_iter()
+            .map(|h| position(h, &a.currency))
+            .collect(),
+        currency: a.currency,
+        exposure,
     })
 }
 

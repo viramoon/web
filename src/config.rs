@@ -29,6 +29,8 @@ pub struct Settings {
     pub server: Server,
     pub database: DatabaseConfig,
     pub finance: FinanceConfig,
+    #[serde(skip)]
+    pub accounts_enabled: bool,
     pub paths: Paths,
     pub security: SecurityConfig,
     #[serde(default)]
@@ -156,6 +158,11 @@ impl Settings {
         if let Some(s) = get("WEB_STATIC_ROOT") {
             cfg.paths.static_root = PathBuf::from(s);
         }
+        cfg.accounts_enabled = match get("FERTILE_ENABLE_ACCOUNTS").as_deref() {
+            None | Some("0") => false,
+            Some("1") => true,
+            _ => return Err("invalid FERTILE_ENABLE_ACCOUNTS".into()),
+        };
         if let Some(s) = get("FINANCE_BASE_URL") {
             cfg.finance.base_url = s;
         }
@@ -243,6 +250,9 @@ impl Settings {
             return Err(
                 "finance max_retries must be 0..2 and circuit threshold must be positive".into(),
             );
+        }
+        if self.accounts_enabled && !crate::finance::loopback_endpoint(&self.finance.base_url) {
+            return Err("private accounts require loopback finance".into());
         }
         let url = Url::parse(&self.finance.base_url)?;
         if !matches!(url.scheme(), "http" | "https")
