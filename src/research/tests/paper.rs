@@ -243,6 +243,23 @@ fn template_preview() -> Value {
     json!({"strategy":strategy,"canonical":content})
 }
 
+// A preview can carry compiler capabilities independently of the immutable
+// content. A rolling upgrade may still return an older v2 document.
+#[test]
+fn preview_capabilities_remain_optional_outside_the_document() {
+    for response in [paper_preview(), template_preview(), index_preview()] {
+        let decoded: finance_client::models::PaperStrategyPreview =
+            serde_json::from_value(response.clone()).unwrap();
+        assert_eq!(serde_json::to_value(decoded).unwrap(), response);
+    }
+}
+
+fn index_preview() -> Value {
+    let mut preview = template_preview();
+    preview["supported_index_roots"] = json!(["TESTIDX", "OTHERIDX"]);
+    preview
+}
+
 #[tokio::test]
 async fn template_and_fixed_plan_round_trip_without_new_admin_capabilities() {
     let stub = Router::new()
@@ -254,7 +271,7 @@ async fn template_and_fixed_plan_round_trip_without_new_admin_capabilities() {
                     input,
                     json!({"format":"json","content":template_preview()["canonical"]})
                 );
-                Json(template_preview())
+                Json(index_preview())
             }),
         )
         .route(
@@ -275,11 +292,11 @@ async fn template_and_fixed_plan_round_trip_without_new_admin_capabilities() {
             TEMPLATE_LOOKUP,
             get(|headers: HeaderMap| async move {
                 assert_finance_headers(&headers);
-                Json(template_preview())
+                Json(index_preview())
             }),
         );
     let web = Gateway::new(stub).await;
-    let preview = template_preview();
+    let preview = index_preview();
     let input = json!({"format":"json","content":preview["canonical"]});
     let validated = web
         .json(
@@ -306,6 +323,8 @@ async fn template_and_fixed_plan_round_trip_without_new_admin_capabilities() {
     assert_eq!(summary, &verified);
     assert_eq!(summary["reference_count"], 1);
     assert_eq!(summary["backtest_count"], 1);
+    assert!(summary.get("supported_index_roots").is_none());
+    assert!(!list.to_string().contains("TESTIDX"));
     assert!(summary.get("instrument_id").is_none());
     assert!(!list.to_string().contains("PEER.NYSE"));
     for path in [PAPER, PAPER_VALIDATE] {
