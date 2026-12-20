@@ -14,7 +14,7 @@ use finance_client::{
     models,
 };
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::{Value, json, value::RawValue};
 
 pub(crate) const STRATEGIES: &str = "/api/v1/strategies";
 pub(crate) const VALIDATE: &str = "/api/v1/strategies/validate";
@@ -130,20 +130,42 @@ fn document(
     }
 }
 
-fn paper_document(
-    body: Result<Json<Document>, JsonRejection>,
-) -> Result<models::StrategyDocument, DocumentError> {
-    let input = document(body)?;
+type PaperBody = Result<Json<Box<RawValue>>, JsonRejection>;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PaperRequest {
+    format: String,
+    content: String,
+}
+
+fn paper_document(body: PaperBody) -> Result<models::StrategyDocument, DocumentError> {
+    let Json(raw) = body.map_err(|err| {
+        if err.status() == StatusCode::PAYLOAD_TOO_LARGE {
+            DocumentError::TooLarge
+        } else {
+            DocumentError::Invalid
+        }
+    })?;
+    // Structs can also deserialize from positional arrays and unit enums
+    // from objects. Keep duplicate keys visible and enforce the wire types.
+    if !raw.get().trim_start().starts_with('{') {
+        return Err(DocumentError::Invalid);
+    }
+    let input: PaperRequest =
+        serde_json::from_str(raw.get()).map_err(|_| DocumentError::Invalid)?;
+    let format = match input.format.as_str() {
+        "json" => models::StrategyFormat::Json,
+        "yaml" => models::StrategyFormat::Yaml,
+        _ => return Err(DocumentError::Invalid),
+    };
     if input.content.len() > PAPER_MAX_BYTES {
         return Err(DocumentError::TooLarge);
     }
-    Ok(input)
+    Ok(models::StrategyDocument::new(input.content, format))
 }
 
-async fn validate_paper(
-    State(s): State<AppState>,
-    body: Result<Json<Document>, JsonRejection>,
-) -> Response {
+async fn validate_paper(State(s): State<AppState>, body: PaperBody) -> Response {
     let input = match paper_document(body) {
         Ok(input) => input,
         Err(error) => return error.into_response(),
@@ -158,10 +180,7 @@ async fn validate_paper(
         .into_response()
 }
 
-async fn register_paper(
-    State(s): State<AppState>,
-    body: Result<Json<Document>, JsonRejection>,
-) -> Response {
+async fn register_paper(State(s): State<AppState>, body: PaperBody) -> Response {
     let input = match paper_document(body) {
         Ok(input) => input,
         Err(error) => return error.into_response(),

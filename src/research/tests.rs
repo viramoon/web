@@ -1148,6 +1148,9 @@ async fn factor_catalog_and_reports_keep_permissions_cursors_and_exact_decimal_t
 #[test]
 fn research_openapi_has_private_routes_and_no_dangling_schema_references() {
     let spec = crate::openapi();
+    for path in [PAPER, PAPER_VERSION] {
+        assert!(spec["paths"][path]["get"]["responses"]["409"].is_object());
+    }
     for path in [
         STRATEGIES,
         VALIDATE,

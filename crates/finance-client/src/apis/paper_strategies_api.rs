@@ -18,6 +18,7 @@ use serde::{de::Error as _, Deserialize, Serialize};
 #[serde(untagged)]
 pub enum PaperStrategyVersionError {
     Status404(models::ErrorBody),
+    Status409(models::ErrorBody),
     Status422(models::ErrorBody),
     Status500(models::ErrorBody),
     UnknownValue(serde_json::Value),
@@ -27,6 +28,7 @@ pub enum PaperStrategyVersionError {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum PaperStrategyVersionsError {
+    Status409(models::ErrorBody),
     Status500(models::ErrorBody),
     UnknownValue(serde_json::Value),
 }

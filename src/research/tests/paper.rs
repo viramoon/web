@@ -98,6 +98,59 @@ async fn private_catalog_forwards_exact_text_and_no_credentials() {
 }
 
 #[tokio::test]
+async fn reject_non_object_and_ambiguous_envelopes_before_forwarding() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let upstream = calls.clone();
+    let web = Gateway::new(Router::new().fallback(move || {
+        upstream.fetch_add(1, Ordering::Relaxed);
+        async { StatusCode::INTERNAL_SERVER_ERROR }
+    }))
+    .await;
+    for path in [PAPER_VALIDATE, PAPER] {
+        for body in [
+            r#"["json","{}"]"#,
+            r#"{"format":{"json":null},"content":"{}"}"#,
+            r#"{"format":"json","format":"yaml","content":"{}"}"#,
+            r#"{"format":"yaml","content":"a","cont\u0065nt":"b"}"#,
+            r#"{"format":"JSON","content":"{}"}"#,
+            r#"{"format":"json","content":{}}"#,
+        ] {
+            let response = web
+                .send(
+                    web.admin(Request::post(path))
+                        .header(header::CONTENT_TYPE, "application/json"),
+                    body,
+                )
+                .await;
+            assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+            assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+        }
+    }
+    assert_eq!(calls.load(Ordering::Relaxed), 0);
+}
+
+#[tokio::test]
+async fn conflicting_catalog_is_visible_on_both_private_reads() {
+    let web = Gateway::new(Router::new().fallback(|| async {
+        (
+            StatusCode::CONFLICT,
+            Json(json!({"error":{"code":"paper_version_conflict","message":"Conflict"}})),
+        )
+    }))
+    .await;
+    for path in [PAPER, LOOKUP] {
+        let conflict = web
+            .json(
+                web.admin(Request::get(path)),
+                Value::Null,
+                StatusCode::CONFLICT,
+            )
+            .await;
+        assert_eq!(conflict["error"]["code"], "paper_version_conflict");
+    }
+}
+
+#[tokio::test]
 async fn timeout_is_not_retried_and_conflict_remains_typed() {
     let count = Arc::new(AtomicUsize::new(0));
     let writes = count.clone();
