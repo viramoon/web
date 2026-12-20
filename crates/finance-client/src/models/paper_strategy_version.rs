@@ -15,20 +15,48 @@ use serde::{Deserialize, Serialize};
 pub struct PaperStrategyVersion {
     #[serde(rename = "asset")]
     pub asset: String,
+    #[serde(
+        rename = "backtest_count",
+        default,
+        with = "::serde_with::rust::double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub backtest_count: Option<Option<u32>>,
     #[serde(rename = "content_sha256")]
     pub content_sha256: String,
     #[serde(rename = "factor_count")]
     pub factor_count: u32,
     #[serde(rename = "id")]
     pub id: String,
-    #[serde(rename = "instrument_id")]
-    pub instrument_id: String,
+    /// Only legacy plans carry a fixed instrument.
+    #[serde(
+        rename = "instrument_id",
+        default,
+        with = "::serde_with::rust::double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub instrument_id: Option<Option<String>>,
     #[serde(rename = "max_position_usd")]
     pub max_position_usd: String,
     #[serde(rename = "max_shares")]
     pub max_shares: u32,
+    #[serde(
+        rename = "reference_count",
+        default,
+        with = "::serde_with::rust::double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub reference_count: Option<Option<u32>>,
     #[serde(rename = "sleeve_count")]
     pub sleeve_count: u32,
+    /// Digest of the reusable logic, independent of research metadata.
+    #[serde(
+        rename = "spec_sha256",
+        default,
+        with = "::serde_with::rust::double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub spec_sha256: Option<Option<String>>,
     #[serde(rename = "title")]
     pub title: String,
     /// Last verified read of this exact object, not an activation or a lease.
@@ -51,7 +79,6 @@ impl PaperStrategyVersion {
         content_sha256: String,
         factor_count: u32,
         id: String,
-        instrument_id: String,
         max_position_usd: String,
         max_shares: u32,
         sleeve_count: u32,
@@ -61,13 +88,16 @@ impl PaperStrategyVersion {
     ) -> PaperStrategyVersion {
         PaperStrategyVersion {
             asset,
+            backtest_count: None,
             content_sha256,
             factor_count,
             id,
-            instrument_id,
+            instrument_id: None,
             max_position_usd,
             max_shares,
+            reference_count: None,
             sleeve_count,
+            spec_sha256: None,
             title,
             verified_at_ms: None,
             version,

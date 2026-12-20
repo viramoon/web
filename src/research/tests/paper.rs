@@ -191,3 +191,105 @@ async fn timeout_is_not_retried_and_conflict_remains_typed() {
     assert_eq!(conflict["error"]["code"], "paper_version_conflict");
     assert_eq!(count.load(Ordering::Relaxed), 2);
 }
+
+fn template_preview() -> Value {
+    // The gateway treats compiled bytes as opaque. Never round-trip the
+    // decimal strings or derive a tradable symbol from research metadata.
+    let sample = json!({
+        "apiVersion":"fertile.finance/paper-strategy/v2","kind":"PaperStrategy",
+        "spec":{"inputs":{"target":"etf","context":"stock"}},
+        "evidence":{"development":["TEST.ARCA","PEER.NYSE"],
+            "backtests":[{"id":"synthetic","kind":"synthetic",
+            "instruments":{"target":"TEST.ARCA","context":"PEER.NYSE"},
+            "metrics":{"net_return_bps":"-0.00000001","fees_usd":"99.00000001"}}]}
+    });
+    let mut strategy = item();
+    let content = sample.to_string();
+    strategy.as_object_mut().unwrap().remove("instrument_id");
+    strategy["spec_sha256"] = json!(format!("{:x}", Sha256::digest(sample["spec"].to_string())));
+    strategy["content_sha256"] = json!(format!("{:x}", Sha256::digest(&content)));
+    strategy["reference_count"] = json!(1);
+    strategy["backtest_count"] = json!(1);
+    json!({"strategy":strategy,"canonical":content})
+}
+
+#[tokio::test]
+async fn template_and_fixed_plan_round_trip_without_new_admin_capabilities() {
+    let stub = Router::new()
+        .route(
+            PAPER_VALIDATE,
+            post(|headers: HeaderMap, Json(input): Json<Value>| async move {
+                assert_finance_headers(&headers);
+                assert_eq!(
+                    input,
+                    json!({"format":"json","content":template_preview()["canonical"]})
+                );
+                Json(template_preview())
+            }),
+        )
+        .route(
+            PAPER,
+            get(|headers: HeaderMap| async move {
+                assert_finance_headers(&headers);
+                let mut template = template_preview()["strategy"].clone();
+                template["version"] = json!("2.0.0");
+                template["verified_at_ms"] = json!(1_800_000_000_004_i64);
+                Json(json!({"items":[item(),template]}))
+            })
+            .post(|headers: HeaderMap, Json(input): Json<Value>| async move {
+                assert_finance_headers(&headers);
+                assert_eq!(input["content"], template_preview()["canonical"]);
+                Json(template_preview()["strategy"].clone())
+            }),
+        )
+        .route(
+            LOOKUP,
+            get(|headers: HeaderMap| async move {
+                assert_finance_headers(&headers);
+                Json(template_preview())
+            }),
+        );
+    let web = Gateway::new(stub).await;
+    let preview = template_preview();
+    let input = json!({"format":"json","content":preview["canonical"]});
+    let validated = web
+        .json(
+            web.admin(Request::post(PAPER_VALIDATE)),
+            input.clone(),
+            StatusCode::OK,
+        )
+        .await;
+    assert_eq!(validated, preview);
+    let registered = web
+        .json(
+            web.admin(Request::post(PAPER)),
+            input.clone(),
+            StatusCode::OK,
+        )
+        .await;
+    assert_eq!(registered, preview["strategy"]);
+    assert_eq!(web.get(LOOKUP).await, preview);
+    let list = web.get(PAPER).await;
+    assert_eq!(list["items"][0], item());
+    let summary = &list["items"][1];
+    assert_eq!(summary["reference_count"], 1);
+    assert_eq!(summary["backtest_count"], 1);
+    assert!(summary.get("instrument_id").is_none());
+    assert!(!list.to_string().contains("PEER.NYSE"));
+    for path in [PAPER, PAPER_VALIDATE] {
+        let response = web
+            .json(Request::post(path), input.clone(), StatusCode::UNAUTHORIZED)
+            .await;
+        assert!(!response.to_string().contains("PEER.NYSE"));
+        let mut enlarged = input.clone();
+        enlarged["binding"] = json!({"target":"TEST.ARCA"});
+        let rejected = web
+            .json(
+                web.admin(Request::post(path)),
+                enlarged,
+                StatusCode::UNPROCESSABLE_ENTITY,
+            )
+            .await;
+        assert!(!rejected.to_string().contains("PEER.NYSE"));
+    }
+}
