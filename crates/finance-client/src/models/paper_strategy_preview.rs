@@ -18,6 +18,14 @@ pub struct PaperStrategyPreview {
     pub canonical: String,
     #[serde(rename = "strategy")]
     pub strategy: Box<models::PaperStrategyVersion>,
+    /// Cash-index roots recognized by this compiler. Only for v2 preflight, never a watchlist, permission, or part of the canonical document.
+    #[serde(
+        rename = "supported_index_roots",
+        default,
+        with = "::serde_with::rust::double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub supported_index_roots: Option<Option<Vec<String>>>,
 }
 
 impl PaperStrategyPreview {
@@ -25,6 +33,7 @@ impl PaperStrategyPreview {
         PaperStrategyPreview {
             canonical,
             strategy: Box::new(strategy),
+            supported_index_roots: None,
         }
     }
 }
