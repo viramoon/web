@@ -145,6 +145,7 @@ async fn market_gateway_blocks_anonymous_routes_and_cache_bypass() {
         "/api/v1/market/radar/heatmap",
         "/api/v1/market/radar/prints",
         "/api/v1/market/radar/reconciliation",
+        "/api/v1/market/radar/coverage",
         "/api/v1/market/radar/alerts",
         "/api/v1/options/flow",
         "/api/v1/options/exposure",

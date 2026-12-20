@@ -29,6 +29,7 @@ use tower::ServiceExt;
 mod chart;
 mod flow;
 mod indexed_partitions;
+mod minute_coverage;
 mod option_history;
 mod options;
 mod radar;
