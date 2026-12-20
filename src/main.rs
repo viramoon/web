@@ -323,6 +323,49 @@ fn share_admin_security(spec: &mut Value) {
     spec["security"] = admin;
 }
 
+// These component keys are internal links, independent of wire names or
+// operation IDs. Only rewrite the complete references that we emitted.
+fn compact_read_references(spec: &mut Value) {
+    for group in ["parameters", "responses"] {
+        let Some(map) = spec["components"]
+            .get_mut(group)
+            .and_then(Value::as_object_mut)
+        else {
+            continue;
+        };
+        let mut links = std::collections::BTreeMap::new();
+        let prefix = format!("#/components/{group}/");
+        for (i, (key, component)) in std::mem::take(map).into_iter().enumerate() {
+            let alias = match i {
+                0..26 => char::from(b'a' + i as u8).to_string(),
+                26..52 => char::from(b'A' + (i - 26) as u8).to_string(),
+                _ => format!("x{i}"),
+            };
+            links.insert(format!("{prefix}{key}"), format!("{prefix}{alias}"));
+            map.insert(alias, component);
+        }
+        for item in spec["paths"].as_object_mut().unwrap().values_mut() {
+            for op in item.as_object_mut().unwrap().values_mut() {
+                let Some(values) = op.get_mut(group) else {
+                    continue;
+                };
+                let rewrite = |value: &mut Value| {
+                    if let Some(Value::String(path)) = value.get_mut("$ref")
+                        && let Some(link) = links.get(path)
+                    {
+                        path.clone_from(link);
+                    }
+                };
+                match values {
+                    Value::Array(list) => list.iter_mut().for_each(rewrite),
+                    Value::Object(object) => object.values_mut().for_each(rewrite),
+                    _ => panic!("unexpected OpenAPI component"),
+                }
+            }
+        }
+    }
+}
+
 fn run() -> Result<(), Failure> {
     let args = std::env::args_os().skip(1).collect::<Vec<_>>();
     if args == ["export-openapi"] {
@@ -335,6 +378,7 @@ fn run() -> Result<(), Failure> {
         share_openapi_parameters(&mut spec);
         omit_query_defaults(&mut spec);
         share_admin_security(&mut spec);
+        compact_read_references(&mut spec);
         serde_json::to_writer(&mut output, &spec).map_err(|_| ("openapi_export", None))?;
         writeln!(output).map_err(|_| ("openapi_export", None))?;
         return Ok(());
@@ -641,6 +685,49 @@ mod tests {
         }
         expand(&mut compact, &aliases);
         assert_eq!(original, compact);
+    }
+
+    #[test]
+    fn compact_parameter_and_error_links_expand_to_the_original_operations() {
+        let original = openapi();
+        let mut spec = original.clone();
+        share_generic_openapi_errors(&mut spec);
+        share_openapi_parameters(&mut spec);
+        compact_read_references(&mut spec);
+        for group in ["parameters", "responses"] {
+            let components = spec["components"]
+                .as_object_mut()
+                .unwrap()
+                .remove(group)
+                .unwrap();
+            let prefix = format!("#/components/{group}/");
+            for item in spec["paths"].as_object_mut().unwrap().values_mut() {
+                for op in item.as_object_mut().unwrap().values_mut() {
+                    let Some(values) = op.get_mut(group) else {
+                        continue;
+                    };
+                    let expand = |v: &mut Value| {
+                        if let Some(key) = v
+                            .get("$ref")
+                            .and_then(Value::as_str)
+                            .and_then(|k| k.strip_prefix(&prefix))
+                        {
+                            *v = components.get(key).unwrap().clone();
+                        }
+                    };
+                    if group == "parameters" {
+                        values.as_array_mut().unwrap().iter_mut().for_each(expand);
+                    } else {
+                        values
+                            .as_object_mut()
+                            .unwrap()
+                            .values_mut()
+                            .for_each(expand);
+                    }
+                }
+            }
+        }
+        assert_eq!(spec, original);
     }
 
     #[test]

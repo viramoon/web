@@ -14,6 +14,7 @@ public final class FinanceNumbers extends OpenAPINormalizer {
                 "/api/v1/options/open-interest", "/api/v1/market/radar", "/api/v1/market/radar/interest",
                 "/api/v1/market/radar/alerts", "/api/v1/market/radar/heatmap",
                 "/api/v1/market/radar/prints", "/api/v1/market/radar/reconciliation",
+                "/api/v1/market/radar/coverage",
                 "/api/v1/options/history", "/api/v1/options/flow/observations",
                 "/api/v1/options/flow/verification", "/api/v1/options/flow/snapshot", "/api/v1/market/book",
                 "/api/v1/market/subscriptions", "/api/v1/market/subscriptions/coverage",

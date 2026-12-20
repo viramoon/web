@@ -35,6 +35,7 @@ const RADAR_ALERTS: &str = "/api/v1/market/radar/alerts";
 const RADAR_HEATMAP: &str = "/api/v1/market/radar/heatmap";
 const RADAR_PRINTS: &str = "/api/v1/market/radar/prints";
 const RADAR_RECONCILIATION: &str = "/api/v1/market/radar/reconciliation";
+const MINUTE_COVERAGE: &str = "/api/v1/market/radar/coverage";
 const RADAR_OI: &str = "/api/v1/market/radar/interest";
 
 const INTEREST: &str = "/api/v1/options/open-interest";
@@ -318,6 +319,7 @@ pub(crate) fn routes() -> Router<AppState> {
         .route(RADAR_HEATMAP, get(radar::options::heatmap))
         .route(RADAR_PRINTS, get(radar::options::prints))
         .route(RADAR_RECONCILIATION, get(radar::options::reconciliation))
+        .route(MINUTE_COVERAGE, get(radar::coverage::read))
         .route(RADAR_OI, get(radar::interest))
         .route(RADAR_ALERTS, get(radar::alerts::read))
         .route(DEPTH, get(depth))
@@ -339,6 +341,7 @@ pub(crate) fn is_private(path: &str) -> bool {
             | RADAR_HEATMAP
             | RADAR_PRINTS
             | RADAR_RECONCILIATION
+            | MINUTE_COVERAGE
             | RADAR_OI
             | RADAR_ALERTS
             | DEPTH
@@ -365,6 +368,7 @@ pub(crate) fn register_openapi(spec: &mut Value, upstream: &Value) {
         (INTEREST, INTEREST, "optionsOpenInterest"),
         (RADAR, RADAR, "marketRadar"),
         (RADAR_HEATMAP, RADAR_HEATMAP, "marketRadarHeatmap"),
+        (MINUTE_COVERAGE, MINUTE_COVERAGE, "marketMinuteCoverage"),
         (RADAR_PRINTS, RADAR_PRINTS, "marketRadarPrints"),
         (
             RADAR_RECONCILIATION,

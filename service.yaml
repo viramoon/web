@@ -81,6 +81,10 @@ market_gateway:
     heatmap: /api/v1/market/radar/heatmap
     prints: /api/v1/market/radar/prints
     reconciliation: /api/v1/market/radar/reconciliation
+  minute_coverage:
+    source: licensed_local_ibkr_underlying_or_thetadata_options
+    access: admin_only
+    path: /api/v1/market/radar/coverage
   legacy_option_chain_query: {path: /api/v1/options/chain, status: 503, code: finance_contract_pending}
   f10d_display_reads:
     legacy_option_flow: /api/v1/options/flow

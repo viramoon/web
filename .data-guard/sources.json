@@ -2,7 +2,7 @@
   "version": 1,
   "fixtures": {
     "src/market_reads/tests.rs": {
-      "sha256": "bd7154603c8eef1092c7f5574661937ce29c05ebd7c8e800010a63625a1f2bf9",
+      "sha256": "a79c1def46951312992d51da9a58ad2f86ad3c39d3e6b2d3504e41d36cbbe0b0",
       "generator": "src/market_reads/tests/synthetic.rs",
       "seed": "fixed",
       "source": "运行 cargo test --locked --offline market_reads。在进程内用固定十进制、F1 信封和虚构标的生成 HTTP 响应，覆盖 WAL、投影、许可、缺口、focus 盘口和未知值。 W6 用相同固定值构造混合版本 WAL，包含资金费率、持仓量和控制帧。 使用同一组固定十进制与缺省交易所时间验证历史期权事件在旧展示边界的拒绝。 W15 的 focus 用固定槽位计数的 F15 替身接收，之后继续验证合成盘口。 补充分页只读查询的固定连续短页测试，并用相同替身验证按分区读取。"
@@ -50,7 +50,7 @@
       "source": "运行 cargo test --locked --offline --lib f10c_。期权、深度、敞口、历史、预算、覆盖和版本 3.0 的证据都在测试运行时构造。回环替身按固定错误码构造读源未接入响应，随后返回空产品目录，核对六条查询路径。 合成持仓量比较跨美东夏令时并保留超过安全整数的张数。"
     },
     "openapi/finance.openapi.json": {
-      "sha256": "921eceb1138ceb64863b02fcfc03b5996485964b9046b84a3febb8ce9e98e853",
+      "sha256": "93c047f1a5978ef7701d37cef128224222d03aceb53fc4cb4b9a16b9813cfd75",
       "generator": "scripts/gen-finance-client.sh",
       "seed": "openapi/finance.commit 记录的 Finance 提交",
       "source": "运行 scripts/gen-finance-client.sh from-finance LOCAL_FINANCE SHA，其中 SHA 取自 openapi/finance.commit。finance-api 从 handler 和类型紧凑导出 HTTP 契约，包含指标目录、逐笔与跨市场分析、索引行情分区查询、回测轻量列表与复盘，以及自选订阅的部分接受结果。 新增同一到期日的两日持仓量窗口、市场雷达、按日大单归档和 Theta 公布日比较。扫描器增加只读榜单、名次、筛选与实时覆盖结构。账户总览、精确十进制、敞口、对账和明细分页查询。 PaperStrategy v1 仅导出校验、登记、摘要和指定版本预览契约，不包含实际策略。"
@@ -150,6 +150,12 @@
       "generator": "src/market_reads/tests.rs",
       "seed": "fixed",
       "source": "运行 cargo test --locked --offline market_reads::tests::option_history。用固定的合成期权根、日期与精确十进制在进程内构造矩阵、逐笔和 6 组比较，仅通过回环替身复核管理员权限、报价时钟与分母。"
+    },
+    "src/market_reads/tests/minute_coverage.rs": {
+      "sha256": "d2f06c048dab12281124e0d4e6ae540e360ea6673062bbc2066c1b2f657327b0",
+      "generator": "src/market_reads/tests.rs",
+      "seed": "fixed",
+      "source": "运行 cargo test --locked --offline market_reads::tests::minute_coverage。进程内合成美股半日市、期权分时状态与精确十进制柱，核验时间、身份和权限。"
     }
   }
 }
