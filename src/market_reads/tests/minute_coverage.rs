@@ -63,6 +63,23 @@ async fn authorized_exact_minute_detail_and_downgraded_licenses() {
 }
 
 #[tokio::test]
+async fn invalid_stop_in_a_retry_or_checked_window_cannot_be_displayed() {
+    let mut equity = page(false);
+    equity["days"][1]["minutes"] = format!("b{}", "x".repeat(209)).into();
+    let mut option = page(true);
+    option["days"][1]["minutes"] = format!("p{}", "w".repeat(209)).into();
+    let f = Fixture::start(vec![
+        Exchange::ok(STOCK.into(), equity),
+        Exchange::ok(OPTION.into(), option),
+    ])
+    .await;
+    for path in [STOCK, OPTION] {
+        f.get_json(path, StatusCode::BAD_GATEWAY).await;
+    }
+    f.upstream_expectations_met();
+}
+
+#[tokio::test]
 async fn reject_wrong_minutes_contracts_clocks_and_invalid_bars() {
     let variants = [
         ("/asset", json!("index")),

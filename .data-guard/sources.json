@@ -152,7 +152,7 @@
       "source": "运行 cargo test --locked --offline market_reads::tests::option_history。用固定的合成期权根、日期与精确十进制在进程内构造矩阵、逐笔和 6 组比较，仅通过回环替身复核管理员权限、报价时钟与分母。"
     },
     "src/market_reads/tests/minute_coverage.rs": {
-      "sha256": "b095816bd4151cda4f157921b82a9fea0cb37ea1d8395ffd976339c36a7e8efa",
+      "sha256": "d2f06c048dab12281124e0d4e6ae540e360ea6673062bbc2066c1b2f657327b0",
       "generator": "src/market_reads/tests.rs",
       "seed": "fixed",
       "source": "运行 cargo test --locked --offline market_reads::tests::minute_coverage。进程内合成美股半日市、期权分时状态与精确十进制柱，核验时间、身份和权限。"

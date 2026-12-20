@@ -140,6 +140,8 @@ fn valid_day(day: &CoverageDay, option: bool, outside: bool) -> bool {
                     | "timeout"
                     | "pacing"
                     | "disconnected"
+                    | "transport"
+                    | "foreground"
                     | "empty"
                     | "partial"
                     | "revision"
@@ -176,8 +178,13 @@ fn valid_day(day: &CoverageDay, option: bool, outside: bool) -> bool {
             }
         }
         "partial" if !option => b"bnf",
-        "pending" | "retry" | "blocked" if !option => b"bnwrxf",
-        "checked" | "pending" | "retry" | "paused" | "blocked" if option => b"bpzqnlwrxf",
+        "pending" if !option => b"bnwf",
+        "retry" if !option => b"bnrf",
+        "blocked" if !option => b"bxf",
+        "checked" if option => b"bpzqnf",
+        "pending" if option => b"bpzqnlwf",
+        "paused" if option => b"bpzqnlwxf",
+        "retry" | "blocked" if option => b"bpzqnlwrxf",
         _ => return false,
     };
     day.minutes.bytes().all(|b| allowed.contains(&b))
