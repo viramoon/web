@@ -50,10 +50,10 @@
       "source": "运行 cargo test --locked --offline --lib f10c_。期权、深度、敞口、历史、预算、覆盖和版本 3.0 的证据都在测试运行时构造。回环替身按固定错误码构造读源未接入响应，随后返回空产品目录，核对六条查询路径。 合成持仓量比较跨美东夏令时并保留超过安全整数的张数。"
     },
     "openapi/finance.openapi.json": {
-      "sha256": "93c047f1a5978ef7701d37cef128224222d03aceb53fc4cb4b9a16b9813cfd75",
+      "sha256": "189079ff16917ab4b8c9b88e152670a048c07aaa0ab73184c30ecc56ccc38b66",
       "generator": "scripts/gen-finance-client.sh",
       "seed": "openapi/finance.commit 记录的 Finance 提交",
-      "source": "运行 scripts/gen-finance-client.sh from-finance LOCAL_FINANCE SHA，其中 SHA 取自 openapi/finance.commit。finance-api 从 handler 和类型紧凑导出 HTTP 契约，包含指标目录、逐笔与跨市场分析、索引行情分区查询、回测轻量列表与复盘，以及自选订阅的部分接受结果。 新增同一到期日的两日持仓量窗口、市场雷达、按日大单归档和 Theta 公布日比较。扫描器增加只读榜单、名次、筛选与实时覆盖结构。账户总览、精确十进制、敞口、对账和明细分页查询。 PaperStrategy v1 仅导出校验、登记、摘要和指定版本预览契约，不包含实际策略。"
+      "source": "运行 scripts/gen-finance-client.sh from-finance LOCAL_FINANCE SHA，其中 SHA 取自 openapi/finance.commit。finance-api 从 handler 和类型紧凑导出 HTTP 契约，包含指标目录、逐笔与跨市场分析、索引行情分区查询、回测轻量列表与复盘，以及自选订阅的部分接受结果。 新增同一到期日的两日持仓量窗口、市场雷达、按日大单归档和 Theta 公布日比较。扫描器增加只读榜单、名次、筛选与实时覆盖结构。账户总览、精确十进制、敞口、对账和明细分页查询。 PaperStrategy v1 和 v2 仅导出校验、登记、摘要和指定版本预览契约，不包含实际策略。"
     },
     "openapi/finance.option-flow-stream-examples.json": {
       "sha256": "ccaa760e1b7f854a9a612df0053d4660f73592839bb5100241a84b3d77399450",
