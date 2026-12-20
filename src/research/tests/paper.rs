@@ -192,24 +192,54 @@ async fn timeout_is_not_retried_and_conflict_remains_typed() {
     assert_eq!(count.load(Ordering::Relaxed), 2);
 }
 
+const TEMPLATE_LOOKUP: &str = "/api/v1/paper-strategies/test.minute/versions/2.0.0";
+
 fn template_preview() -> Value {
-    // The gateway treats compiled bytes as opaque. Never round-trip the
-    // decimal strings or derive a tradable symbol from research metadata.
-    let sample = json!({
-        "apiVersion":"fertile.finance/paper-strategy/v2","kind":"PaperStrategy",
-        "spec":{"inputs":{"target":"etf","context":"stock"}},
-        "evidence":{"development":["TEST.ARCA","PEER.NYSE"],
-            "backtests":[{"id":"synthetic","kind":"synthetic",
-            "instruments":{"target":"TEST.ARCA","context":"PEER.NYSE"},
-            "metrics":{"net_return_bps":"-0.00000001","fees_usd":"99.00000001"}}]}
+    // Synthetic compile-paper fixture. The gateway must preserve canonical
+    // bytes and decimal strings without treating research as an order target.
+    let mut spec = json!({
+        "inputs":{"target":"etf","context":"stock"},
+        "factors":{"x":{"input":"context","use":"return_bps","bars":2}},
+        "sleeves":[{
+            "id":"unit","shares":2,
+            "entry":{"at_least":1,"rules":[{"factor":"x","op":"gt","threshold":"1.25"}]},
+            "exit":{"at_least":1,"rules":[{"factor":"x","op":"lt","threshold":"-1"}]},
+            "stop_bps":200,"trail_bps":150,"take_bps":300,"max_hold_bars":4,"cooldown_bars":2
+        }],
+        "risk":{
+            "max_shares":3,"max_position_usd":"450.00","min_volume":"1",
+            "max_range_bps":500,"max_gap_bps":500,"max_drawdown_bps":1000,
+            "max_entries_per_session":4,"open_delay_bars":0,"flatten_before_close":2
+        }
     });
-    let mut strategy = item();
+    spec.sort_all_objects();
+    let logic = format!("{:x}", Sha256::digest(spec.to_string()));
+    let mut sample = json!({
+        "apiVersion":"fertile.finance/paper-strategy/v2","kind":"PaperStrategy",
+        "metadata":{"id":"test.minute","version":"2.0.0","title":"合成场景"},
+        "spec":spec,
+        "evidence":{"development":["TEST.ARCA","PEER.NYSE"],"backtests":[{
+            "id":"synthetic","kind":"synthetic","partition":"stress",
+            "start":"2024-11-29","end":"2024-11-29","spec_sha256":logic,"data_sha256":"a".repeat(64),
+            "instruments":{"target":"TEST.ARCA","context":"PEER.NYSE"},
+            "metrics":{"bars":210,"fills":2,"initial_cash_usd":"1000.00","turnover_usd":"400.00",
+                "net_return_bps":"-0.00000001","fees_usd":"99.00000001","max_drawdown_bps":"990.01"}
+        }]}
+    });
+    sample.sort_all_objects();
     let content = sample.to_string();
-    strategy.as_object_mut().unwrap().remove("instrument_id");
-    strategy["spec_sha256"] = json!(format!("{:x}", Sha256::digest(sample["spec"].to_string())));
-    strategy["content_sha256"] = json!(format!("{:x}", Sha256::digest(&content)));
-    strategy["reference_count"] = json!(1);
-    strategy["backtest_count"] = json!(1);
+    let digest = format!("{:x}", Sha256::digest(&content));
+    // Expected content_sha256 from the pinned finance-strategy compiler.
+    assert_eq!(
+        digest,
+        "530c24f0e64a070a478aca1a40a1e7ec1320a2d92465fb42e2f292e88040fc5f"
+    );
+    let strategy = json!({
+        "id":"test.minute","version":"2.0.0","title":"合成场景","asset":"etf",
+        "content_sha256":digest,"spec_sha256":logic,"reference_count":1,"backtest_count":1,
+        "factor_count":1,"sleeve_count":1,"warmup_bars":3,"max_shares":3,
+        "max_position_usd":"450.00","verified_at_ms":null
+    });
     json!({"strategy":strategy,"canonical":content})
 }
 
@@ -232,7 +262,6 @@ async fn template_and_fixed_plan_round_trip_without_new_admin_capabilities() {
             get(|headers: HeaderMap| async move {
                 assert_finance_headers(&headers);
                 let mut template = template_preview()["strategy"].clone();
-                template["version"] = json!("2.0.0");
                 template["verified_at_ms"] = json!(1_800_000_000_004_i64);
                 Json(json!({"items":[item(),template]}))
             })
@@ -243,7 +272,7 @@ async fn template_and_fixed_plan_round_trip_without_new_admin_capabilities() {
             }),
         )
         .route(
-            LOOKUP,
+            TEMPLATE_LOOKUP,
             get(|headers: HeaderMap| async move {
                 assert_finance_headers(&headers);
                 Json(template_preview())
@@ -268,10 +297,13 @@ async fn template_and_fixed_plan_round_trip_without_new_admin_capabilities() {
         )
         .await;
     assert_eq!(registered, preview["strategy"]);
-    assert_eq!(web.get(LOOKUP).await, preview);
+    assert_eq!(web.get(TEMPLATE_LOOKUP).await, preview);
     let list = web.get(PAPER).await;
     assert_eq!(list["items"][0], item());
     let summary = &list["items"][1];
+    let mut verified = registered;
+    verified["verified_at_ms"] = json!(1_800_000_000_004_i64);
+    assert_eq!(summary, &verified);
     assert_eq!(summary["reference_count"], 1);
     assert_eq!(summary["backtest_count"], 1);
     assert!(summary.get("instrument_id").is_none());

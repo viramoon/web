@@ -50,7 +50,7 @@ W2a 使用从 [finance 来源提交](../openapi/finance.commit) 生成的客户�
 - F1 行情协议 `1.0`。标的、事件与能力的 JSON Schema 及样本 `examples.json` 来自 [`protocol/v1/`](https://github.com/viramoon/finance/tree/b21f24150dae968a147b57eefbe4ffde0f3b4809/protocol/v1)。
 - F10a 的市场 WS 数据帧使用 finance 导出的 [1.0 schema](../openapi/finance.market-ws.schema.json)。浏览器订阅命令和 web 控制帧由网关契约定义。
 - F2 StrategyBundle v1，`apiVersion` 为 `fertile.finance/strategy/v1`。F6 在 Bundle schema 与组件注册表中补充了指标类型及参数规则。[锁定版本的策略 schema 和注册表](https://github.com/viramoon/finance/tree/fc5e153e9727181f5748659c0610b2fbc2b49769/strategies/schema)
-- PaperStrategy v1，`apiVersion` 为 `fertile.finance/paper-strategy/v1`。网关复用 `strategy_research` 管理员权限，经生成客户端把文档交给 finance 编译器。仅 finance 持有私有缓存。云盘同步独立运行，登记不会启动同步、决策或下单。[接口与写入核对](api.md#paper-分钟策略库)
+- PaperStrategy 固定计划使用 `fertile.finance/paper-strategy/v1`，角色模板使用 `fertile.finance/paper-strategy/v2`。模板的开发标的与逐次回测分配仅供核对，运行绑定和审批留在部署机。网关复用 `strategy_research` 管理员权限，经生成客户端把文档交给 finance 编译器。仅 finance 持有私有缓存。云盘同步独立运行，登记不会启动同步、决策或下单。[接口与写入核对](api.md#paper-分钟策略库)
 
 `web export-openapi` 在根级声明常用的管理员 Bearer 或会话认证，逐操作保留例外。原先没有凭据要求的操作显式输出 `security: []`。具备匿名与管理员分支、单一凭据或不同顺序的操作保留各自声明。文档大小检查仍为 256 KiB。导出测试展开继承关系，逐操作核对有效权限和复用的错误响应。运行时鉴权仍由每条路由独立执行。
 
