@@ -52,6 +52,8 @@ fn share_generic_openapi_errors(spec: &mut Value) {
         ("E429", "Read rate limit exceeded"),
         ("E504", "Finance request timed out"),
         ("Denied","Access denied"),
+        ("DocumentLimit", "Request or strategy document too large"),
+        ("WriteLimit", "Write rate limit exceeded"),
         ("Timeout","request_timeout"),
         ("RevisionTimeout","request_timeout. Read the integration revision before retrying"),
     ].map(|(name, description)| (name, json!({
@@ -288,6 +290,39 @@ fn omit_query_defaults(spec: &mut Value) {
     }
 }
 
+// In OpenAPI 3.1, an operation without "security" inherits the root
+// requirement, while an explicit [] opts out. Preserve public and mixed
+// operations as well as the order of every existing security alternative.
+fn share_admin_security(spec: &mut Value) {
+    if spec.get("security").is_some() {
+        return;
+    }
+    let admin = json!([{"adminBearer":[]},{"adminSession":[]}]);
+    for path in spec["paths"]
+        .as_object_mut()
+        .expect("OpenAPI paths")
+        .values_mut()
+    {
+        for method in [
+            "get", "put", "post", "delete", "options", "head", "patch", "trace",
+        ] {
+            let Some(op) = path.get_mut(method).and_then(Value::as_object_mut) else {
+                continue;
+            };
+            match op.get("security") {
+                Some(value) if value == &admin => {
+                    op.remove("security");
+                }
+                None => {
+                    op.insert("security".into(), json!([]));
+                }
+                _ => {}
+            }
+        }
+    }
+    spec["security"] = admin;
+}
+
 fn run() -> Result<(), Failure> {
     let args = std::env::args_os().skip(1).collect::<Vec<_>>();
     if args == ["export-openapi"] {
@@ -299,6 +334,7 @@ fn run() -> Result<(), Failure> {
         share_exact_counts(&mut spec);
         share_openapi_parameters(&mut spec);
         omit_query_defaults(&mut spec);
+        share_admin_security(&mut spec);
         serde_json::to_writer(&mut output, &spec).map_err(|_| ("openapi_export", None))?;
         writeln!(output).map_err(|_| ("openapi_export", None))?;
         return Ok(());
@@ -452,6 +488,35 @@ async fn serve_or_migrate(s: Settings, migrate: bool) -> Result<(), &'static str
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn export_preserves_effective_auth_for_every_operation() {
+        let original = openapi();
+        let mut compact = original.clone();
+        share_admin_security(&mut compact);
+        assert_eq!(
+            compact["security"],
+            json!([{"adminBearer":[]},{"adminSession":[]}])
+        );
+        for (path, item) in original["paths"].as_object().unwrap() {
+            for (method, op) in item.as_object().unwrap() {
+                if op.get("responses").is_none() {
+                    continue;
+                }
+                let expected = op.get("security").cloned().unwrap_or_else(|| json!([]));
+                let exported = &compact["paths"][path][method];
+                let effective = exported.get("security").unwrap_or(&compact["security"]);
+                assert_eq!(effective, &expected, "{method} {path}");
+            }
+        }
+        assert_eq!(
+            compact["paths"]["/api/v1/paper-strategies"]["post"].get("security"),
+            None
+        );
+        let copy = compact.clone();
+        share_admin_security(&mut compact);
+        assert_eq!(copy, compact);
+    }
 
     #[test]
     fn exported_parameters_preserve_every_operation_including_header_variants() {

@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize)]
 pub struct StrategyDocument {
-    /// UTF-8 StrategyBundle source, at most 256 KiB before JSON escaping.
+    /// UTF-8 document. StrategyBundle accepts 256 KiB and PaperStrategy accepts 32 KiB.
     #[serde(rename = "content")]
     pub content: String,
     #[serde(rename = "format")]

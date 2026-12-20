@@ -133,6 +133,7 @@ pub mod market_options_lines_api;
 pub mod market_read_api;
 pub mod market_read_market_index_api;
 pub mod option_flow_stream_api;
+pub mod paper_strategies_api;
 pub mod radar_alerts_api;
 pub mod radar_api;
 pub mod radar_interest_api;

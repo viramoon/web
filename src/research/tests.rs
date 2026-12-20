@@ -21,6 +21,7 @@ use tower::ServiceExt;
 use uuid::Uuid;
 
 mod backtest_review;
+mod paper;
 
 const JOBS: &str = "/api/v1/backtests";
 const KEY_LOOKUP: &str = "/api/v1/backtests/by-key";
@@ -509,6 +510,8 @@ async fn research_requires_administrator_and_session_csrf_before_proxying() {
     for path in [
         STRATEGIES,
         VERSION_URL,
+        PAPER,
+        paper::LOOKUP,
         FACTORS,
         "/api/v1/factors/synthetic.factor/evaluations",
         "/api/v1/factors/synthetic.factor/evaluations/fit?version=1.0.0",
@@ -521,7 +524,7 @@ async fn research_requires_administrator_and_session_csrf_before_proxying() {
             assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
         }
     }
-    for path in [STRATEGIES, VALIDATE] {
+    for path in [STRATEGIES, VALIDATE, PAPER, PAPER_VALIDATE] {
         web.json(Request::post(path), Value::Null, StatusCode::UNAUTHORIZED)
             .await;
     }
@@ -543,6 +546,25 @@ async fn research_requires_administrator_and_session_csrf_before_proxying() {
     let csrf =
         serde_json::from_slice::<Value>(&to_bytes(login.into_body(), 4096).await.unwrap()).unwrap();
     let csrf = csrf["csrf_token"].as_str().unwrap();
+    for path in [PAPER, PAPER_VALIDATE] {
+        let without_token = Request::post(path)
+            .header(header::COOKIE, &cookie)
+            .header(header::ORIGIN, ORIGIN);
+        let rejected = web
+            .json(without_token, document_body(SOURCE), StatusCode::FORBIDDEN)
+            .await;
+        assert_eq!(rejected["error"]["code"], "csrf_rejected");
+    }
+    for path in [PAPER, paper::LOOKUP] {
+        web.json(
+            Request::get(path)
+                .header(header::COOKIE, &cookie)
+                .header(header::ORIGIN, "https://cross.example.test"),
+            Value::Null,
+            StatusCode::FORBIDDEN,
+        )
+        .await;
+    }
     let write = || {
         Request::post(VALIDATE)
             .header(header::COOKIE, &cookie)
@@ -1126,10 +1148,16 @@ async fn factor_catalog_and_reports_keep_permissions_cursors_and_exact_decimal_t
 #[test]
 fn research_openapi_has_private_routes_and_no_dangling_schema_references() {
     let spec = crate::openapi();
+    for path in [PAPER, PAPER_VERSION] {
+        assert!(spec["paths"][path]["get"]["responses"]["409"].is_object());
+    }
     for path in [
         STRATEGIES,
         VALIDATE,
         VERSION,
+        PAPER,
+        PAPER_VALIDATE,
+        PAPER_VERSION,
         FACTORS,
         EVALUATIONS,
         EVALUATION,

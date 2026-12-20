@@ -363,9 +363,10 @@ async fn check_access(State(s): State<AppState>, req: Request, next: Next) -> Re
             s.write_access.check_read(headers, product)
         }),
         (&Method::POST, "/api/v1/backtests") => s.write_access.authorize(headers),
-        (&Method::POST, research::STRATEGIES | research::VALIDATE) => {
-            s.write_access.authorize_same_origin(headers)
-        }
+        (
+            &Method::POST,
+            research::STRATEGIES | research::VALIDATE | research::PAPER | research::PAPER_VALIDATE,
+        ) => s.write_access.authorize_same_origin(headers),
         (&Method::POST, "/api/v1/admin/session") => s.write_access.check_session_creation(headers),
         (&Method::DELETE, "/api/v1/admin/session") => {
             s.write_access.check_session_deletion(headers)
@@ -405,7 +406,9 @@ async fn request_controls(State(s): State<AppState>, mut req: Request, next: Nex
         .unwrap_or_else(Uuid::new_v4);
     let path = matched_path(&req).unwrap_or("<unmatched>");
     let write_timeout_hint = match (req.method(), path) {
-        (&Method::POST, research::STRATEGIES) => Some(research::REGISTER_TIMEOUT_HINT),
+        (&Method::POST, research::STRATEGIES | research::PAPER) => {
+            Some(research::REGISTER_TIMEOUT_HINT)
+        }
         (&Method::PUT, watchlists::WATCHLIST) => {
             Some("Watchlist update outcome unknown. Read the current revision before retrying")
         }
