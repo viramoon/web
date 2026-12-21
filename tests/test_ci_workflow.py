@@ -46,7 +46,7 @@ class WorkflowTests(unittest.TestCase):
         self.assertNotIn("uses", jobs["data-guard"])
         self.assertIn("runs-on", jobs["data-guard"])
         steps = jobs["data-guard"]["steps"]
-        self.assertEqual(steps[0]["uses"], "actions/checkout@v4")
+        self.assertEqual(steps[0]["uses"], "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1")
         self.assertEqual(steps[0]["with"]["fetch-depth"], "0")
         self.assertEqual(steps[0]["with"]["persist-credentials"], "false")
         self.assertEqual(steps[1]["run"], 'sh scripts/ci-data-guard.sh "$BASE_SHA"')
@@ -149,7 +149,7 @@ class FinanceGeneratorWorkflowTests(unittest.TestCase):
                        f"openapi-generator-cli/{version}/{jar}",
                 "jar": str(Path(directory) / jar),
             })
-        self.assertEqual(self.cache["uses"], "actions/cache@v4")
+        self.assertEqual(self.cache["uses"], "actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9")
         self.assertEqual(self.cache["with"], {
             "path": "${{ steps.generator-pin.outputs.jar }}",
             "key": "web-openapi-generator-${{ steps.generator-pin.outputs.version }}-"
