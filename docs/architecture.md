@@ -51,6 +51,8 @@ SQLx 0.8.6 关闭默认特性，只启用 PostgreSQL 驱动。完整锁文件也
 
 ## W2 契约来源
 
+从本地 Finance 提交导出时，`scripts/gen-finance-client.sh` 在临时目录解包源码，使用本次解包的文件时间。即使多个历史提交共用 Cargo 缓存，切换提交也会重新构建对应的导出程序。用 `scripts/gen-finance-client.sh --check-from-finance ../finance` 对照记录的提交核对 OpenAPI、六份读流文件与生成客户端。
+
 W2a 使用从 [finance 来源提交](../openapi/finance.commit) 生成的客户端，浏览器可访问管理员专用的 WAL、投影、产品和质量读取。现有系统与行情状态保持原权限，W2b 接入 F10b 的策略编译、版本登记、因子报告与幂等队列。W8 使用独立路径接入 F10c 场所深度和券商预算。W9 按 F10d 分别查询期权流观察和已有历史核验，并校验两类产品及覆盖的展示许可。[契约版本](api.md#finance-契约版本)
 
 - F1 行情协议 `1.0`。标的、事件与能力的 JSON Schema 及样本 `examples.json` 来自 [`protocol/v1/`](https://github.com/viramoon/finance/tree/b21f24150dae968a147b57eefbe4ffde0f3b4809/protocol/v1)。

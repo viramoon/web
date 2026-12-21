@@ -43,7 +43,8 @@ case "$mode" in
         # Export from the named commit even if the checkout has local modifications.
         mkdir "$work/finance"
         sha=$(git -C "$2" rev-parse --verify "$sha^{commit}")
-        git -C "$2" archive "$sha" | tar -x -C "$work/finance"
+        # Commit timestamps can predate a cached exporter from a different revision.
+        git -C "$2" archive "$sha" | tar -xm -C "$work/finance"
         (cd "$work/finance" && cargo run --locked --quiet -p finance-api -- export-openapi) > "$work/finance.json"
         input="$work/finance.json"
         stream_input="$work/read-stream"
