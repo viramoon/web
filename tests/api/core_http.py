@@ -159,11 +159,14 @@ def run(root, finance, socket_dir):
         code, _, body = get(port, "/api/v1/system/status")
         assert code == 200
         good = json.loads(body)
+        if expected := os.environ.get("WEB_TEST_BUILD_VERSION"):
+            assert good["web"]["version"] == expected, good["web"]
         assert good["market"]["fresh"] and good["market"]["instrument_count"] == 1, good
         finance.probe_status = 503
         assert get(port, "/healthz/ready")[0] == 200
         code, _, body = get(port, "/api/v1/system/status")
         degraded = json.loads(body)
+        assert degraded["web"] == good["web"]
         assert code == 200 and good["finance"]["ok"] and not degraded["finance"]["ok"]
         print("system/status (healthy and degraded)", good, degraded, flush=True)
         finance.probe_status = 200

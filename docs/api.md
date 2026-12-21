@@ -10,6 +10,10 @@
 | /healthz/ready | 检查 database、static_index 与 finance 并返回 checks（name、ok、required）。数据库不可用或静态目录缺 index.html 为 503 / not_ready；finance 不可达默认返回 200 / degraded，设置 WEB_REQUIRE_FINANCE=true 后返回 503。全部就绪为 200 / ready |
 | /api/v1/system/status | 200，含 web.version、web.commit、web.started_at、database.ok / latency_ms、finance.ok / latency_ms。下游不可用时仍能读取各依赖状态 |
 
+总仓构建时把所选提交的 `VERSION` 通过 `FERTILE_BUILD_VERSION` 传给 Cargo。该值应为三段十进制数字，各段除零本身外不带前导零。独立编译时省略此变量，沿用 Web 包版本。状态中的 `web.version` 和请求 Finance 使用的 `web/<版本>` 标识均在编译期确定，重启时设置环境变量不会改写它们。`web.commit` 对应 Web 源码提交。OpenAPI 的接口版本独立于本次部署。
+
+在同一个工作树内切换版本或回退时，按目标提交重新构建并核对状态。手工并行维护多个 Git 工作树时，为每个工作树使用独立的 `CARGO_TARGET_DIR`。否则 Cargo 可能复用另一个工作树中构建时间较新的产物，包括旧版 `build.rs`。若版本或提交不匹配，请从独立目标目录重新编译，再核对版本和完整提交号。
+
 含新增迁移的发布回退后，先核实旧进程连接由迁移前快照恢复的独立数据库，再使用上表的就绪和状态接口验证旧版服务。[回退流程](../RUNBOOK.md#含新增迁移的发布回退)
 
 OpenAPI 由 handler 注解和输出类型生成。执行下列命令可在不启动服务或数据库的情况下导出 JSON。

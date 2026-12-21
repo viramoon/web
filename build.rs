@@ -8,6 +8,24 @@ fn git(args: &[&str]) -> Option<String> {
 }
 
 fn main() {
+    println!("cargo:rerun-if-env-changed=FERTILE_BUILD_VERSION");
+    let version = match std::env::var("FERTILE_BUILD_VERSION") {
+        Ok(value) => {
+            assert!(
+                value.split('.').count() == 3
+                    && value.split('.').all(|part| {
+                        !part.is_empty()
+                            && (part == "0" || !part.starts_with('0'))
+                            && part.bytes().all(|byte| byte.is_ascii_digit())
+                    }),
+                "FERTILE_BUILD_VERSION must be a numeric major.minor.patch"
+            );
+            value
+        }
+        Err(std::env::VarError::NotPresent) => env!("CARGO_PKG_VERSION").to_owned(),
+        Err(std::env::VarError::NotUnicode(_)) => panic!("invalid FERTILE_BUILD_VERSION"),
+    };
+    println!("cargo:rustc-env=WEB_BUILD_VERSION={version}");
     println!("cargo:rerun-if-env-changed=GITHUB_SHA");
     println!("cargo:rerun-if-changed=migrations");
     let mut refs = vec!["HEAD".to_owned(), "packed-refs".to_owned()];
