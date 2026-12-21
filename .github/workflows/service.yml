@@ -88,7 +88,8 @@ jobs:
       - run: sh scripts/ci-check.sh sqlx-prepare cargo sqlx prepare --check -- --all-targets
       - name: Boot the HTTP service and verify shutdown
         run: |
-          sh scripts/ci-check.sh build-web cargo build --locked --bin web
+          export WEB_TEST_BUILD_VERSION=4.5.6
+          FERTILE_BUILD_VERSION="$WEB_TEST_BUILD_VERSION" sh scripts/ci-check.sh build-web cargo build --locked --bin web
           export WEB_BIN="$PWD/target/debug/web"
           sh scripts/ci-check.sh core-http python3 -B tests/api/core_http.py
           sh scripts/ci-check.sh finance-resilience python3 -B tests/api/finance_resilience.py

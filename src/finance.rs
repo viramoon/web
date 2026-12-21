@@ -217,7 +217,7 @@ impl Finance {
         let connection = Configuration {
             base_path: config.base_url.trim_end_matches('/').into(),
             client,
-            user_agent: Some(concat!("web/", env!("CARGO_PKG_VERSION")).into()),
+            user_agent: Some(concat!("web/", env!("WEB_BUILD_VERSION")).into()),
             basic_auth: None,
             oauth_access_token: None,
             bearer_access_token: None,

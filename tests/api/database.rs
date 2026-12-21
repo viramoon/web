@@ -110,6 +110,11 @@ async fn postgres_outage_and_recovery_same_web_process() {
     eprintln!("web migrate -> schemas {schemas}");
     expect_http(&client, &format!("{base}/healthz/ready"), 200).await;
     let before = expect_http(&client, &format!("{base}/api/v1/system/status"), 200).await;
+    assert_eq!(
+        before["web"]["version"],
+        option_env!("FERTILE_BUILD_VERSION").unwrap_or(env!("CARGO_PKG_VERSION"))
+    );
+    assert_eq!(before["web"]["commit"], env!("WEB_GIT_SHA"));
     let started = &before["web"]["started_at"];
     assert!(started.is_string());
     assert_eq!(before["notifications"]["state"], "idle");
@@ -117,6 +122,7 @@ async fn postgres_outage_and_recovery_same_web_process() {
     expect_http(&client, &format!("{base}/healthz/live"), 200).await;
     expect_http(&client, &format!("{base}/healthz/ready"), 503).await;
     let down = expect_http(&client, &format!("{base}/api/v1/system/status"), 200).await;
+    assert_eq!(down["web"], before["web"]);
     assert_eq!(down["database"]["ok"], false);
     assert_eq!(down["notifications"]["state"], "unavailable");
     pg.start();

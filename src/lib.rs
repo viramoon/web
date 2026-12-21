@@ -224,7 +224,7 @@ async fn status(
     let (database, notifications) = backend_snapshot(&s.db, notification_health);
     Json(SystemStatus {
         web: WebStatus {
-            version: env!("CARGO_PKG_VERSION").into(),
+            version: env!("WEB_BUILD_VERSION").into(),
             commit: env!("WEB_GIT_SHA").into(),
             started_at: s.started_at,
         },

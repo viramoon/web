@@ -89,6 +89,8 @@ def run(root, finance, socket_dir):
     (assets / "app-4da7eb55.js").write_bytes(b"export default 42;")
     port = reserve_port()
     env = web_env(root, port, finance.server_port, static=static, socket_dir=socket_dir)
+    # A runtime override must not change the identity of the compiled binary.
+    env["FERTILE_BUILD_VERSION"] = "19.20.21"
     binary = os.environ["WEB_BIN"]
     subprocess.run([binary, "migrate"], env=env, check=True)
     proc = subprocess.Popen([binary, "serve"], env=env)
@@ -159,11 +161,14 @@ def run(root, finance, socket_dir):
         code, _, body = get(port, "/api/v1/system/status")
         assert code == 200
         good = json.loads(body)
+        if expected := os.environ.get("WEB_TEST_BUILD_VERSION"):
+            assert good["web"]["version"] == expected, good["web"]
         assert good["market"]["fresh"] and good["market"]["instrument_count"] == 1, good
         finance.probe_status = 503
         assert get(port, "/healthz/ready")[0] == 200
         code, _, body = get(port, "/api/v1/system/status")
         degraded = json.loads(body)
+        assert degraded["web"] == good["web"]
         assert code == 200 and good["finance"]["ok"] and not degraded["finance"]["ok"]
         print("system/status (healthy and degraded)", good, degraded, flush=True)
         finance.probe_status = 200
