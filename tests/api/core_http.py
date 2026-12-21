@@ -89,8 +89,6 @@ def run(root, finance, socket_dir):
     (assets / "app-4da7eb55.js").write_bytes(b"export default 42;")
     port = reserve_port()
     env = web_env(root, port, finance.server_port, static=static, socket_dir=socket_dir)
-    # A runtime override must not change the identity of the compiled binary.
-    env["FERTILE_BUILD_VERSION"] = "19.20.21"
     binary = os.environ["WEB_BIN"]
     subprocess.run([binary, "migrate"], env=env, check=True)
     proc = subprocess.Popen([binary, "serve"], env=env)

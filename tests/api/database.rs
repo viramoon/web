@@ -86,6 +86,8 @@ async fn postgres_outage_and_recovery_same_web_process() {
     let (public, port, base, client) = http_fixture();
     let mut server = Server(
         web(&pg, public.path(), port)
+            // The running process must report its compiled identity, even with a runtime override.
+            .env("FERTILE_BUILD_VERSION", "19.20.21")
             .arg("serve")
             .stdout(Stdio::null())
             .spawn()
@@ -128,6 +130,7 @@ async fn postgres_outage_and_recovery_same_web_process() {
     pg.start();
     expect_http(&client, &format!("{base}/healthz/ready"), 200).await;
     let up = expect_http(&client, &format!("{base}/api/v1/system/status"), 200).await;
+    assert_eq!(up["web"], before["web"]);
     assert_eq!(&up["web"]["started_at"], started);
     assert_eq!(up["database"]["ok"], true);
     assert!(up["database"]["latency_ms"].is_number());
