@@ -22,6 +22,12 @@ frontend 不独立运行，由配置指定的静态目录提供资源，按 fert
 
 契约从代码导出，见 [api.md](api.md)；数据库 schema 与迁移见 [database.md](database.md)。部署与发版唯一入口是 fertile deploy/ 和 docs/release.md，web service.yaml 记录组件接口与配置。
 
+## 核对 Rust 运行依赖
+
+Web 锁定 serde_json 1.0.157，保留 `raw_value`。升级时用 `cargo audit --file Cargo.lock` 检查完整锁文件，再运行 `cargo tree --locked -p web --target x86_64-unknown-linux-gnu --edges normal,build` 核对 Linux 服务的实际依赖。JSON 变更要复测金融数值、上游响应和 OpenAPI 导出。
+
+SQLx 0.8.6 关闭默认特性，只启用 PostgreSQL 驱动。完整锁文件也记录可选 MySQL、SQLite 驱动及其依赖 rsa、libsqlite3-sys。当前 Linux 构建的依赖树不包含这两个驱动及这两项依赖。保留锁文件审计结果，若升级 SQLx、改变目标平台或启用新驱动，须重新检查依赖树及对应公告。
+
 ## L2b Rust 核心依赖
 
 行依赖列，`■` 为对角线，空白表示无直接依赖。每个生产 Rust 文件对同一目标域的直接引用计一次，排除测试。`openapi` 列包含 HTTP 契约共用的错误类型与构造函数。`main.rs` 和 `lib.rs` 的服务组装、契约汇总及 `AppState` 注入在矩阵之外。
