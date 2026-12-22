@@ -1,6 +1,6 @@
 //! Read a bounded, operator-published snapshot. No requests to document providers.
 use super::safe_segment;
-use crate::{AppState, ErrorBody, api_error, ops::read_snapshot};
+use crate::{AppState, ErrorBody, api_error, ops::read_snapshot_bytes};
 use axum::{
     Json,
     extract::{RawQuery, State},
@@ -216,10 +216,7 @@ pub(crate) async fn research_library(
         // Check for withdrawn access before opening any content, and once
         // more after validation in case a revocation raced the read.
         read_failure(&path)?;
-        let (mut data, file) = crate::ops::read_snapshot_file::<ResearchLibrary>(&path, LIMIT)?;
-        if data.version == 2 {
-            evidence::private_location(&path, &file)?;
-        }
+        let mut data = evidence::read_publication(&path)?;
         if !data.valid() {
             return None;
         }

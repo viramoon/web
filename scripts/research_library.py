@@ -5,6 +5,7 @@ from contextlib import contextmanager
 import csv
 import datetime as dt
 from decimal import Decimal
+import errno
 import fcntl
 import hashlib
 import io
@@ -131,6 +132,13 @@ def document(data):
 def structured_document(body):
     """Read only representable v2 text and tables. Keep the v1 renderer unchanged."""
     sections, headings, prose = [], [], []
+    structures = {"paragraph", "table", "sectionBreak", "tableOfContents"}
+
+    def structure(node):
+        require(isinstance(node, dict))
+        kinds = structures.intersection(node)
+        require(len(kinds) == 1 and "tableOfContents" not in kinds)
+        return next(iter(kinds))
 
     def text(item):
         elements = item["elements"]
@@ -145,8 +153,7 @@ def structured_document(body):
             number(style.get(field, 1), 1, 1)
         require(isinstance(nodes, list) and nodes)
         # Nested or merged cells have no lossless rectangular representation.
-        require(all(isinstance(node, dict) and "paragraph" in node and "table" not in node
-                    for node in nodes))
+        require(all(structure(node) == "paragraph" for node in nodes))
         return "\n".join(text(node["paragraph"]) for node in nodes).strip()
 
     def table_rows(block):
@@ -159,6 +166,9 @@ def structured_document(body):
             require(not table or len(cells) == len(table[0]))
             table.append([clean(cell_text(cell), 16384 if table else 512, bool(table))
                           for cell in cells])
+        for field, actual in (("rows", len(table)), ("columns", len(table[0]))):
+            if field in block:
+                number(block[field], actual, actual)
         return table
 
     def finish(table=None):
@@ -179,11 +189,10 @@ def structured_document(body):
     blocks = body["content"]
     require(isinstance(blocks, list))
     for block in blocks:
-        require(isinstance(block, dict) and
-                len({"paragraph", "table", "sectionBreak"}.intersection(block)) == 1)
-        if "sectionBreak" in block:
+        kind = structure(block)
+        if kind == "sectionBreak":
             continue
-        if "table" in block:
+        if kind == "table":
             finish(table_rows(block["table"]))
             continue
         item = block["paragraph"]
@@ -342,25 +351,66 @@ def directory_lock(root, *, shared=False):
     fd = os.open(root, os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
         fcntl.flock(fd, fcntl.LOCK_SH if shared else fcntl.LOCK_EX)
-        yield
+        yield fd
     finally:
         os.close(fd)
+
+
+def file_hash(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def pending_prefix(path):
+    return ".library-" + file_hash(os.fsencode(path.name)) + "-"
+
+
+def discard_pending(path, accepts):
+    """Only collect complete temporaries belonging to this exact target."""
+    prefix = pending_prefix(path)
+    for pending in path.parent.glob(prefix + "*.stage"):
+        checksum = pending.name[len(prefix):-len(".stage")]
+        try:
+            payload = read(pending)
+            require(file_hash(payload) == checksum and accepts(pending, decode(payload)))
+        except FAILURES:
+            # A partial write or a look-alike is not proof of ownership.
+            continue
+        pending.unlink()
+
+
+def create_synced(path, data):
+    """Link an already complete inode where supported, otherwise use an exclusive name."""
+    directory = os.open(path.parent, os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        try:
+            with os.fdopen(os.open(path.parent, os.O_RDWR | os.O_TMPFILE, 0o600), "w+b") as f:
+                f.write(data)
+                f.flush()
+                os.fsync(f.fileno())
+                os.link(f"/proc/self/fd/{f.fileno()}", path.name, dst_dir_fd=directory)
+        except OSError as exc:
+            if exc.errno not in (errno.EOPNOTSUPP, errno.EINVAL, errno.EISDIR, errno.ENOENT,
+                                  errno.EPERM, errno.EXDEV):
+                raise
+            with open(path, "xb", opener=lambda p, flags: os.open(p, flags, 0o600)) as f:
+                f.write(data)
+                f.flush()
+                os.fsync(f.fileno())
+    finally:
+        os.close(directory)
 
 
 def atomic(path, data):
     private_dir(path.parent)
     require(not path.is_symlink() and (not path.exists() or path.is_file()))
-    tmp = tempfile.NamedTemporaryFile(dir=path.parent, delete=False)
+    tmp = path.with_name(pending_prefix(path) + file_hash(data) + ".stage")
+    create_synced(tmp, data)
     try:
-        with tmp:
-            tmp.write(data)
-            tmp.flush()
-            os.fsync(tmp.fileno())
-        check(read(Path(tmp.name)) == data, "publication_failed")
-        os.replace(tmp.name, path)
+        check(read(tmp) == data, "publication_failed")
+        os.replace(tmp, path)
         sync_directory(path.parent)
     finally:
-        Path(tmp.name).unlink(missing_ok=True)
+        tmp.unlink(missing_ok=True)
 
 
 def identity(record):
@@ -760,6 +810,10 @@ def marker(destination):
     return destination.with_name(destination.name + ".status")
 
 
+def permit(destination):
+    return destination.with_name(destination.name + ".readable")
+
+
 def mark(destination, reason):
     atomic(marker(destination), canonical({"reason": reason}))
 
@@ -769,7 +823,7 @@ def key_for(library):
 
 
 CLOSED = {"revoked", "access_denied", "access_expired", "access_unavailable",
-          "catalog_unavailable", "publication_pending"}
+          "catalog_unavailable", "publication_pending", "withdrawal_pending"}
 STALE = {"source_changed", "source_unavailable", "invalid_export", "revision_conflict",
          "overlapping_ranges", "duplicate_source", "history_corrupt", "publication_failed",
          "limit_exceeded", "version_missing", "use_rollback"}
@@ -780,11 +834,22 @@ def empty_catalog():
             "cards": {}, "scopes": []}
 
 
+def sealed_catalog(index, reading):
+    # Licence updates do not create a new logical archive, but they must
+    # change the physical index as well as the positive reading receipt.
+    data = {**index, "snapshot_sha256": digest(reading), "valid_until": reading["valid_until"]}
+    return canonical({**data, "index_sha256": digest(data)})
+
+
 def read_catalog(path):
-    data = decode(read(path))
-    keys(data, (*empty_catalog(), "index_sha256"), ("selected",))
+    encoded = read(path)
+    data = decode(encoded)
+    require(encoded == canonical(data))
+    keys(data, (*empty_catalog(), "index_sha256", "snapshot_sha256", "valid_until"), ("selected",))
     checksum = data.pop("index_sha256")
     require(checksum == digest(data))
+    checked_sha(data.pop("snapshot_sha256"))
+    utc_instant(data.pop("valid_until"))
     require(data["schema"] == "library-history.v1")
     versions, files = data["versions"], data["files"]
     require(isinstance(versions, list) and isinstance(files, dict))
@@ -808,6 +873,83 @@ def read_catalog(path):
     return data
 
 
+def suspend(destination, directory, *, withdrawing=False):
+    """Invalidate the positive grant before parsing status, policy or any input."""
+    ready = permit(destination)
+    try:
+        if ready.is_symlink():
+            raise ValueError("invalid receipt")
+        if ready.exists():
+            receipt = decode(read(ready, 1024))
+            require(receipt["schema"] == "library-readable.v1")
+            keys(receipt, ("schema", "current", "valid_until", "snapshot_sha256",
+                           "index_sha256", "archive_sha256"))
+            utc_instant(receipt["valid_until"])
+            for field in ("current", "snapshot_sha256", "index_sha256", "archive_sha256"):
+                checked_sha(receipt[field])
+            ready.unlink()
+        os.fsync(directory)
+    except FAILURES:
+        try:
+            mark(destination, "access_unavailable")
+        except FAILURES:
+            raise Problem("stop_service_required") from None
+        if not withdrawing:
+            raise Problem("access_unavailable") from None
+
+
+def binding(index, library):
+    current = index["current"]
+    return canonical({"schema": "library-readable.v1", "current": current,
+                      "valid_until": library["valid_until"], "snapshot_sha256": digest(library),
+                      "index_sha256": file_hash(sealed_catalog(index, library)),
+                      "archive_sha256": index["files"][current]})
+
+
+def enable(destination, index, library, directory):
+    """Make one verified set visible. Never overwrite another publisher's grant."""
+    ready = permit(destination)
+    content = binding(index, library)
+    create_synced(ready, content)
+    check(read(ready, 1024) == content, "publication_failed")
+    os.fsync(directory)
+
+
+def check_binding(destination, index, library):
+    try:
+        require(read(permit(destination), 1024) == binding(index, library))
+    except FAILURES:
+        raise Problem("access_unavailable") from None
+
+
+def recover_pending(destination):
+    try:
+        discard_pending(marker(destination),
+                        lambda _, data: set(data) == {"reason"} and data["reason"] in STALE | CLOSED)
+        root = history(destination)
+        if not root.exists():
+            return
+        private_dir(root)
+        targets = set()
+        for filename in ("index.json", "next.json"):
+            path = root / filename
+            discard_pending(path, lambda pending, _: read_catalog(pending))
+            if path.exists():
+                index = read_catalog(path)
+                targets.add(index["current"])
+                if filename == "next.json":
+                    target = index["current"]
+                    discard_pending(root / f"{target}.json",
+                                    lambda _, data: digest(data) == index["files"][target])
+        discard_pending(destination,
+                        lambda _, data: data["version"] == 2 and key_for(data) in targets)
+        discard_pending(root / "withdrawal.json",
+                        lambda _, data: data["schema"] == "library-withdrawal.v1"
+                        and data.pop("checksum") == digest(data))
+    except FAILURES:
+        raise Problem("catalog_unavailable") from None
+
+
 def archive_bytes(root, target, index):
     blob = read(root / f"{target}.json")
     require(hashlib.sha256(blob).hexdigest() == index["files"][target])
@@ -823,6 +965,7 @@ def resolve_catalog(destination, repair):
     private_dir(root)
     staged, committed = root / "next.json", root / "index.json"
     names = {p.name for p in root.iterdir()}
+    check("withdrawal.json" not in names, "withdrawal_pending")
     index = read_catalog(committed) if "index.json" in names else empty_catalog()
     names.discard("index.json")
     if "next.json" in names:
@@ -833,8 +976,9 @@ def resolve_catalog(destination, repair):
         expected = index["versions"] + ([] if target in index["files"] else [target])
         require(next_index["versions"] == expected)
         require(index["files"].items() <= next_index["files"].items())
-        active = key_for(decode(read(destination))) if destination.exists() else None
-        if active == target:
+        reading = decode(read(destination)) if destination.exists() else None
+        active = key_for(reading) if reading is not None else None
+        if active == target and read(staged) == sealed_catalog(next_index, reading):
             index = next_index
             if repair:
                 os.replace(staged, committed)
@@ -863,6 +1007,8 @@ def catalog(destination, *, repair=False):
     try:
         return resolve_catalog(destination, repair)
     except FAILURES:
+        if (history(destination) / "withdrawal.json").exists():
+            raise Problem("withdrawal_pending") from None
         raise Problem("catalog_unavailable") from None
 
 
@@ -914,6 +1060,17 @@ def active_copy(destination, index, policy, action):
         if action in ("publish", "rollback") and active["valid_until"] > policy[0]:
             atomic(destination, canonical(original))
             active = original
+        current_index = history(destination) / "index.json"
+        expected = sealed_catalog(index, active)
+        if action in ("publish", "rollback"):
+            if read(current_index) != expected:
+                atomic(current_index, expected)
+        else:
+            # Read-only verification also permits the fully checked journal
+            # selected by a crash after replacing the reading file.
+            journal = history(destination) / "next.json"
+            require((current_index.exists() and read(current_index) == expected)
+                    or (journal.exists() and read(journal) == expected))
     except FAILURES:
         raise Problem("catalog_unavailable") from None
     if action == "verify":
@@ -922,7 +1079,7 @@ def active_copy(destination, index, policy, action):
     return active
 
 
-def commit(destination, library, index, policy_file, policy):
+def commit(destination, library, index, policy_file, policy, directory):
     root = history(destination)
     target = key_for(library)
     fresh = target not in index["files"]
@@ -938,7 +1095,7 @@ def commit(destination, library, index, policy_file, policy):
         index["files"][target] = hashlib.sha256(blob).hexdigest()
     index["scopes"] = sorted(set(index["scopes"]) | {s["scope"] for s in library["sources"]})
     index["current"] = target
-    journal = canonical({**index, "index_sha256": digest(index)})
+    journal = sealed_catalog(index, library)
     check(len(journal) <= LIMIT, "limit_exceeded")
     previous = read(destination) if destination.exists() else None
     unchanged = previous == blob
@@ -956,7 +1113,11 @@ def commit(destination, library, index, policy_file, policy):
             atomic(destination, blob)
         check(read(destination) == blob, "publication_failed")
         confirm_policy(policy_file, policy)
+        # The receipt names the exact journal bytes. Until the final rename
+        # Web cannot use it with the prior index or an unrelated reading file.
+        enable(destination, index, library, directory)
     except FAILURES as exc:
+        suspend(destination, directory)
         try:
             if previous is None:
                 destination.unlink(missing_ok=True)
@@ -977,6 +1138,7 @@ def commit(destination, library, index, policy_file, policy):
         marker(destination).unlink(missing_ok=True)
         sync_directory(destination.parent)
     except OSError:
+        suspend(destination, directory)
         try:
             mark(destination, "publication_pending")
         except OSError:
@@ -986,26 +1148,75 @@ def commit(destination, library, index, policy_file, policy):
     return summary("unchanged" if unchanged else "published", library)
 
 
-def revoke(destination):
-    # Stop serving before inspecting or removing any managed files. A damaged
-    # index must not allow us to claim ownership of unrelated files.
-    mark(destination, "revoked")
+def withdrawal_plan(destination):
+    # A durable, immutable deletion set, distinct from the publication index.
+    # Missing files are expected only when resuming an interrupted withdrawal.
     root = history(destination)
-    if not root.exists():
-        return {"state": "revoked"}
-    index = catalog(destination, repair=True)
-    if destination.exists():
-        data = decode(read(destination))
-        check(key_for(data) == index["current"], "history_corrupt")
-        destination.unlink()
-    for target in index["versions"]:
+    journal = root / "withdrawal.json"
+    if journal.exists():
+        plan = decode(read(journal))
+        keys(plan, ("schema", "reading", "files", "checksum"))
+        checksum = plan.pop("checksum")
+        require(plan["schema"] == "library-withdrawal.v1" and checksum == digest(plan))
+        if plan["reading"] is not None:
+            checked_sha(plan["reading"])
+        for name, value in plan["files"].items():
+            require(name in ("index.json", "next.json") or re.fullmatch(r"[0-9a-f]{64}\.json", name))
+            checked_sha(value)
+        return plan
+    files, targets = {}, set()
+    for name in ("index.json", "next.json"):
+        path = root / name
+        if path.exists():
+            index = read_catalog(path)
+            files[name] = file_hash(read(path))
+            targets.update(index["files"])
+    for target in targets:
         path = root / f"{target}.json"
-        check(path.stem == key_for(decode(read(path))), "history_corrupt")
+        if path.exists():
+            blob = read(path)
+            require(key_for(decode(blob)) == target)
+            files[path.name] = file_hash(blob)
+    reading = None
+    if destination.exists():
+        blob = read(destination)
+        require(key_for(decode(blob)) in targets)
+        reading = file_hash(blob)
+    plan = {"schema": "library-withdrawal.v1", "files": files, "reading": reading}
+    atomic(journal, canonical({**plan, "checksum": digest(plan)}))
+    return plan
+
+
+def remove_verified(path, expected):
+    if path.exists() or path.is_symlink():
+        require(expected is not None and file_hash(read(path)) == expected)
         path.unlink()
-    (root / "index.json").unlink(missing_ok=True)
-    sync_directory(root)
-    sync_directory(destination.parent)
-    return {"state": "revoked"}
+
+
+def revoke(destination, directory):
+    suspend(destination, directory, withdrawing=True)
+    root = history(destination)
+    try:
+        recover_pending(destination)
+        plan = withdrawal_plan(destination) if root.exists() else None
+        mark(destination, "revoked")
+        quarantined = permit(destination).exists() or permit(destination).is_symlink()
+        for target in (destination, marker(destination)):
+            quarantined |= any(target.parent.glob(pending_prefix(target) + "*.stage"))
+        if plan is None:
+            quarantined |= destination.exists()
+            return {"state": "revoked_with_quarantine" if quarantined else "revoked"}
+        remove_verified(destination, plan["reading"])
+        for name, expected in plan["files"].items():
+            remove_verified(root / name, expected)
+        sync_directory(destination.parent)
+        sync_directory(root)
+        (root / "withdrawal.json").unlink()
+        sync_directory(root)
+        state = "revoked_with_quarantine" if quarantined or any(root.iterdir()) else "revoked"
+        return {"state": state}
+    except FAILURES:
+        raise Problem("withdrawal_pending") from None
 
 
 def reason_for(exc):
@@ -1031,11 +1242,19 @@ def status_signal(destination):
         raise Problem("status_unavailable") from None
 
 
-def record_failure(destination, signal, reason):
+def record_failure(destination, signal, reason, directory, policy_file, policy):
     if reason in ("access_denied", "access_expired"):
-        revoke(destination)
+        revoke(destination, directory)
     elif signal not in CLOSED:
         mark(destination, reason if reason in STALE | CLOSED else "access_unavailable")
+        if policy is not None and reason in STALE and destination.exists():
+            # A stale warning alone never grants access. Confirm the retained
+            # copy and its licence independently before restoring visibility.
+            index = catalog(destination)
+            check(set(index["scopes"]) <= policy[1].keys(), "access_denied")
+            active = active_copy(destination, index, policy, "verify")
+            confirm_policy(policy_file, policy)
+            enable(destination, index, active, directory)
 
 
 def manage(destination, policy_file, *, manifest=None, action, target=None):
@@ -1045,11 +1264,15 @@ def manage(destination, policy_file, *, manifest=None, action, target=None):
     if manifest is not None:
         require(manifest.parent not in (destination.parent, policy_file.parent))
     mutate = action in ("publish", "rollback")
-    with directory_lock(destination.parent, shared=not mutate):
+    with directory_lock(destination.parent, shared=not mutate) as directory:
+        if mutate:
+            suspend(destination, directory)
         signal = status_signal(destination)
         policy = None
         try:
             policy = authorize(policy_file)
+            if mutate:
+                recover_pending(destination)
             if signal in CLOSED and action not in ("publish", "dry_run"):
                 raise Problem("access_denied" if signal == "revoked" else signal)
             index = catalog(destination, repair=mutate)
@@ -1057,6 +1280,7 @@ def manage(destination, policy_file, *, manifest=None, action, target=None):
             old = active_copy(destination, index, policy, action)
             if action == "verify":
                 check(old is not None, "version_missing")
+                check_binding(destination, index, old)
                 confirm_policy(policy_file, policy)
                 return summary(signal or "verified", old)
             if action == "rollback":
@@ -1081,7 +1305,7 @@ def manage(destination, policy_file, *, manifest=None, action, target=None):
                         "known_version": target in index["versions"]}
             check(action == "rollback" or target not in index["versions"]
                   or target == index["current"], "use_rollback")
-            return commit(destination, library, index, policy_file, policy)
+            return commit(destination, library, index, policy_file, policy, directory)
         except FAILURES as exc:
             if mutate:
                 reason = reason_for(exc)
@@ -1090,9 +1314,9 @@ def manage(destination, policy_file, *, manifest=None, action, target=None):
                     try:
                         confirm_policy(policy_file, policy)
                     except Problem as auth:
-                        record_failure(destination, signal, auth.reason)
+                        record_failure(destination, signal, auth.reason, directory, policy_file, policy)
                         raise auth from None
-                record_failure(destination, signal, reason)
+                record_failure(destination, signal, reason, directory, policy_file, policy)
             raise
 
 
@@ -1141,8 +1365,8 @@ def run(argv):
     if args.revoke:
         destination, = args.paths
         require(not args.policy)
-        with directory_lock(destination.parent):
-            return revoke(destination)
+        with directory_lock(destination.parent) as directory:
+            return revoke(destination, directory)
     if args.verify or args.rollback is not None:
         destination, = args.paths
         require(args.policy)

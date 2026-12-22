@@ -33,14 +33,17 @@ pub(super) fn read_failure(path: &Path) -> Option<Option<RefreshFailure>> {
     let location = Path::new(&location);
     match location.symlink_metadata() {
         Err(e) if e.kind() == ErrorKind::NotFound => Some(None),
-        Ok(_) => Some(Some(read_snapshot::<Marker>(location, 1024)?.0.reason)),
+        Ok(_) => {
+            let bytes = private_bytes(location, 1024)?;
+            Some(Some(serde_json::from_slice::<Marker>(&bytes).ok()?.reason))
+        }
         _ => None,
     }
 }
 
 // Managed files belong to a single non-public directory. Legacy v1 imports
 // retain their documented read behavior.
-pub(super) fn private_location(path: &Path, file: &std::fs::Metadata) -> Option<()> {
+fn private_location(path: &Path, file: &std::fs::Metadata) -> Option<()> {
     let parent = path.parent()?;
     let root = parent.symlink_metadata().ok()?;
     (parent.canonicalize().ok()? == parent
@@ -49,8 +52,87 @@ pub(super) fn private_location(path: &Path, file: &std::fs::Metadata) -> Option<
         && file.is_file()
         && file.mode() & 0o7777 == 0o600
         && root.uid() == file.uid()
+        && file.uid() == rustix::process::geteuid().as_raw()
         && file.nlink() == 1)
         .then_some(())
+}
+
+fn private_bytes(path: &Path, limit: u64) -> Option<Vec<u8>> {
+    let (bytes, metadata) = read_snapshot_bytes(path, limit)?;
+    private_location(path, &metadata)?;
+    Some(bytes)
+}
+
+fn absent(path: &Path) -> bool {
+    path.symlink_metadata()
+        .is_err_and(|e| e.kind() == ErrorKind::NotFound)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Publication {
+    schema: String,
+    current: String,
+    valid_until: DateTime<Utc>,
+    snapshot_sha256: String,
+    index_sha256: String,
+    archive_sha256: String,
+}
+
+#[derive(Deserialize)]
+struct Catalog {
+    schema: String,
+    current: String,
+    snapshot_sha256: String,
+    valid_until: DateTime<Utc>,
+    files: HashMap<String, String>,
+}
+
+fn checked_bytes(path: &Path, checksum: &str) -> Option<Vec<u8>> {
+    let bytes = private_bytes(path, LIMIT)?;
+    (format!("{:x}", Sha256::digest(&bytes)) == checksum).then_some(bytes)
+}
+
+/// A stale warning is never authority to read. The publisher removes the
+/// positive receipt before processing any policy change, even a failed one.
+pub(super) fn read_publication(path: &Path) -> Option<ResearchLibrary> {
+    let root = path.with_added_extension("versions");
+    let receipt = path.with_added_extension("readable");
+    if absent(&root) && absent(&receipt) {
+        let (bytes, _) = read_snapshot_bytes(path, LIMIT)?;
+        let legacy: ResearchLibrary = serde_json::from_slice(&bytes).ok()?;
+        return (legacy.version == 1).then_some(legacy);
+    }
+    if !absent(&root.join("withdrawal.json")) || !absent(&root.join("next.json")) {
+        return None;
+    }
+    let record: Publication = serde_json::from_slice(&private_bytes(&receipt, 1024)?).ok()?;
+    if record.schema != "library-readable.v1"
+        || !sha256(&record.current)
+        || record.valid_until <= Utc::now()
+    {
+        return None;
+    }
+    let index: Catalog = serde_json::from_slice(&checked_bytes(
+        &root.join("index.json"),
+        &record.index_sha256,
+    )?)
+    .ok()?;
+    if index.schema != "library-history.v1"
+        || index.current != record.current
+        || index.snapshot_sha256 != record.snapshot_sha256
+        || index.valid_until != record.valid_until
+        || index.files.get(&index.current)? != &record.archive_sha256
+    {
+        return None;
+    }
+    checked_bytes(
+        &root.join(format!("{}.json", record.current)),
+        &record.archive_sha256,
+    )?;
+    let library: ResearchLibrary =
+        serde_json::from_slice(&checked_bytes(path, &record.snapshot_sha256)?).ok()?;
+    (library.version == 2 && library.valid_until == Some(record.valid_until)).then_some(library)
 }
 
 #[derive(Serialize, Deserialize, ToSchema)]

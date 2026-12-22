@@ -36,14 +36,12 @@ pub(crate) fn read_snapshot<T: DeserializeOwned>(
     path: &Path,
     limit: u64,
 ) -> Option<(T, DateTime<Utc>)> {
-    let (data, metadata) = read_snapshot_file(path, limit)?;
+    let (contents, metadata) = read_snapshot_bytes(path, limit)?;
+    let data = serde_json::from_slice(&contents).ok()?;
     Some((data, metadata.modified().ok()?.into()))
 }
 
-pub(crate) fn read_snapshot_file<T: DeserializeOwned>(
-    path: &Path,
-    limit: u64,
-) -> Option<(T, std::fs::Metadata)> {
+pub(crate) fn read_snapshot_bytes(path: &Path, limit: u64) -> Option<(Vec<u8>, std::fs::Metadata)> {
     let file = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
@@ -55,10 +53,10 @@ pub(crate) fn read_snapshot_file<T: DeserializeOwned>(
     }
     let mut contents = Vec::new();
     file.take(limit + 1).read_to_end(&mut contents).ok()?;
-    if contents.len() as u64 > limit {
+    if contents.len() as u64 != metadata.len() {
         return None;
     }
-    Some((serde_json::from_slice(&contents).ok()?, metadata))
+    Some((contents, metadata))
 }
 
 #[cfg(test)]
