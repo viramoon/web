@@ -34,6 +34,13 @@ python3 -B scripts/research_library.py "$EXPORT_DIR/manifest.json" "$PRIVATE_DIR
 
 用合成样本执行 `python3 -B -m unittest discover -s tests -p test_research_library.py` 和 `cargo test --locked research::tests::library`。在已授权的研究区核对两类正文、截止日和原表行数。退出会话后确认资料撤下，匿名 GET 和 HEAD 都返回 401。错误码和容量见[资料库接口](docs/api.md#私有研究资料库)。
 
+## 研究计划与证据
+
+1. 按[离线验证](docs/studies.md#离线验证)检查 Web 可执行文件、单文件发布工具和匹配的 Finance。整包的阅读工具位于 `web/scripts/research_library.py`，用同包 `runtime/venv/bin/python -I -B` 启动。私人阅读根和临时导出必须在静态根、候选与仓库之外。
+2. 管理员从 `/research-library` 核对同版卡片和原表，再从 `/strategies?library=studies` 预览、确认。未配置、撤权、资料变更或刷新失败时停止新建，核对私有许可，重新发布并回读，禁止用改卡摘要或重命名文件的方式绕过。真实输入还要按 [Finance 流程](https://github.com/viramoon/finance/blob/main/docs/study-evidence.md)审核数据投影、工作包、独立角色授权与切分。
+3. 如登记或控制出现 409、502、504 或连接中断，先回读 `GET /api/v1/research/plans`。按计划摘要、版本、动作和原先的修订定位。未经确认不得自动重发。读取副本不可用时仍可暂停、降低预算和取消。撤权还要停止相应的研究任务和数据发布，核验控制已送达。缺少 Finance 服务时仅恢复相同版本并核实账本，离线节点不会立即停止。
+4. `blocked/no_score` 按[缺口说明](docs/studies.md#结果与退化)复查可见时点、来源、重叠和分区。无有效留出结果不得标记已完成。旧报告留在原评价角色私有目录，Web 不读取该目录。停机回退先核对未完成修订、控制传播和独立揭示历史，不让旧网关向新协议收件箱写入。没有新增 SQL 迁移。
+
 ## 构建、迁移与启动
 
 从 fertile 仓库根目录，以持有数据目录的普通用户启动 PostgreSQL。首次在独立开发实例上创建 web 数据库。托管环境沿用运维提供的数据库和 DATABASE_URL。

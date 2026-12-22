@@ -620,14 +620,44 @@ def source_items(spec, data, derived):
         yield group, item, fields, cells
 
 
-TEMPLATES = {"prediction-audit-v1", "drawdown-audit-v1", "expiry-pricing-v1",
-             "intraday-direction-v1", "event-surprise-v1"}
+TEMPLATES = {
+    "prediction-audit-v1": ("prediction",),
+    "drawdown-audit-v1": ("drawdown",),
+    "expiry-pricing-v1": ("expiry",),
+    "intraday-direction-v1": ("intraday",),
+    "event-surprise-v1": ("macro", "earnings"),
+    "decision-window-v1": ("macro",),
+    "news-window-v1": ("news",),
+}
+BASELINES = {"matched-direction-v1": None, "equal-width-v1": "prediction",
+             "matched-probability-v1": "drawdown"}
 CARD_TEXT = ("hypothesis", "formula", "baseline", "calendar", "cutoffs", "freeze_rule")
+
+
+def study_scope(card):
+    """An explicit mapping by the curator. Never interpret narrative fields as instructions."""
+    scope = card["study_scope"]
+    keys(scope, ("category", "verification", "visibility", "source_id", "instrument",
+                 "window_ns", "latency_ns", "timezone", "baseline", "train", "validation"))
+    category = scope["category"]
+    require(category in TEMPLATES[card["template"]])
+    require(scope["verification"] == "verified" and scope["timezone"] == "UTC")
+    require(scope["visibility"] in ("public", "recorded"))
+    require(re.fullmatch(r"[a-z0-9][a-z0-9_.-]{0,63}", scope["source_id"]))
+    require(re.fullmatch(r"[A-Z][A-Z0-9.-]{0,23}", scope["instrument"]))
+    require(BASELINES[scope["baseline"]] in (None, category))
+    require(card["baseline"] not in BASELINES or card["baseline"] == scope["baseline"])
+    day = 86_400_000_000_000
+    width = ns(scope["window_ns"])
+    require(width <= 366 * day and (category != "intraday" or width == 1_800_000_000_000))
+    require(scope["latency_ns"] == "0" or ns(scope["latency_ns"]) <= day)
+    number(scope["train"], 5, 12_000)
+    number(scope["validation"], 3, 12_000)
 
 
 def card_record(card, entries):
     keys(card, (*CARD_TEXT, "research_id", "version", "template", "as_of_ns", "status",
-                "counterexamples", "data_gaps", "documents", "tables", "cost_bps"))
+                "counterexamples", "data_gaps", "documents", "tables", "cost_bps"), ("study_scope",))
     require(re.fullmatch(r"[a-z][a-z0-9-]{0,47}", card["research_id"]))
     number(card["version"], 1, 1_000_000)
     require(card["template"] in TEMPLATES)
@@ -636,6 +666,8 @@ def card_record(card, entries):
     require(Decimal(card["cost_bps"]) <= 1000)
     for name in CARD_TEXT:
         clean(card[name], 2048)
+    if "study_scope" in card:
+        study_scope(card)
     for name in ("counterexamples", "data_gaps"):
         values = card[name]
         require(isinstance(values, list) and len(values) <= 48)
@@ -845,7 +877,8 @@ def read_catalog(path):
     encoded = read(path)
     data = decode(encoded)
     require(encoded == canonical(data))
-    keys(data, (*empty_catalog(), "index_sha256", "snapshot_sha256", "valid_until"), ("selected",))
+    keys(data, (*empty_catalog(), "index_sha256", "snapshot_sha256", "valid_until"),
+         ("selected", "derivable"))
     checksum = data.pop("index_sha256")
     require(checksum == digest(data))
     checked_sha(data.pop("snapshot_sha256"))
@@ -861,6 +894,8 @@ def read_catalog(path):
     require(data["scopes"] and data["scopes"] == sorted(set(data["scopes"])))
     for scope in data["scopes"]:
         checked_sha(scope)
+    derived = data.get("derivable", [])
+    require(derived == sorted(set(derived)) and set(derived) <= set(data["scopes"]))
     require(data["cards"])
     for name, versions in data["cards"].items():
         require(re.fullmatch(r"[a-z][a-z0-9-]{0,47}", name) and versions)
@@ -1063,6 +1098,11 @@ def active_copy(destination, index, policy, action):
         current_index = history(destination) / "index.json"
         expected = sealed_catalog(index, active)
         if action in ("publish", "rollback"):
+            # Narrow the active grant even if the subsequent import fails.
+            # The previous snapshot may remain readable, never newly eligible.
+            if "derivable" in index:
+                index["derivable"] = [s for s in index["derivable"] if policy[1].get(s)]
+                expected = sealed_catalog(index, active)
             if read(current_index) != expected:
                 atomic(current_index, expected)
         else:
@@ -1075,6 +1115,7 @@ def active_copy(destination, index, policy, action):
         raise Problem("catalog_unavailable") from None
     if action == "verify":
         check(active["valid_until"] <= policy[0], "access_unavailable")
+        check(all(policy[1].get(s) for s in index.get("derivable", [])), "access_unavailable")
         check(expiry > dt.datetime.now(dt.timezone.utc), "access_expired")
     return active
 
@@ -1094,6 +1135,11 @@ def commit(destination, library, index, policy_file, policy, directory):
         index["versions"].append(target)
         index["files"][target] = hashlib.sha256(blob).hexdigest()
     index["scopes"] = sorted(set(index["scopes"]) | {s["scope"] for s in library["sources"]})
+    # Bind current derivative permissions to the sealed index and receipt,
+    # not to the immutable archive or the card's identity. Never inherit an
+    # earlier grant on rollback. Prose, guides and duplicate views are read-only.
+    index["derivable"] = sorted({s["scope"] for s in library["sources"]
+                                 if s["role"] == "data" and policy[1][s["scope"]]})
     index["current"] = target
     journal = sealed_catalog(index, library)
     check(len(journal) <= LIMIT, "limit_exceeded")

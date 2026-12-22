@@ -16,9 +16,11 @@ use finance_client::{
 use serde::Deserialize;
 use serde_json::{Value, json, value::RawValue};
 
+mod factors;
 mod library;
 pub(crate) use library::{__path_research_library, research_library};
 mod studies;
+mod study_scope;
 pub(crate) use studies::{STUDIES, STUDY_CONTROL, STUDY_PREVIEW, STUDY_TIMEOUT};
 
 pub(crate) const STRATEGIES: &str = "/api/v1/strategies";
@@ -356,6 +358,22 @@ async fn factors(
             }
         })
         .await
+        .and_then(|page| {
+            if page.schema_version == 1
+                && page.items.iter().all(|item| {
+                    query
+                        .factor_id
+                        .as_ref()
+                        .is_none_or(|id| id == &item.factor_id)
+                        && query.version.as_ref().is_none_or(|v| v == &item.version)
+                        && factors::valid_factor(item)
+                })
+            {
+                Ok(page)
+            } else {
+                Err(crate::finance::Fault::invalid_response())
+            }
+        })
         .map(Json)
         .into_response()
 }
@@ -394,6 +412,19 @@ async fn evaluations(
             }
         })
         .await
+        .and_then(|page| {
+            if page.schema_version == 1
+                && page.items.iter().all(|item| {
+                    item.factor_id == id
+                        && query.version.as_ref().is_none_or(|v| v == &item.version)
+                        && factors::valid_report(item)
+                })
+            {
+                Ok(page)
+            } else {
+                Err(crate::finance::Fault::invalid_response())
+            }
+        })
         .map(Json)
         .into_response()
 }
@@ -421,6 +452,18 @@ async fn evaluation(
             async move { factor_read_api::factor_evaluation(&cfg, id, evaluation_id, version).await }
         })
         .await
+        .and_then(|page| {
+            if page.schema_version == 1
+                && page.item.factor_id == id
+                && page.item.version == query.version
+                && page.item.evaluation_id == evaluation_id
+                && factors::valid_report(&page.item)
+            {
+                Ok(page)
+            } else {
+                Err(crate::finance::Fault::invalid_response())
+            }
+        })
         .map(Json)
         .into_response()
 }
@@ -496,6 +539,8 @@ pub(crate) fn register_openapi(spec: &mut Value, upstream: &Value) {
         "CompiledSleeve",
         "ConflictRules",
         "EvaluationPhase",
+        "EventFinding",
+        "EventGaps",
         "FactorDecimal",
         "FactorDetails",
         "FactorDistribution",

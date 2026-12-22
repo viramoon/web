@@ -1,6 +1,6 @@
 # 文档与知识放置规则
 
-[Fertile 总览](https://github.com/viramoon/fertile/blob/main/docs/agent-map.md) · [Web 模块与验证](agent-map.md) · [Finance 数学索引](https://github.com/viramoon/finance/blob/main/docs/math-index.md) · [研究资料导入](library.md)
+[Fertile 总览](https://github.com/viramoon/fertile/blob/main/docs/agent-map.md) · [Web 模块与验证](agent-map.md) · [Finance 数学索引](https://github.com/viramoon/finance/blob/main/docs/math-index.md) · [研究资料导入](library.md) · [从卡片到报告](studies.md)
 
 | 载体 | 保存什么 | 更新方式 |
 | --- | --- | --- |
@@ -40,6 +40,7 @@ fertile 以 git submodule 引入 finance、web、frontend；agent 是独立仓�
 - [API 与导出流程](api.md)
 - [日志、样本与 CI 防护](data-guard.md)
 - [技术栈决策](adr/ADR-0001-tech-stack.md)
+- [研究卡、事件证据与停止路径](adr/ADR-0005-study-evidence.md)
 - [研究资料来源、权限与版本](adr/ADR-0004-library-sources.md)
 - [研究计划的权限、回读与回退](adr/ADR-0003-research-inbox.md)
 - [模块索引](../src/README.md)

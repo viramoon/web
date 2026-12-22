@@ -1,6 +1,6 @@
 # 编码 agent 工作规范
 
-[Fertile 总览](https://github.com/viramoon/fertile/blob/main/docs/agent-map.md) · [Web 模块与验证](docs/agent-map.md) · [Finance 数学索引](https://github.com/viramoon/finance/blob/main/docs/math-index.md) · [研究资料导入](docs/library.md)
+[Fertile 总览](https://github.com/viramoon/fertile/blob/main/docs/agent-map.md) · [Web 模块与验证](docs/agent-map.md) · [Finance 数学索引](https://github.com/viramoon/finance/blob/main/docs/math-index.md) · [研究资料导入](docs/library.md) · [从卡片到报告](docs/studies.md)
 
 本规范从初始化 PR 起生效。开始工作先读本文件、关联 issue 的最新方案和本仓库文档；issue #1 的「方案 v2」优先于正文 v1。
 
@@ -28,6 +28,10 @@
 issue #1 只写中文文档和仓库组织结构，允许最小文档检查 CI；不写 Rust / Python / TypeScript / JavaScript 实现，不添加 Cargo.toml、package.json、pyproject 等构建配置。未来目录只放 README 说明，未定项写 `TBD` 并说明要填什么，不能把设计占位当成已运行的能力。
 
 提交前检查必需文件、非空内容、相对链接、YAML 格式、文档一致性和 `git diff --check`；PR 上的文档检查必须通过。详细知识放置规则见 [docs/README.md](docs/README.md)。
+
+## 研究资料和计划的改动
+
+先读[当前版本和授权边界](docs/adr/ADR-0005-study-evidence.md)。版本化声明必须原文传输。修改模板时同时检查单文件发布器、受控卡片、读回校验、生成客户端、浏览器导出与[两个实际进程的离线验证](docs/studies.md#离线验证)。Finance 先合入，再按完整 SHA 生成 Web 客户端。不要在网关读取研究机密钥、私有报告或原始交易数据。只用合成输入验证，禁止将私有材料、链接或运行日志入仓。
 
 ## web 专属规则
 

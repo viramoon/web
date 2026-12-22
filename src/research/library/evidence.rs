@@ -1,5 +1,7 @@
 //! Validate the private v2 catalog without consulting remote services or executing source material.
 use super::*;
+use crate::research::study_scope::{self, StudyScope};
+use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{collections::HashMap, io::ErrorKind, os::unix::fs::MetadataExt, path::Path};
 
@@ -86,6 +88,8 @@ struct Catalog {
     snapshot_sha256: String,
     valid_until: DateTime<Utc>,
     files: HashMap<String, String>,
+    #[serde(default)]
+    derivable: Vec<String>,
 }
 
 fn checked_bytes(path: &Path, checksum: &str) -> Option<Vec<u8>> {
@@ -95,13 +99,13 @@ fn checked_bytes(path: &Path, checksum: &str) -> Option<Vec<u8>> {
 
 /// A stale warning is never authority to read. The publisher removes the
 /// positive receipt before processing any policy change, even a failed one.
-pub(super) fn read_publication(path: &Path) -> Option<ResearchLibrary> {
+pub(super) fn read_publication(path: &Path) -> Option<(ResearchLibrary, Vec<String>)> {
     let root = path.with_added_extension("versions");
     let receipt = path.with_added_extension("readable");
     if absent(&root) && absent(&receipt) {
         let (bytes, _) = read_snapshot_bytes(path, LIMIT)?;
         let legacy: ResearchLibrary = serde_json::from_slice(&bytes).ok()?;
-        return (legacy.version == 1).then_some(legacy);
+        return (legacy.version == 1).then_some((legacy, Vec::new()));
     }
     if !absent(&root.join("withdrawal.json")) || !absent(&root.join("next.json")) {
         return None;
@@ -123,6 +127,9 @@ pub(super) fn read_publication(path: &Path) -> Option<ResearchLibrary> {
         || index.snapshot_sha256 != record.snapshot_sha256
         || index.valid_until != record.valid_until
         || index.files.get(&index.current)? != &record.archive_sha256
+        || index.derivable.len() > 100
+        || !index.derivable.windows(2).all(|v| v[0] < v[1])
+        || !index.derivable.iter().all(|scope| sha256(scope))
     {
         return None;
     }
@@ -132,7 +139,8 @@ pub(super) fn read_publication(path: &Path) -> Option<ResearchLibrary> {
     )?;
     let library: ResearchLibrary =
         serde_json::from_slice(&checked_bytes(path, &record.snapshot_sha256)?).ok()?;
-    (library.version == 2 && library.valid_until == Some(record.valid_until)).then_some(library)
+    (library.version == 2 && library.valid_until == Some(record.valid_until))
+        .then_some((library, index.derivable))
 }
 
 #[derive(Serialize, Deserialize, ToSchema)]
@@ -198,6 +206,11 @@ pub(super) struct LibraryCard {
     calendar: String,
     cutoffs: String,
     freeze_rule: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    study_scope: Option<StudyScope>,
+    // Computed on read. A file cannot grant itself study access.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    study_ready: Option<bool>,
     card_digest: String,
 }
 
@@ -313,14 +326,12 @@ impl LibraryCard {
                 .bytes()
                 .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
             || !(1..=1_000_000).contains(&self.version)
-            || !matches!(
-                self.template.as_str(),
-                "prediction-audit-v1"
-                    | "drawdown-audit-v1"
-                    | "expiry-pricing-v1"
-                    | "intraday-direction-v1"
-                    | "event-surprise-v1"
-            )
+            || !study_scope::template(&self.template)
+            || self.study_ready.is_some()
+            || self
+                .study_scope
+                .as_ref()
+                .is_some_and(|s| !s.approved(&self.template, &self.baseline))
             || !matches!(
                 self.status.as_str(),
                 "historical" | "awaiting_data" | "refuted"
@@ -366,6 +377,78 @@ impl LibraryCard {
 }
 
 impl ResearchLibrary {
+    /// Only data tables are derivative inputs. A guide, duplicate view or
+    /// prose document can support a hypothesis but cannot stand in for data.
+    pub(super) fn bind_permissions(&mut self, derivable: &[String]) {
+        let (Some(cards), Some(sources)) = (&mut self.cards, &self.sources) else {
+            return;
+        };
+        let data: HashMap<_, _> = sources
+            .iter()
+            .filter(|s| matches!(s.role, SourceRole::Data))
+            .map(|s| {
+                (
+                    &s.entry_id,
+                    derivable.binary_search(&s.scope).is_ok()
+                        && self.tables.iter().any(|t| {
+                            t.id == s.entry_id
+                                && t.rows.iter().any(|row| {
+                                    row.iter().zip(&s.columns).any(|(value, column)| {
+                                        !value.trim().is_empty() && !column.missing.contains(value)
+                                    })
+                                })
+                        }),
+                )
+            })
+            .collect();
+        for card in cards {
+            if card.study_scope.is_some() {
+                let mut inputs = card.tables.iter().filter_map(|id| data.get(id)).peekable();
+                card.study_ready = Some(
+                    self.stale_reason.is_none()
+                        && card.status == "historical"
+                        && card.data_gaps.is_empty()
+                        && inputs.peek().is_some()
+                        && inputs.all(|allowed| *allowed),
+                );
+            }
+        }
+    }
+
+    pub(in crate::research) fn permits(&self, doc: &Value) -> bool {
+        if self.stale_reason.is_some() {
+            return false;
+        }
+        let Some(card) = self
+            .cards
+            .as_ref()
+            .and_then(|cards| cards.iter().find(|c| doc["research_id"] == c.research_id))
+        else {
+            return false;
+        };
+        card.version == doc["version"]
+            && doc["card_digest"] == card.card_digest
+            && doc["template"] == card.template
+            && doc["as_of_ns"] == card.as_of_ns
+            && doc["cost_bps"] == card.cost_bps
+            && doc["baseline"]
+                .as_str()
+                .is_some_and(|b| study_scope::baseline_matches(&card.baseline, b))
+            && card
+                .study_scope
+                .as_ref()
+                .is_none_or(|scope| StudyScope::from_request(doc).as_ref() == Some(scope))
+            && (doc["snapshot"] == "synthetic"
+                || (card.study_ready == Some(true)
+                    && doc["snapshot"]
+                        .as_str()
+                        .is_some_and(|v| v.bytes().any(|b| b != b'0'))
+                    && doc["expires_at"].as_i64().is_some_and(|expiry| {
+                        self.valid_until
+                            .is_some_and(|until| expiry <= until.timestamp())
+                    })))
+    }
+
     pub(super) fn valid_evidence(&self) -> bool {
         if self.version == 1 {
             return self.sources.is_none() && self.cards.is_none() && self.valid_until.is_none();

@@ -2,6 +2,8 @@
 
 实际入口、模块状态、生成物和验证命令见 [Web 模块地图](../docs/agent-map.md)。[受控研究资料](../docs/library.md)由独立导入工具发布，[library.rs](research/library.rs)读取，[evidence.rs](research/library/evidence.rs)复核版本、来源与权限。
 
+[studies.rs](research/studies.rs) 转发研究声明并按动作修订核对回执，[study_scope.rs](research/study_scope.rs) 核对资料映射和时点，[factors.rs](research/factors.rs) 校验独立因子目录的许可、审核顺序和受审日线报告引用。见[联动与恢复](../docs/studies.md)。
+
 入口 main.rs 装配配置、连接池、信号处理及 HTTP 服务，lib.rs 定义路由和健康响应，spa.rs 处理静态托管。按资源组织 [routes](routes/README.md)，使用 [domain](domain/README.md) 表达精确业务类型；[blog](blog/README.md)、[auth](auth/README.md)、[idempotency](idempotency/README.md) 隔离职责。
 
 [finance_client](finance_client/README.md) 从 finance OpenAPI 生成；[static](static/README.md) 托管 frontend 产物；[openapi](openapi/README.md) 汇总导出。启动组装见 [startup](startup/README.md)，请求日志见 [telemetry](telemetry/README.md)，不在 handler 混入配置和连接池初始化。请求流与依赖方向见 [架构](../docs/architecture.md)。

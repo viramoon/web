@@ -42,7 +42,8 @@
 | 需配置 · `research.rs::{validate,register,validate_paper,register_paper}` | 策略和 Paper 页面由管理员发送受限 JSON/YAML 文档。上游编译、登记和按版本读取。单独的 Paper 策略不授予账户执行权限 | 先用合成文档验证，按错误位置修改。登记超时核对版本与内容摘要 | `research` |
 | 需配置 · `research.rs::{factors,evaluations,evaluation}` | 因子页 `/factors?view=screener` 经 `GET /factors` 及评估接口读 Finance 许可快照。公式、时点、显著性、审批归上游 | 缺分区或未发布则查上游状态和证据。事件报告不生成伪截面指标 | `factor` |
 | 需配置 · `backtests.rs::{submit,by_key,datasets,list,detail}`、`backtests/` | 回测与复盘读取 Finance 作业和 `backtest-review/v1`。原有可公开作业按可见性读取，策略包及按键查询限管理员。`POST /backtests` 带幂等键 | 超时先按原键查作业。复盘不可用查数据范围、可见性及旧作业字段 | `backtest` |
-| 计划中 · 新模板跨仓接续 | 研究卡可按研究 ID、来源条目与摘要定位。卡中的意图与上游可执行模板分别演进，须以已锁定接口为准 | 无对应模板时保留阅读，不能自动启动计算。见[计划接口](api.md#研究计划) | `research` |
+| 需配置 · `research/study_scope.rs`、`research/library/evidence.rs::{bind_permissions,permits}` | [七种模板](studies.md)按代号、卡版本、摘要、截止纳秒和费用定位。真实入口还需当前映射和逐表派生权。发布工具在密封索引内维护 `derivable` | 403 核对卡、授权、快照和版本，503 核对发布与读取凭据。无卡仍可查独立计划、暂停和撤回 | `studies::evidence` |
+| 可用 · `research/studies.rs::safe_entry`、`research/studies/events.rs`、`research/factors.rs` | 生成客户端读取同修订摘要。分开日线、配对事件与无评分诊断。已出版的日线报告按 `study:<摘要>` 关联因子审核史 | 502 核对上游版本、许可、流水和计数。无评分时按阶段补证，不能推断审核或晋级 | `factor_evidence`、`studies` |
 
 ~~~mermaid
 sequenceDiagram
@@ -59,12 +60,14 @@ sequenceDiagram
     F-->>W: 返回预览
     W-->>B: 展示差异
     B->>W: 确认指定修订
+    W->>W: 重新核对当前阅读凭据、原表许可和映射
     W->>F: 单次提交
     F->>R: 由研究交换层提供获准输入
     R-->>F: 实验、报告与缺口
     B->>W: 回读计划和已发布因子
     W->>F: 读取当前版本与证据
-    F-->>W: 返回报告或明确不可用
+    F-->>W: 返回同修订摘要、报告引用或明确不可用
+    W-->>B: 按版本与摘要回链或标明资料失效
 ~~~
 
 宏观入库、历史校订、双机分发、审核晋级和 Paper 回放由上游提供。Web 没有直连研究机、写行情分区、生成审批或向券商下单的接口。端到端部署与回退时序见[总仓地图](https://github.com/viramoon/fertile/blob/main/docs/agent-map.md)。
@@ -84,6 +87,6 @@ sequenceDiagram
 * 上游固定在 [finance.commit](../openapi/finance.commit)。`scripts/gen-finance-client.sh` 根据 OpenAPI 和锁定工具生成 [crates/finance-client](../crates/finance-client/Cargo.toml)。`bash scripts/gen-finance-client.sh --check` 与 `tests/finance_client_wire.rs` 分别检查再生成和线上格式。流 schema 和合成帧在 `openapi/`。禁止直接修改生成物。
 * `lib.rs::openapi` 和 `main.rs::browser_contract` 生成浏览器契约。`cargo run --locked -q -- export-openapi | cmp - openapi/web.openapi.json` 必须一致。Frontend 只从已合入的 Web SHA 再生成客户端。总仓锁定发布版本和组件提交。`build.rs` 负责构建标识，子仓不单独打发布标签。
 * `src/{routes,startup,domain,idempotency,static,openapi,finance_client}/` 等 README 是职责索引。实际装配以 `lib.rs`、`main.rs` 与模块源码为准。三方依赖由 `Cargo.lock` 和生成器版本维护，不在 Web 复制交易引擎或修改外部 vendor。
-* 先在隔离 PostgreSQL 执行 `cargo sqlx migrate run` 和 `cargo sqlx prepare --check -- --all-targets`。再按 [service.yml](../.github/workflows/service.yml) 检查格式、Clippy 和全套锁定测试。`tests/api/{core_http,finance_resilience,finance_writes}.py` 用构建出的 `WEB_BIN` 测真实本机进程、故障及写入回查。`tests/quality_publish.rs`、`tests/telemetry_cli.rs` 检查 CLI 和日志。
+* 先在隔离 PostgreSQL 执行 `cargo sqlx migrate run` 和 `cargo sqlx prepare --check -- --all-targets`。再按 [service.yml](../.github/workflows/service.yml) 检查格式、Clippy 和全套锁定测试。`tests/api/{core_http,finance_resilience,finance_writes}.py` 用构建出的 `WEB_BIN` 测真实本机进程、故障及写入回查。[study_evidence.py](../tests/api/study_evidence.py) 验证单文件发布、登录失效、撤权和双进程联调。`tests/quality_publish.rs`、`tests/telemetry_cli.rs` 检查 CLI 和日志。
 * `python3 -B -m unittest discover -s tests -p 'test_*.py'` 覆盖资料、守护、文档与防护。`scripts/install-data-guard-hooks.sh`、`scripts/data_guard.py` 和 `scripts/ci-data-guard.sh` 保护提交与 CI。按[数据防护](data-guard.md) 修复输入，不关闭检查。
 * 安装、备份、升级与回退由 [Fertile deploy](https://github.com/viramoon/fertile/tree/main/deploy) 接管。切换前保全一致快照，核对构建、路径、权限、迁移与静态入口。切换后检查就绪、版本、授权和只读回查。需还原数据库时遵循[迁移回退](../RUNBOOK.md#含新增迁移的发布回退)。

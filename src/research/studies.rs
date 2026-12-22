@@ -1,5 +1,7 @@
 //! Private transport for the research inbox. Finance owns plan compilation.
 //! Never forward opaque upstream errors, local credentials or arbitrary metadata.
+mod events;
+
 use super::*;
 use crate::finance::Fault;
 use axum::extract::DefaultBodyLimit;
@@ -96,7 +98,7 @@ fn failed(fault: Fault, write: bool, control: bool) -> Response {
     }
 }
 
-fn hex(value: &str, size: usize) -> bool {
+pub(super) fn hex(value: &str, size: usize) -> bool {
     value.len() == size
         && value
             .bytes()
@@ -112,37 +114,67 @@ fn action(name: &str, value: u32) -> bool {
     }
 }
 
-// Compare only after Finance has checked the original text, including duplicate
-// keys. This comparison cannot turn a rejected document into an accepted one.
+// The outer document remains byte-for-byte unchanged. For permission checks
+// and comparisons, reject duplicate names (including escaped variants) before
+// looking up schema, snapshot or any identity. No legal value is a nested map.
+struct Fields(BTreeMap<String, Value>);
+
+impl<'de> Deserialize<'de> for Fields {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct Unique;
+        impl<'de> serde::de::Visitor<'de> for Unique {
+            type Value = Fields;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a study declaration")
+            }
+
+            fn visit_map<M: serde::de::MapAccess<'de>>(
+                self,
+                mut map: M,
+            ) -> Result<Fields, M::Error> {
+                let mut fields = BTreeMap::new();
+                while let Some((key, value)) = map.next_entry()? {
+                    if fields.insert(key, value).is_some() {
+                        return Err(serde::de::Error::custom("duplicate study field"));
+                    }
+                }
+                Ok(Fields(fields))
+            }
+        }
+        d.deserialize_map(Unique)
+    }
+}
+
 fn matches_request(doc: &models::StudyDocument, plan: &models::StudyPreview) -> bool {
-    serde_json::from_str::<BTreeMap<String, Value>>(&doc.content)
+    serde_json::from_str::<Fields>(&doc.content)
         .ok()
-        .and_then(|fields| serde_json::to_string(&fields).ok())
+        .and_then(|fields| serde_json::to_string(&fields.0).ok())
         .is_some_and(|canonical| canonical == plan.canonical)
 }
 
-// Only check the generated response boundary. User document bytes travel to
-// the one compiler unchanged. The opaque JSON text returned from Finance must
-// not become an unbounded carrier for arbitrary server fields.
 fn safe_preview(preview: &models::StudyPreview) -> bool {
     let raw = &preview.canonical;
-    let id = &preview.research_id;
-    if raw.len() > LIMIT
-        || format!("{:x}", Sha256::digest(raw.as_bytes())) != preview.digest
-        || !(1..=48).contains(&id.len())
-        || !id.as_bytes()[0].is_ascii_lowercase()
-        || !id
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
-        || !(2..=17).contains(&preview.max_attempts)
-        || !(1..=12).contains(&preview.rounds)
-    {
+    if raw.len() > LIMIT || format!("{:x}", Sha256::digest(raw.as_bytes())) != preview.digest {
         return false;
     }
     let Ok(doc @ Value::Object(_)) = serde_json::from_str::<Value>(raw) else {
         return false;
     };
-    let Some(fields) = doc.as_object() else {
+    if !safe_declaration(&doc) {
+        return false;
+    }
+    let trials = doc["trials"].as_u64().unwrap();
+    doc["research_id"] == preview.research_id
+        && doc["version"] == preview.version
+        && u64::from(preview.rounds) == trials.div_ceil(doc["batch_size"].as_u64().unwrap())
+        && u64::from(preview.max_attempts) == trials + 1 + doc["retries"].as_u64().unwrap()
+        && serde_json::to_string(&doc.as_object().unwrap().iter().collect::<BTreeMap<_, _>>())
+            .is_ok_and(|s| s == *raw)
+}
+
+fn safe_declaration(doc: &Value) -> bool {
+    let (Some(fields), Some(id)) = (doc.as_object(), doc["research_id"].as_str()) else {
         return false;
     };
     let (Some(train), Some(validation), Some(trials), Some(size), Some(retries)) = (
@@ -154,8 +186,23 @@ fn safe_preview(preview: &models::StudyPreview) -> bool {
     ) else {
         return false;
     };
-    fields.len() == 19
-        && (1..=1_000_000).contains(&preview.version)
+    let version_ok = match (doc["schema"].as_str(), fields.len()) {
+        (Some("research.v2"), 19) => doc["template"] == "daily-ridge-v1",
+        (Some("research.v3"), 30) => {
+            doc["card_digest"].as_str().is_some_and(|s| hex(s, 64))
+                && study_scope::valid_request(doc)
+        }
+        _ => false,
+    };
+    version_ok
+        && (1..=48).contains(&id.len())
+        && id.as_bytes()[0].is_ascii_lowercase()
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        && doc["version"]
+            .as_u64()
+            .is_some_and(|v| (1..=1_000_000).contains(&v))
         && (5..=12_000).contains(&train)
         && (3..=12_000).contains(&validation)
         && (doc["snapshot"] != "synthetic" || train + validation <= 117)
@@ -167,14 +214,6 @@ fn safe_preview(preview: &models::StudyPreview) -> bool {
         && (1..=12).contains(&trials)
         && (1..=trials).contains(&size)
         && retries <= 4
-        && u64::from(preview.rounds) == trials.div_ceil(size)
-        && u64::from(preview.max_attempts) == trials + 1 + retries
-        && serde_json::to_string(&fields.iter().collect::<BTreeMap<_, _>>())
-            .is_ok_and(|s| s == *raw)
-        && doc["schema"] == "research.v2"
-        && doc["template"] == "daily-ridge-v1"
-        && doc["research_id"] == *id
-        && doc["version"] == preview.version
         && doc["snapshot"]
             .as_str()
             .is_some_and(|s| s == "synthetic" || hex(s, 64))
@@ -219,6 +258,8 @@ fn cost(text: &str) -> bool {
 // position of the first nonzero digit with the decimal point after applying
 // the exponent. Do not round away a violation at the last significant digit.
 struct Bounds {
+    digits: String,
+    width: i32,
     sign: i8,
     within_unit: bool,
 }
@@ -250,12 +291,16 @@ fn bounds(text: &str) -> Option<Bounds> {
     let significant = all.trim_start_matches('0');
     if significant.is_empty() {
         return Some(Bounds {
+            digits: String::new(),
+            width: 0,
             sign: 0,
             within_unit: true,
         });
     }
     let width = whole.len() as i32 + shift - (all.len() - significant.len()) as i32;
     Some(Bounds {
+        digits: significant.trim_end_matches('0').to_owned(),
+        width,
         sign: if text.starts_with('-') { -1 } else { 1 },
         within_unit: width < 1 || (width == 1 && significant.trim_end_matches('0') == "1"),
     })
@@ -308,7 +353,44 @@ fn matches_journal(entry: &models::StudyEntry, doc: &Value) -> bool {
         && entry.attempt_limit == limit
 }
 
-fn safe_entry(entry: &models::StudyEntry) -> bool {
+// The producer rebuilds attempts before cancellation, but stops before
+// selecting candidates or reporting any result. A pause happens later and
+// may retain a reverified report, a no-score diagnosis or an expired study.
+fn matches_control(entry: &models::StudyEntry, p: &models::StudyProgress) -> bool {
+    let pair = (p.status.as_str(), p.reason.as_str());
+    match entry.state.as_str() {
+        "cancelled" => {
+            p.accepted.is_empty()
+                && p.pending.is_empty()
+                && p.duplicates == 0
+                && match pair {
+                    ("cancelled", "cancelled") | ("blocked", "permission") => p.conflicts == 0,
+                    ("review", "conflict") => true,
+                    _ => false,
+                }
+        }
+        "paused" => matches!(
+            pair,
+            ("paused", "paused")
+                | ("complete", "none")
+                | ("expired", "expired")
+                | ("blocked", "no_score" | "permission")
+                | ("review", "conflict" | "divergence" | "unverified")
+        ),
+        // Lowering the ceiling to zero stops new work without revoking
+        // previously verified reports, exclusion counts or diagnostics.
+        "active" => {
+            (entry.attempt_limit != 0 || !matches!(pair.0, "queued" | "running"))
+                && !matches!(
+                    pair,
+                    ("cancelled" | "paused", _) | (_, "cancelled" | "paused")
+                )
+        }
+        _ => false,
+    }
+}
+
+fn safe_entry(entry: &mut models::StudyEntry) -> bool {
     let Ok(doc) = serde_json::from_str::<Value>(&entry.plan.canonical) else {
         return false;
     };
@@ -318,15 +400,25 @@ fn safe_entry(entry: &models::StudyEntry) -> bool {
     let Some(p) = entry.progress.as_ref().and_then(|v| v.as_deref()) else {
         return true;
     };
+    let valid = safe_progress(p, &doc, entry.revision);
+    // A contradictory projection must neither override a verified stop nor
+    // hide the journal, the current revision or the rest of the inbox.
+    if !matches_control(entry, p) || (entry.state == "cancelled" && !valid) {
+        entry.progress = None;
+        return true;
+    }
+    valid
+}
+
+fn safe_progress(p: &models::StudyProgress, doc: &Value, revision: u32) -> bool {
     let mut unique = BTreeSet::new();
-    let finding = p.finding.as_ref().and_then(|v| v.as_deref());
     let complete = p.status == "complete";
     let synthetic = doc["snapshot"] == "synthetic";
     let trials = doc["trials"].as_u64().unwrap_or(0);
     let Some(lags) = doc["lookbacks"].as_array() else {
         return false;
     };
-    p.revision == entry.revision
+    p.revision == revision
         && (1..=chrono::Utc::now().timestamp() + 60).contains(&p.synced_at)
         && p.accepted.len() + p.pending.len() <= lags.len()
         && p.accepted.len() as u64 <= trials
@@ -395,6 +487,7 @@ fn safe_entry(entry: &models::StudyEntry) -> bool {
             p.resource_trend.as_str(),
             "rising" | "stable" | "falling" | "unknown"
         )
+        && events::valid_summary(p, doc, lags, trials)
         && if complete {
             hex(&p.report, 64)
                 && p.reason == "none"
@@ -403,39 +496,85 @@ fn safe_entry(entry: &models::StudyEntry) -> bool {
                 && p.accepted.len() as u64 == trials
                 && ((synthetic && p.verdict == "simulation")
                     || (!synthetic && matches!(p.verdict.as_str(), "inconclusive" | "rejected")))
-                && finding.is_some_and(|f| {
-                    p.accepted.contains(&f.chosen_lag)
-                        && (1..=trials).contains(&u64::from(f.tied))
-                        && f.at_boundary
-                            == (lags.first().is_some_and(|v| v == f.chosen_lag)
-                                || lags.last().is_some_and(|v| v == f.chosen_lag))
-                        && valid_metrics(f)
-                })
         } else {
-            p.verdict == "unknown" && p.report.is_empty() && finding.is_none()
+            p.verdict == "unknown" && p.report.is_empty()
         }
 }
 
-async fn index(State(s): State<AppState>) -> Response {
-    match s
+async fn read_index(s: &AppState) -> Result<models::StudyIndex, Response> {
+    let mut items = s
         .finance
         .read(|cfg| async move { upstream::list_studies(&cfg).await })
         .await
+        .map_err(|fault| failed(fault, false, false))?;
+    let mut keys = BTreeSet::new();
+    if items.items.len() > 64
+        || !items
+            .items
+            .iter_mut()
+            .all(|e| safe_entry(e) && keys.insert((&e.plan.research_id, e.plan.version)))
     {
-        Ok(items)
-            if items.items.len() <= 64 && {
-                let mut keys = BTreeSet::new();
-                items
-                    .items
-                    .iter()
-                    .all(|e| safe_entry(e) && keys.insert((&e.plan.research_id, e.plan.version)))
-            } =>
-        {
-            Json(items).into_response()
-        }
-        Ok(_) => Fault::invalid_response().into_response(),
-        Err(fault) => failed(fault, false, false),
+        return Err(Fault::invalid_response().into_response());
     }
+    Ok(items)
+}
+
+async fn index(State(s): State<AppState>) -> Response {
+    read_index(&s).await.map(Json).into_response()
+}
+
+// Never acquire a library lock to list, pause, cut a budget or cancel.
+// Re-read the current grant on each new submission, even after a preview.
+async fn authorize(
+    s: &AppState,
+    raw: &str,
+    preview: bool,
+) -> Result<Option<std::fs::File>, Response> {
+    let doc = match serde_json::from_str::<Fields>(raw) {
+        Ok(fields) => Value::Object(fields.0.into_iter().collect()),
+        // Preview is side-effect free. Send malformed text unchanged to the
+        // compiler, but never accept a successful response to ambiguous input.
+        Err(_) if preview => return Ok(None),
+        Err(_) => return Err(invalid()),
+    };
+    if doc["schema"] != "research.v3" {
+        return if preview || safe_declaration(&doc) {
+            Ok(None)
+        } else {
+            Err(invalid())
+        };
+    }
+    if !safe_declaration(&doc)
+        || doc["expires_at"]
+            .as_i64()
+            .is_none_or(|v| v <= chrono::Utc::now().timestamp())
+    {
+        return Err(invalid());
+    }
+    let (lock, library) = library::read_locked(s).await?;
+    if !library.permits(&doc) {
+        return Err(api_error(
+            StatusCode::FORBIDDEN,
+            "study_not_permitted",
+            "Verify the current research card and data permissions",
+        ));
+    }
+    Ok(Some(lock))
+}
+
+async fn authorize_control(s: &AppState, c: &Control) -> Result<Option<std::fs::File>, Response> {
+    if !matches!(c.action.as_str(), "resume" | "priority") {
+        return Ok(None);
+    }
+    let index = read_index(s).await?;
+    let Some(item) = index.items.iter().find(|e| e.plan.digest == c.digest) else {
+        return Err(api_error(
+            StatusCode::NOT_FOUND,
+            "study_missing",
+            "Study unavailable. Read the current index",
+        ));
+    };
+    authorize(s, &item.plan.canonical, false).await
 }
 
 fn request(body: Body) -> Result<models::StudyDocument, StatusCode> {
@@ -451,6 +590,10 @@ async fn preview(State(s): State<AppState>, body: Body) -> Response {
         Ok(v) => v,
         Err(status) => return rejected(status),
     };
+    let _lock = match authorize(&s, &input.content, true).await {
+        Ok(lock) => lock,
+        Err(response) => return response,
+    };
     match s
         .finance
         .post_once(|cfg| {
@@ -465,10 +608,20 @@ async fn preview(State(s): State<AppState>, body: Body) -> Response {
     }
 }
 
+fn checked_entry(mut entry: models::StudyEntry) -> Result<models::StudyEntry, Fault> {
+    safe_entry(&mut entry)
+        .then_some(entry)
+        .ok_or_else(Fault::invalid_response)
+}
+
 async fn register(State(s): State<AppState>, body: Body) -> Response {
     let input = match request(body) {
         Ok(v) => v,
         Err(status) => return rejected(status),
+    };
+    let _lock = match authorize(&s, &input.content, false).await {
+        Ok(lock) => lock,
+        Err(response) => return response,
     };
     match s
         .finance
@@ -477,8 +630,9 @@ async fn register(State(s): State<AppState>, body: Body) -> Response {
             async move { upstream::register_study(&cfg, input).await }
         })
         .await
+        .and_then(checked_entry)
     {
-        Ok(v) if safe_entry(&v) && matches_request(&input, &v.plan) => Json(v).into_response(),
+        Ok(v) if matches_request(&input, &v.plan) => Json(v).into_response(),
         Ok(_) => Fault::invalid_response().into_response(),
         Err(fault) => failed(fault, true, false),
     }
@@ -492,6 +646,10 @@ async fn control(State(s): State<AppState>, body: Body) -> Response {
     if !hex(&c.digest, 64) || c.expected_revision >= 128 || !action(&c.action, c.value) {
         return invalid();
     }
+    let _lock = match authorize_control(&s, &c).await {
+        Ok(lock) => lock,
+        Err(response) => return response,
+    };
     let input = models::StudyControl::new(c.action, c.digest, c.expected_revision, c.value);
     match s
         .finance
@@ -500,10 +658,10 @@ async fn control(State(s): State<AppState>, body: Body) -> Response {
             async move { upstream::control_study(&cfg, input).await }
         })
         .await
+        .and_then(checked_entry)
     {
         Ok(v)
-            if safe_entry(&v)
-                && v.plan.digest == input.digest
+            if v.plan.digest == input.digest
                 && v.actions
                     .get(input.expected_revision as usize)
                     .is_some_and(|a| a.action == input.action && a.value == input.value) =>

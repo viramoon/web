@@ -140,9 +140,11 @@ finance 返回 `state: unavailable` 和原因时，旧作业、尚无成功结�
 
 [版本化来源规范](library.md)提供独立工具、合成样例、回滚和撤权步骤。v1 的兼容导入保留如下。
 
+可选的 `LibraryCard.study_scope` 按[受控映射](studies.md#为真实数据确认映射)绑定匿名来源、标的、可见性、窗口、比较基准和日期切分。费用另由卡片的 `cost_bps` 绑定。带映射的卡在 HTTP 响应中另有 `study_ready`，标记当前发布的资料与原表派生条件是否满足真实声明的前置要求。缺省或为假时禁用真实请求，独立计算授权仍由 Finance 复核。未绑定的文字说明继续只读。
+
 使用[离线导入说明](../RUNBOOK.md#私有研究资料库)生成快照。文件总量上限为 6 MiB，单表最多 48 列、20,000 条记录，全库最多 240,000 个数据单元格。入口不连接外部文档服务，不接收文件名、网址或凭据。
 
-下表路径使用 `/api/v1` 前缀。所有请求使用 W1 管理员身份，响应带 `Cache-Control: no-store`。会话 POST 需要同源 Origin 和 CSRF token，脚本可使用 Bearer。POST 共用 W1 写入限额，每个请求向 finance 发送一次。正文由 web 直接转发给 finance 编译或注册。
+下表路径使用 `/api/v1` 前缀。所有请求使用 W1 管理员身份，响应带 `Cache-Control: no-store`。会话 POST 需要同源 Origin 和 CSRF token，脚本可使用 Bearer。POST 共用 W1 写入限额，写操作至多向 finance 发送一次。研究声明先核对当前权限和约束，再按原文交给 finance 编译或注册。
 
 | 方法与路径 | 请求及响应 |
 | --- | --- |
@@ -158,7 +160,7 @@ finance 返回 `state: unavailable` 和原因时，旧作业、尚无成功结�
 
 `BundleSubmission` 以 `strategy: "StrategyBundle"` 标识。用 `source: {kind: "inline", format, content}` 发送本次文件，或用 `source: {kind: "registered", id, version}` 选择版本。`start` 与 `end` 为 UTC 午夜的半开区间。数据集、成分和口径来自计划中的版本引用。finance 统一编译两种来源并固定回放，同一幂等键、计划内容及时间窗返回同一作业，不同内容或时间窗返回 409。作业详情中的 `BundleRequestView` 返回登记引用和内容哈希。
 
-因子页的 `limit` 为 1 至 100，默认 50，`after` 使用上页的 `next_cursor`。发布快照提供 `as_of`、版本、覆盖、许可、成分范围和可用时间规则。没有已发布快照时，列表返回空 `items` 与 `as_of: null`。报告的成本、收益、IC 等精确数值保留十进制字符串，缺失指标保留 `null`。目录按原值返回 `state`、`tradable` 和 `selectable_for_backtest`，`research_only` 只用于研究展示。[web OpenAPI](../openapi/web.openapi.json)
+因子页的 `limit` 为 1 至 100，默认 50，`after` 使用上页的 `next_cursor`。目录和评价分页逐项核对请求指定的代号和版本。评价详情核对因子代号、版本与评价编号，返回其他身份的成功响应按 502 处理。发布快照提供 `as_of`、版本、覆盖、许可、成分范围和可用时间规则。没有已发布快照时，列表返回空 `items` 与 `as_of: null`。报告的成本、收益、IC 等精确数值保留十进制字符串，缺失指标保留 `null`。目录按原值返回 `state`、`tradable` 和 `selectable_for_backtest`，`research_only` 只用于研究展示。[web OpenAPI](../openapi/web.openapi.json)
 
 ### 研究计划
 
@@ -171,9 +173,15 @@ finance 返回 `state: unavailable` 和原因时，旧作业、尚无成功结�
 | `GET /research/plans` | 读取 `StudyIndex.items` 内的版本、修订、状态、动作历史及可选进度。没有同修订进度时显示未确认。读取不触发同步或运行 |
 | `POST /research/plans/control` | `StudyControl` 绑定 `digest`、`expected_revision`、`action`、`value`。状态动作 `pause`、`resume`、`cancel` 带零值，`priority` 改顺序，`lower_budget` 仅下调该计划总尝试数。最后一条动作保留给取消。取消后不得恢复 |
 
+`research.v2` 仍限 19 字段与日线模板。`research.v3` 限 30 字段、[七种事件模板](studies.md#为真实数据确认映射)与 CPU 执行。费用用原始十进制基点字符串，UTC 纳秒按十进制字符串传输，绝不先转浮点。新 v3 须与当前同版可读卡相符，预览后的登记再次核对。恢复、调整优先级先回读摘要对应的声明再核验。列表、暂停、降低预算和撤回无须读取资料。资料缺失、损坏或关闭使用资料库的 503 响应，未匹配卡片、无派生许可或刷新告警为 403 `study_not_permitted`。
+
 每次修改使用刚回读的修订。若发生超时、断线或无效回执，先读列表。登记按摘要、代号及版本核对，控制按摘要及原修订的下一条动作和值核对。仅在确认未落账且仍有需要时由用户重试同一内容。并发写入产生的其他修订需要重新确认。不要把新修订代入旧请求自动重发。暂停和取消经独立同步送达，离线尝试可能在安全点或租约截止才停止。
 
+先重放动作核对控制状态和当前修订。进度与控制状态冲突时省略该条的 `progress`，保留已核对的声明和控制流水。暂停后可以保留重新核验的已有报告。活动计划的尝试上限已降到零时，不接受排队或运行中的进度，已有终评与缺口仍可核对。取消后只保留不带报告、绩效或候选的取消、冲突和许可诊断。声明或控制流水不一致仍报 502。
+
 进度显示同步时刻、已验收及待验的参数、失败与冲突、许可状态和匿名会话贡献。会话计数不提供设备身份。只有可核对的完成记录才显示报告引用和结论。指标保留十进制原文，缺失的 Rank IC 显示未知，模拟与真实输入分开。证据缺口和冲突需要另行复核。报告不能授予任何执行权限。
+
+日线完成时只接受 `finding`。事件完成时只接受至少一条有效观察的 `event_finding`，连同来源、代码、开发和留出分区摘要及适用的事件检查点。若有效数不足滚动窗，`score` 为空。事件 `blocked/no_score` 只接受 `event_gaps` 的验证或留出阶段、数量和闭集排除计数，无绩效、报告或结论。见[匹配、回链与退化](studies.md#结果与退化)。
 
 无效声明返回 422，过大请求返回 413，未知控制目标返回 404，内容、修订或预算冲突返回 409。未接入该版本的列表或登记返回 503。回执摘要、审计序列或报告字段不一致返回 502。网关仅返回固定错误，不回显请求、上游诊断或文件位置。写入 504 要先回读。参见[接口决策](adr/ADR-0003-research-inbox.md)。
 

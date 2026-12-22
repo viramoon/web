@@ -1,6 +1,6 @@
 # web
 
-[Fertile 总览](https://github.com/viramoon/fertile/blob/main/docs/agent-map.md) · [Web 模块与验证](docs/agent-map.md) · [Finance 数学索引](https://github.com/viramoon/finance/blob/main/docs/math-index.md) · [研究资料导入](docs/library.md)
+[Fertile 总览](https://github.com/viramoon/fertile/blob/main/docs/agent-map.md) · [Web 模块与验证](docs/agent-map.md) · [Finance 数学索引](https://github.com/viramoon/finance/blob/main/docs/math-index.md) · [研究资料导入](docs/library.md) · [从卡片到报告](docs/studies.md)
 
 fertile 的后端网关与 submodule。使用 axum 提供浏览器 API、通过 HTTP 连接 finance、托管 frontend 静态文件，管理业务与博客的 PostgreSQL schema 及迁移。
 
@@ -31,6 +31,8 @@ W2b 提供管理员专用的 StrategyBundle 上传校验、编译预览、版本
 回测复盘通过同一网关读取序列、分页成交与决策快照、受阻订单，以及沿用行情权限的研究日线。[回测复盘](docs/api.md#回测复盘)
 
 管理员可通过[本地期权研究接口](docs/api.md#本地期权研究)查看逐合约热力图、0DTE、异常大单和跨日核验。读取使用本地已授权数据，页面查询不会启动历史回补。
+
+管理员在配置后可从[私有阅读区](docs/library.md)按版本核对来源、研究卡和报告。日线计划沿用原协议。区间预测、回撤、到期定价、盘中方向、宏观与财报首报、政策决定和消息窗口通过同一受限收件箱预览、登记、控制与回读。阅读、模拟、真实输入与因子审批采用各自的授权和证据。[研究流程与合成验证](docs/studies.md) · [恢复与撤回](RUNBOOK.md#研究计划与证据)
 
 ## 系统中的位置
 

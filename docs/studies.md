@@ -1,0 +1,81 @@
+# 从有出处的研究卡到同一修订的报告
+
+Web 只读本机[获准的资料副本](library.md)，经生成客户端访问 Finance 的[研究协议与输入审核](https://github.com/viramoon/finance/blob/main/docs/study-evidence.md)。页面由同版 Frontend 提供，入口为 `/research-library`、`/strategies?library=studies` 和 `/factors?view=screener`。必须先登录管理会话。请求、响应、正文、链接和授权材料都留在受控环境。详情见[接口](api.md#研究计划)和[设计决策](adr/ADR-0005-study-evidence.md)。
+
+## 按版本查证
+
+1. 读 `GET /api/v1/research/library`。在 v2 中按 `entry_id` 把文档或表格与 `sources` 对齐。文档 `sections` 从第一节起，节内正文按换行定位段落。原表用 `locator` 的起始行加显示行偏移，保留列名、原列标签、单位、时区、显示精度和空值定义。跨版本不能只凭行号或标题找同一条记录。
+2. 用卡的 `documents` 或 `tables` 回查所含条目。核对原件修订、截止日、假设、基准、公式、反例、成本、样本切分和冻结条件。阅读状态 `historical` 代表历史记录，`awaiting_data` 需补全列明的分区，`refuted` 保留反证。独立复算与人工审核另查回执和因子目录。
+3. 取得 `GET /api/v1/research/plans`。核对 `items[].plan` 的研究代号、版本和规范文本 SHA-256。解析 `canonical` 中的 `card_digest`，与相同研究代号和卡版本精确匹配，再核对模板、时点、成本和适用的映射。反向从报告按 `progress.report` 找记录，要求 `progress.revision == revision`，再按上述条件找当前有权阅读的卡。已变更、未授权或无卡时保留独立的脱敏计划与缺口，不展示其他版本的原文。
+4. 只有 `complete` 的本次回执可引用报告。凭 `plan.digest`、`snapshot` 和报告摘要，到评价者的私有工作区通过 Finance 工具核对实验、选择、分区与最终回执。报告文件不能从浏览器按路径读取。审批历史中的 `study:<报告摘要>` 只可关联对应的受审日线报告。按因子 ID 和版本查已发布的 `GET /api/v1/factors` 与评估窗口，核对数据版本与授权。评价详情还须与选定的 `evaluation_id` 一致。查询与回执不符时停止展示，不沿用其他版本。
+
+## 为真实数据确认映射
+
+阅读 v2 允许在一张私有研究卡中增加 `study_scope`。以下为合成配置，字段不可多也不可少。用于 `prediction-audit-v1` 的训练与验证均按 UTC 决策日期数计算。增加、删除或调整映射要提升卡版本并重新发布。旧卡的自由文本保留原样。已使用闭集基准代号时，映射须与之相同。
+
+~~~json
+{
+  "category": "prediction",
+  "verification": "verified",
+  "visibility": "recorded",
+  "source_id": "anonymous.v1",
+  "instrument": "SYN",
+  "window_ns": "1800000000000",
+  "latency_ns": "1",
+  "timezone": "UTC",
+  "baseline": "equal-width-v1",
+  "train": 60,
+  "validation": 30
+}
+~~~
+
+| 模板 | 类别 | 还要查什么 |
+| --- | --- | --- |
+| `prediction-audit-v1` | `prediction` | 原帖、修订、期限、实际结算与自报分开。可用 `equal-width-v1` |
+| `drawdown-audit-v1` | `drawdown` | 当时可得的峰值、分组与共同失效。概率比较用 `matched-probability-v1` |
+| `expiry-pricing-v1` | `expiry` | 同期报价、隐波、到期日、交易日历、手续费和可成交性 |
+| `intraday-direction-v1` | `intraday` | 仅半小时窗，按实际交易时段检查可见性、延迟和重叠 |
+| `event-surprise-v1` | `macro` 或 `earnings` | 事前快照、同口径首报及检查点。申报接收不证明最初公布时点 |
+| `decision-window-v1` | `macro` | 同序列已公布决定和真实前值，不能充当事前预期 |
+| `news-window-v1` | `news` | 消息身份、目标、修订、撤回及来源检查点。候选日历只供提示 |
+
+所有模板可选 `matched-direction-v1`。来源须为 1 至 64 位匿名代号，小写字母或数字开头，另可含点、短横线和下划线。标的为 1 至 24 位大写代号，大写字母开头，另可含数字、点和短横线。不得填真实身份或路径。资料维护者核实来源版本和标的对应关系，Web 仅校验代号和不可变映射。
+
+`visibility=public` 按有证据的可见时刻，`recorded` 还要求当时已收录。截止点、延迟和窗口为无前导零的十进制纳秒字符串，上限为有符号 64 位最大值。截止点为正，不能晚于声明到期秒。窗口大于零且最多 366 日，延迟从零到一日。训练日数 5 至 12,000，验证日数 3 至 12,000。合成输入还有更小的日期和时长上限。按 Finance 的真实投影流程核实交易时段、冻结规则和留出分隔，不能把说明文字自动转换为时区、价格或切分参数。
+
+## 预览、登记和权限
+
+* 日线 `research.v2` 只支持 `daily-ridge-v1` 的原 19 字段，无须配置资料库。新模板用 `research.v3` 的 30 字段。除映射新增的 9 项外，还须提供 `card_digest`、`as_of_ns`。映射中的 `train`、`validation` 沿用原字段。计算限定 `cpu` 或 `data_local`，禁用 GPU 回退。成本 `cost_bps` 按卡片基点原文逐字核对，范围 0 至 1000，最多 16 位小数。不能省略有意义的尾零。
+* 在 Web 新建 v3 时，资料库必须当前可读、无刷新告警，卡片代号、版本、模板、摘要、时点和成本必须匹配。有映射时还须匹配全部 11 项。无映射的旧卡只能发起合成模拟，由用户明确选定合法口径。模拟使用 `snapshot=synthetic`，从合成带取数，不能用模拟结果证明旧结论或真实数据许可。合成带要求截止不早于 `1704067200000000000`，训练加验证不超过 117，窗口加至少 1 纳秒的有效延迟不超过四小时。待数据卡的缺口仍须保留。
+* 有映射的卡才返回 `study_ready`。只有当前状态为历史、无缺口、至少一份原表且相应 `data` 区的派生许可全部有效时，才有资格提交真实声明。没有该字段或值为假时不得提交真实输入。真实声明还要填 Finance 编译后的非零快照摘要，且到期秒不得晚于资料许可。正文、导读和重复视图作阅读依据，不参加原表计算。发布凭据和 `study_ready` 不授予研究机读取、同步、发布、留出或交易权限。
+* 通过 `POST /api/v1/research/plans/preview` 传 `{"content":"原始声明文本"}`。先看差异，确认后用完全相同的文本登记。任何变更都需重新预览。无论是预览后的登记、恢复，还是调整优先级，Web 都会重新检查卡片。资料不可用时仍可列出独立收件箱并暂停、降低预算或取消。拒绝或超时后的操作见[运行手册](../RUNBOOK.md#研究计划与证据)。
+
+## 结果与退化
+
+| 状态 | 核对与处理 |
+| --- | --- |
+| 无 `progress` | 没有同时符合控制流水和当前修订的有效摘要。检查同步和独立评价回写，不能套用旧报告 |
+| 控制为 `active` 且 `attempt_limit=0` | 不再显示排队或运行中的旧进度。可核对预算耗尽、已完成的终评、无评分缺口、到期和冲突等诊断 |
+| 控制为 `paused` | 暂停后仍可核验已经完成的报告或检查缺口。该修订尚未复核时可见 `review/unverified`。不把暂停当成恢复执行 |
+| 控制为 `cancelled` | 不显示候选、完成报告、统计或无评分缺口。仍可查已核动作和独立的取消、冲突或撤权诊断。确认停止是否传播到已授权研究机，历史报告按原许可在独立工作区留存 |
+| `blocked/no_score` | v3 必须有 `event_gaps`。验证阶段只统计一份相同样本，全部候选都不足滚动窗。留出阶段须有最终尝试且有效数为零。按 `exclusions` 的闭集计数补证，禁止输出绩效和结论 |
+| `complete` | v2 用 `finding`，v3 用 `event_finding`。事件报告保留配对命中、基准、共同失效、重叠、排除、适用的概率误差和净收益，以及来源、开发、留出、代码与适用的历史检查点摘要。有有效观察但少于滚动窗时 `score` 为空。所有统计小数保留原文，未知不补零 |
+| `simulation`、`rejected`、`inconclusive` | 分别表示合成模拟、被反证和不能下定论。单资产事件不产生截面 IC。因子须经独立的研究、样本外、仅观察和可回测审批，不能从报告直接晋级 |
+| 服务版本不支持或上游回执错误 | 查[来源提交](../openapi/finance.commit)和当前整包。旧版本拒绝新声明，停止写入，保留已核历史和账本。恢复同版服务后先读回再操作 |
+
+假设有效数为 `n`，两组命中数为 `a`、`b`。Web 按 34 位有效数字与就近取偶的约定，分别复算命中率。换算不回整数次数的比率不能使用。共同失效数下限为 `max(0, n - a - b)`，上限为 `n - max(a, b)`。例如八次留出有七次排除，只能有零次或一次命中，不能有 50% 命中率。若八次均排除，留出没有报告。真实事件任一适用的滚动分数或平均净收益非正，结论须为 `rejected`。否则为 `inconclusive`，仍不能据此晋级。模拟只允许 `simulation`。
+
+## 离线验证
+
+在普通用户的独立目录中使用纯合成材料。在 Web 仓根运行下列命令。最后两条需要 `FINANCE_BIN` 指向按 [finance.commit](../openapi/finance.commit) 构建的 `finance-api` 绝对路径。最后一条另需同提交的 `FINANCE_PYTHON` 源码目录，例如 `../finance/python`，并使用 Python 3.12。发布候选可把两个变量指向同一候选的 `bin/web` 和 `bin/finance-api`。工具不会访问现有服务。
+
+~~~sh
+python3 -B -m unittest discover -s tests -p 'test_research_library*.py'
+cargo test --locked --lib research::tests
+cargo build --locked --bin web
+WEB_BIN="${CARGO_TARGET_DIR:-$PWD/target}/debug/web" python3 -B tests/api/study_evidence.py
+WEB_BIN="${CARGO_TARGET_DIR:-$PWD/target}/debug/web" python3 -B tests/api/study_evidence.py --finance "$FINANCE_BIN"
+WEB_BIN="${CARGO_TARGET_DIR:-$PWD/target}/debug/web" python3 -B tests/api/study_evidence.py --finance "$FINANCE_BIN" --finance-python "$FINANCE_PYTHON"
+~~~
+
+无上游模式验证独立安装路径中的发布工具、Web 实际进程、同源和会话过期、撤权及登记拒绝。双进程模式另在临时收件箱核对七种模板、两种首报类别、登记、撤回与 CLI 一致性。指定 `--finance-python` 后还会分别发布八项合成模拟，由独立进程计算候选、核对待留出状态和回写最终报告。逐项核对 HTTP 回执、CLI、报告摘要和声明。真实计算和独立评价另用 [Finance 复算流程](https://github.com/viramoon/finance/blob/main/docs/study-evidence.md)及[总仓验收](https://github.com/viramoon/fertile/blob/main/docs/research-workflow.md)。本机演练不能替代真实来源核验、跨机许可和发布验收。
