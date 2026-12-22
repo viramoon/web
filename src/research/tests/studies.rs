@@ -378,3 +378,7 @@ fn exported_study_operations_document_auth_errors_and_exact_result_types() {
         "string"
     );
 }
+
+mod evidence;
+
+mod events;

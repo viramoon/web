@@ -94,6 +94,7 @@ jobs:
           sh scripts/ci-check.sh core-http python3 -B tests/api/core_http.py
           sh scripts/ci-check.sh finance-resilience python3 -B tests/api/finance_resilience.py
           sh scripts/ci-check.sh finance-writes python3 -B tests/api/finance_writes.py
+          sh scripts/ci-check.sh study-evidence python3 -B tests/api/study_evidence.py
       - name: Export and compare OpenAPI
         run: |
           output=$(mktemp -d)

@@ -1,5 +1,7 @@
 # API 集成测试
 
+[研究联调](../../docs/studies.md#离线验证)用 `study_evidence.py` 验证单文件发布器、实际 Web 进程、受保护的跨源和会话到期行为、撤权后阻止登记。CI 采用无 Finance 模式。指定 `--finance` 时只启动该版本的独立回环服务，核对七个模板、两类首报、控制和 CLI 回读。附加 `--finance-python` 后使用同提交的离线研究进程，逐一核对八项合成模拟在独立评价前后的 Web 回执与报告身份。运行时只使用临时目录与合成数据。
+
 `cargo test --locked` 运行 Rust 单元测试与 PostgreSQL 集成测试。以普通用户运行，将用于 `initdb`、`pg_ctl`、`psql` 的 PostgreSQL bin 目录加入 PATH。数据库测试启动独占的临时 Unix socket 实例，退出时停库，覆盖空库和已初始化 schema、断开时的 live / ready、同一 web 进程恢复就绪，以及集成配置启用、失败回退、并发、审计与脱敏。
 
 运行 `cargo test --locked --offline --lib database::tests` 验证连接回收。测试在 PostgreSQL 17 中并发阻塞 5 个写事务，取消后保持外部锁并检查后端锁和回滚。另用 Unix socket 转发器挂起 SQLx 归还连接的存活检查，核对池容量恢复。受限角色和迁移事件触发器用例检查实际会话时限。运行 `cargo test --locked --offline --test api -- notifications_worker::cancelled_reservation notifications_worker::blocked_admin_reads notifications_ingest::repeated_ingest` 验证通知领取取消后规则仍可编辑、原投递只发送一次、管理员查询恢复及事件重放幂等。邮件使用进程内替身。

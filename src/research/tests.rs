@@ -21,6 +21,7 @@ use tower::ServiceExt;
 use uuid::Uuid;
 
 mod backtest_review;
+mod factor_evidence;
 mod library;
 mod paper;
 mod studies;

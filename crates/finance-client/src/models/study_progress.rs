@@ -23,6 +23,20 @@ pub struct StudyProgress {
     pub coverage: String,
     #[serde(rename = "duplicates")]
     pub duplicates: u32,
+    #[serde(
+        rename = "event_finding",
+        default,
+        with = "::serde_with::rust::double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub event_finding: Option<Option<Box<models::EventFinding>>>,
+    #[serde(
+        rename = "event_gaps",
+        default,
+        with = "::serde_with::rust::double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub event_gaps: Option<Option<Box<models::EventGaps>>>,
     #[serde(rename = "failures")]
     pub failures: u32,
     #[serde(
@@ -82,6 +96,8 @@ impl StudyProgress {
             conflicts,
             coverage,
             duplicates,
+            event_finding: None,
+            event_gaps: None,
             failures,
             finding: None,
             paper,

@@ -50,10 +50,10 @@
       "source": "运行 cargo test --locked --offline --lib f10c_。期权、深度、敞口、历史、预算、覆盖和版本 3.0 的证据都在测试运行时构造。回环替身按固定错误码构造读源未接入响应，随后返回空产品目录，核对六条查询路径。 合成持仓量比较跨美东夏令时并保留超过安全整数的张数。"
     },
     "openapi/finance.openapi.json": {
-      "sha256": "fc69bed7be9984930618a394230fce75d8fae92bbfba4d5d5a104a315a03226a",
+      "sha256": "a0ce927f299953498c47259b129d7566f65a3372b4c5f6a8fbb48be0a0f7660d",
       "generator": "scripts/gen-finance-client.sh",
       "seed": "openapi/finance.commit 记录的 Finance 提交",
-      "source": "运行 scripts/gen-finance-client.sh from-finance LOCAL_FINANCE SHA，其中 SHA 取自 openapi/finance.commit。finance-api 从 handler 和类型紧凑导出 HTTP 契约，包含指标目录、逐笔与跨市场分析、索引行情分区查询、回测轻量列表与复盘，以及自选订阅的部分接受结果。 新增同一到期日的两日持仓量窗口、市场雷达、按日大单归档和 Theta 公布日比较。扫描器增加只读榜单、名次、筛选与实时覆盖结构。账户总览、精确十进制、敞口、对账和明细分页查询。 PaperStrategy v1 和 v2 仅导出校验、登记、摘要和指定版本预览契约，不包含实际策略。v2 预览可带上游的指数类型校验范围。 增加研究计划预览、登记、读取、控制和匿名报告结构，不含任何外部计划或结果。"
+      "source": "运行 scripts/gen-finance-client.sh from-finance LOCAL_FINANCE SHA，其中 SHA 取自 openapi/finance.commit。finance-api 从 handler 和类型紧凑导出 HTTP 契约，包含指标目录、逐笔与跨市场分析、索引行情分区查询、回测轻量列表与复盘，以及自选订阅的部分接受结果。 新增同一到期日的两日持仓量窗口、市场雷达、按日大单归档和 Theta 公布日比较。扫描器增加只读榜单、名次、筛选与实时覆盖结构。账户总览、精确十进制、敞口、对账和明细分页查询。 PaperStrategy v1 和 v2 仅导出校验、登记、摘要和指定版本预览契约，不包含实际策略。v2 预览可带上游的指数类型校验范围。 增加研究计划预览、登记、读取、控制和匿名报告结构，不含任何外部计划或结果。 新增事件完成摘要与无评分阶段诊断契约，不含数据。"
     },
     "openapi/finance.option-flow-stream-examples.json": {
       "sha256": "ccaa760e1b7f854a9a612df0053d4660f73592839bb5100241a84b3d77399450",
@@ -156,6 +156,18 @@
       "generator": "src/market_reads/tests.rs",
       "seed": "fixed",
       "source": "运行 cargo test --locked --offline market_reads::tests::minute_coverage。进程内合成美股半日市、期权分时状态与精确十进制柱，核验时间、身份和权限。"
+    },
+    "scripts/research_library.py": {
+      "sha256": "135e233a41669aebd03eee47bcdda075c71503fbe1b1a9d1ccd24639ec38d8c5",
+      "generator": "tests/test_research_library_studies.py",
+      "seed": "fixed",
+      "source": "手写的单文件研究资料发布器，包含模板和时点边界常量。运行 python3 -B -m unittest discover -s tests -p 'test_research_library*.py'，以临时合成导出验证七类模板、来源、映射和撤权，不含实际资料。"
+    },
+    "src/research/studies/events.rs": {
+      "sha256": "79e121c72e198213982b7df31de6bd3325864acfbeec6d6a4e77937d3f625311",
+      "generator": "src/research/tests/studies/events.rs",
+      "seed": "fixed",
+      "source": "手写回执校验源码，包含整数命中数与精确十进制的固定边界用例。运行 cargo test --locked --lib research::，以合成摘要核对三分之一、百万观察数上限、部分排除、全部排除及真实模板的符号约束。"
     }
   }
 }

@@ -41,7 +41,13 @@ python3 -I -B "$TOOL" --verify "$DEST" --policy "$POLICY"
 | 列 | `label` 对应原始表头，重名列用互异的 `name` 消歧。`kind` 可用 `text`、`identifier`、`decimal`、`percent`、`date`。`unit` 显式给出，百分数用 `%`。`zone` 为 `UTC`、`Etc/UTC` 或系统与 Web 共用的 IANA 大区地名，例如 `America/New_York`。非日期可留空。拒绝机器本地别名。`missing` 为逐字匹配的空值串数组，数值零和百分数零均不可声明为缺失 |
 | 研究卡 | `research_id`、单调递增的整数 `version`、`template`、`as_of_ns`、`documents` 和 `tables` 关联具体条目。`hypothesis`、`formula`、`baseline`、`calendar`、`cutoffs`、`freeze_rule` 说明样本、假设、公式、基准、日历、窗口切分和冻结规则。`cost_bps` 为精确基点字符串。`counterexamples` 至少一项，`data_gaps` 记录缺失资料，含未知成本。状态 `status` 仅允许 `historical`、`awaiting_data` 或 `refuted`，待数据必须列明缺口 |
 
-所有纳秒值为正的 UTC 十进制字符串。来源时点不能晚于关联卡，二者均不超过现在和截止日。模板名限 `prediction-audit-v1`、`drawdown-audit-v1`、`expiry-pricing-v1`、`intraday-direction-v1`、`event-surprise-v1`。模板名只定位研究意图，能否预览、运行和回读由对应版本的 Finance 契约决定。导入不创建计划、不执行公式、不授权 Paper 或 Live。历史导入不等于独立复现。缺失成本不得当作零成本证据。
+来源和卡片的时点为正的 UTC 纳秒十进制字符串。映射中的延迟可以为零。来源时点不能晚于关联卡，二者均不超过现在和截止日。模板名限 `prediction-audit-v1`、`drawdown-audit-v1`、`expiry-pricing-v1`、`intraday-direction-v1`、`event-surprise-v1`、`decision-window-v1`、`news-window-v1`。模板名只定位研究意图，能否预览、运行和回读由对应版本的 Finance 契约决定。导入不创建计划、不执行公式、不授权 Paper 或 Live。历史导入不等于独立复现。缺失成本不得当作零成本证据。
+
+### 可选的研究映射
+
+真实研究须另附[受限映射和样例](studies.md#为真实数据确认映射)。原有文字字段可以使用中文或完整口径说明，不能自动解释为可执行参数。只有明确添加 `study_scope` 才参与映射校验，变动须升版。缺省不改变现有卡的内容和摘要。
+
+发布器把当前获准派生的原表范围摘要写入受管索引的 `derivable`，旧索引缺省为空。该集合只认显示与派生均获准的 `data` 区。收紧授权后先停发新任务，立即按当前许可重新发布并回读。即使刷新失败也先缩小既有派生范围。许可不能从旧归档回滚。服务器只为有映射的卡附加 `study_ready`，其值来自当前索引和阅读状态，文件不得自行声明。正文、导读和重复表不能替代原表。未授权的来源如需派生，须先由管理者另行核权。
 
 ## 对账、发布和回读
 

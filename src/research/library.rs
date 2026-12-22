@@ -192,6 +192,14 @@ pub(crate) async fn research_library(
             "The library does not accept query parameters",
         ));
     }
+    read_locked(&state).await.map(|(_, data)| Json(data))
+}
+
+/// A v3 write keeps the shared directory lock until the single upstream
+/// request finishes. A refresh cannot replace the validated card mid-write.
+pub(super) async fn read_locked(
+    state: &AppState,
+) -> Result<(std::fs::File, ResearchLibrary), Response> {
     let Some(path) = state.config.ops.research_library_file.clone() else {
         return Err(api_error(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -216,15 +224,16 @@ pub(crate) async fn research_library(
         // Check for withdrawn access before opening any content, and once
         // more after validation in case a revocation raced the read.
         read_failure(&path)?;
-        let mut data = evidence::read_publication(&path)?;
+        let (mut data, derivable) = evidence::read_publication(&path)?;
         if !data.valid() {
             return None;
         }
         data.stale_reason = read_failure(&path)?;
+        data.bind_permissions(&derivable);
         if data.valid_until.is_some_and(|until| until <= Utc::now()) {
             return None;
         }
-        Some(Json(data))
+        Some((directory, data))
     })
     .await
     .ok()
