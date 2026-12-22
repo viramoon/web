@@ -365,7 +365,13 @@ async fn check_access(State(s): State<AppState>, req: Request, next: Next) -> Re
         (&Method::POST, "/api/v1/backtests") => s.write_access.authorize(headers),
         (
             &Method::POST,
-            research::STRATEGIES | research::VALIDATE | research::PAPER | research::PAPER_VALIDATE,
+            research::STRATEGIES
+            | research::VALIDATE
+            | research::PAPER
+            | research::PAPER_VALIDATE
+            | research::STUDIES
+            | research::STUDY_PREVIEW
+            | research::STUDY_CONTROL,
         ) => s.write_access.authorize_same_origin(headers),
         (&Method::POST, "/api/v1/admin/session") => s.write_access.check_session_creation(headers),
         (&Method::DELETE, "/api/v1/admin/session") => {
@@ -406,6 +412,9 @@ async fn request_controls(State(s): State<AppState>, mut req: Request, next: Nex
         .unwrap_or_else(Uuid::new_v4);
     let path = matched_path(&req).unwrap_or("<unmatched>");
     let write_timeout_hint = match (req.method(), path) {
+        (&Method::POST, research::STUDIES | research::STUDY_CONTROL) => {
+            Some(research::STUDY_TIMEOUT)
+        }
         (&Method::POST, research::STRATEGIES | research::PAPER) => {
             Some(research::REGISTER_TIMEOUT_HINT)
         }

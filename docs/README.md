@@ -38,6 +38,7 @@ fertile 以 git submodule 引入 finance、web、frontend；agent 是独立仓�
 - [API 与导出流程](api.md)
 - [日志、样本与 CI 防护](data-guard.md)
 - [技术栈决策](adr/ADR-0001-tech-stack.md)
+- [研究计划的权限、回读与回退](adr/ADR-0003-research-inbox.md)
 - [模块索引](../src/README.md)
 - [配置字段](../config/README.md)
 - [迁移约定](../migrations/README.md)

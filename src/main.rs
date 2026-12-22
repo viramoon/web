@@ -366,19 +366,162 @@ fn compact_read_references(spec: &mut Value) {
     }
 }
 
+// Factor only complete, equal response objects. A different description,
+// header, media type or schema remains a distinct wire contract. The names
+// are shortened alongside the existing links after collecting all responses.
+fn share_repeated_responses(spec: &mut Value) {
+    use std::collections::BTreeMap;
+    let mut counts = BTreeMap::new();
+    for item in spec["paths"].as_object().unwrap().values() {
+        for op in item.as_object().unwrap().values() {
+            if let Some(values) = op.get("responses").and_then(Value::as_object) {
+                for value in values.values().filter(|v| v.get("$ref").is_none()) {
+                    *counts.entry(value.to_string()).or_insert(0usize) += 1;
+                }
+            }
+        }
+    }
+    let mut names = BTreeMap::new();
+    let mut components = BTreeMap::new();
+    for item in spec["paths"].as_object_mut().unwrap().values_mut() {
+        for op in item.as_object_mut().unwrap().values_mut() {
+            let Some(values) = op.get_mut("responses").and_then(Value::as_object_mut) else {
+                continue;
+            };
+            for value in values.values_mut() {
+                let key = value.to_string();
+                let n = counts.get(&key).copied().unwrap_or(0);
+                if n < 2 || (n - 1) * key.len() <= n * 38 + 8 {
+                    continue;
+                }
+                let name = names.entry(key).or_insert_with(|| {
+                    let name = format!("Shared{}", components.len());
+                    components.insert(name.clone(), value.clone());
+                    name
+                });
+                *value = json!({"$ref":format!("#/components/responses/{name}")});
+            }
+        }
+    }
+    for (name, response) in components {
+        let dest = &mut spec["components"]["responses"][&name];
+        assert!(dest.is_null(), "response name already used");
+        *dest = response;
+    }
+}
+
+// Keep exact scalar constraints. Match only property Schema Objects and
+// Parameter.schema, never values in examples or arbitrary JSON documents.
+fn share_scalar_schemas(spec: &mut Value) {
+    let common = [
+        (
+            "U32",
+            json!({"format":"int32","minimum":0,"type":"integer"}),
+        ),
+        (
+            "U64",
+            json!({"format":"int64","minimum":0,"type":"integer"}),
+        ),
+        (
+            "OptU32",
+            json!({"format":"int32","minimum":0,"type":["integer","null"]}),
+        ),
+        (
+            "OptTime",
+            json!({"format":"date-time","type":["string","null"]}),
+        ),
+        ("Time", json!({"format":"date-time","type":"string"})),
+        (
+            "ObservedAt",
+            json!({"description":"UTC time at which finance observed this query result.","format":"date-time","type":"string"}),
+        ),
+    ];
+    let mut used = std::collections::BTreeSet::new();
+    let instrument = spec["components"]["schemas"]["InstrumentId"].clone();
+    let mut replace = |v: &mut Value| {
+        if instrument.is_object() && *v == instrument {
+            *v = json!({"$ref":"#/components/schemas/InstrumentId"});
+        } else if let Some((name, _)) = common.iter().find(|(_, schema)| v == schema) {
+            used.insert(*name);
+            *v = json!({"$ref":format!("#/components/schemas/{name}")});
+        }
+    };
+    for schema in spec["components"]["schemas"]
+        .as_object_mut()
+        .unwrap()
+        .values_mut()
+    {
+        if let Some(properties) = schema.get_mut("properties").and_then(Value::as_object_mut) {
+            properties.values_mut().for_each(&mut replace);
+        }
+    }
+    for item in spec["paths"].as_object_mut().unwrap().values_mut() {
+        for op in item.as_object_mut().unwrap().values_mut() {
+            if let Some(list) = op.get_mut("parameters").and_then(Value::as_array_mut) {
+                list.iter_mut()
+                    .filter_map(|v| v.get_mut("schema"))
+                    .for_each(&mut replace);
+            }
+        }
+    }
+    let schemas = spec["components"]["schemas"].as_object_mut().unwrap();
+    for (name, value) in common {
+        if used.contains(name) {
+            assert!(schemas.insert(name.into(), value).is_none());
+        }
+    }
+}
+
+// OpenAPI 3.1 uses JSON Schema. A nonempty enum containing only strings
+// already excludes every other type. Only touch actual Schema Objects and
+// leave annotations, examples, mixed and nullable enums intact.
+fn omit_implied_string_types(spec: &mut Value) {
+    fn omit(schema: &mut Value) {
+        if schema.get("type").and_then(Value::as_str) == Some("string")
+            && schema
+                .get("enum")
+                .and_then(Value::as_array)
+                .is_some_and(|values| !values.is_empty() && values.iter().all(Value::is_string))
+        {
+            schema.as_object_mut().unwrap().remove("type");
+        }
+        if let Some(fields) = schema.get_mut("properties").and_then(Value::as_object_mut) {
+            fields.values_mut().for_each(omit);
+        }
+        if let Some(arms) = schema.get_mut("oneOf").and_then(Value::as_array_mut) {
+            arms.iter_mut().for_each(omit);
+        }
+    }
+    for schema in spec["components"]["schemas"]
+        .as_object_mut()
+        .unwrap()
+        .values_mut()
+    {
+        omit(schema);
+    }
+}
+
+fn browser_contract() -> Value {
+    let mut spec = openapi();
+    share_generic_openapi_errors(&mut spec);
+    share_repeated_responses(&mut spec);
+    share_nullable_amounts(&mut spec);
+    share_exact_counts(&mut spec);
+    share_scalar_schemas(&mut spec);
+    omit_implied_string_types(&mut spec);
+    share_openapi_parameters(&mut spec);
+    omit_query_defaults(&mut spec);
+    share_admin_security(&mut spec);
+    compact_read_references(&mut spec);
+    spec
+}
+
 fn run() -> Result<(), Failure> {
     let args = std::env::args_os().skip(1).collect::<Vec<_>>();
     if args == ["export-openapi"] {
         let mut output = io::stdout().lock();
         // Keep the combined browser contract within the repository's data guard size limit.
-        let mut spec = openapi();
-        share_generic_openapi_errors(&mut spec);
-        share_nullable_amounts(&mut spec);
-        share_exact_counts(&mut spec);
-        share_openapi_parameters(&mut spec);
-        omit_query_defaults(&mut spec);
-        share_admin_security(&mut spec);
-        compact_read_references(&mut spec);
+        let spec = browser_contract();
         serde_json::to_writer(&mut output, &spec).map_err(|_| ("openapi_export", None))?;
         writeln!(output).map_err(|_| ("openapi_export", None))?;
         return Ok(());
@@ -532,6 +675,121 @@ async fn serve_or_migrate(s: Settings, migrate: bool) -> Result<(), &'static str
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn finite_string_choices_preserve_every_value_and_exclude_all_other_types() {
+        let mut source = openapi();
+        source["components"]["schemas"]["TestCases"] = json!({
+            "type":"object",
+            "properties":{
+                "nullable":{"type":["string","null"],"enum":["x",null]},
+                "mixed":{"type":"string","enum":[12,"x"]},
+                "empty":{"type":"string","enum":[]},
+                "untyped":{"enum":["y"]},
+                "text":{"type":"string","examples":[{"type":"string","enum":["x"]}]}
+            }
+        });
+        let mut compact = source.clone();
+        omit_implied_string_types(&mut compact);
+        assert_ne!(compact, source);
+        fn restore(v: &mut Value, previous: &Value) {
+            if v.get("type") != previous.get("type") {
+                assert!(v.get("type").is_none());
+                assert_eq!(previous["type"], "string");
+                let values = v["enum"].as_array().unwrap();
+                assert!(!values.is_empty() && values.iter().all(Value::is_string));
+                v["type"] = json!("string");
+            }
+            if let Some(fields) = v.get_mut("properties").and_then(Value::as_object_mut) {
+                for (key, value) in fields {
+                    restore(value, &previous["properties"][key]);
+                }
+            }
+            if let Some(arms) = v.get_mut("oneOf").and_then(Value::as_array_mut) {
+                for (index, arm) in arms.iter_mut().enumerate() {
+                    restore(arm, &previous["oneOf"][index]);
+                }
+            }
+        }
+        for (name, schema) in compact["components"]["schemas"].as_object_mut().unwrap() {
+            restore(schema, &source["components"]["schemas"][name]);
+        }
+        assert_eq!(source, compact);
+    }
+
+    #[test]
+    fn shared_fields_and_responses_expand_to_the_original_contract() {
+        let original = openapi();
+        let mut exported = original.clone();
+        share_repeated_responses(&mut exported);
+        share_scalar_schemas(&mut exported);
+        let responses = exported["components"]
+            .as_object_mut()
+            .unwrap()
+            .remove("responses")
+            .unwrap();
+        assert!(responses.as_object().unwrap().len() > 1);
+        let schemas = exported["components"]["schemas"].as_object_mut().unwrap();
+        let mut aliases = serde_json::Map::new();
+        schemas.retain(|k, v| {
+            if original["components"]["schemas"].get(k).is_none() {
+                aliases.insert(k.clone(), v.clone());
+                false
+            } else {
+                true
+            }
+        });
+        assert!(aliases.contains_key("U32"));
+        let restore = |v: &mut Value, old: &Value| {
+            if *v == *old {
+                return;
+            }
+            let key = v["$ref"]
+                .as_str()
+                .unwrap()
+                .strip_prefix("#/components/schemas/")
+                .unwrap();
+            *v = if key == "InstrumentId" {
+                original["components"]["schemas"][key].clone()
+            } else {
+                aliases[key].clone()
+            };
+        };
+        for (key, schema) in schemas {
+            if let Some(map) = schema.get_mut("properties").and_then(Value::as_object_mut) {
+                for (p, v) in map {
+                    restore(v, &original["components"]["schemas"][key]["properties"][p]);
+                }
+            }
+        }
+        for (path, item) in exported["paths"].as_object_mut().unwrap() {
+            for (method, op) in item.as_object_mut().unwrap() {
+                let old = &original["paths"][path][method];
+                if let Some(params) = op.get_mut("parameters").and_then(Value::as_array_mut) {
+                    for (i, p) in params.iter_mut().enumerate() {
+                        if let Some(v) = p.get_mut("schema") {
+                            restore(v, &old["parameters"][i]["schema"]);
+                        }
+                    }
+                }
+                for v in op["responses"].as_object_mut().unwrap().values_mut() {
+                    if let Some(name) = v
+                        .get("$ref")
+                        .and_then(Value::as_str)
+                        .and_then(|r| r.strip_prefix("#/components/responses/"))
+                    {
+                        *v = responses[name].clone();
+                    }
+                }
+            }
+        }
+        assert_eq!(exported, original);
+        let bytes = serde_json::to_vec(&browser_contract()).unwrap().len() + 1;
+        assert!(
+            bytes <= 256 * 1024,
+            "browser contract occupies {bytes} bytes"
+        );
+    }
 
     #[test]
     fn export_preserves_effective_auth_for_every_operation() {

@@ -140,5 +140,6 @@ pub mod radar_coverage_api;
 pub mod radar_interest_api;
 pub mod radar_options_api;
 pub mod research_api;
+pub mod research_plans_api;
 
 pub mod configuration;
