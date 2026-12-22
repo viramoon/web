@@ -93,6 +93,8 @@ fertile 默认关闭 `web-notifier`。手动启动时，普通投递使用活动
 
 Fertile 按公开、已合入的提交锁定 Finance、Web 和前端。即使 API 结构不变，也必须从新的 Finance 提交重新导出并生成客户端，核对 `openapi/finance.commit` 后再合入 Web。前端随后基于 Web 合并提交重新生成。Web 不创建独立发布标签。正式验收由 Fertile 使用同一组提交、锁定依赖和两种高精度交易核心执行。
 
+当前 [Finance 来源](openapi/finance.commit) 包含独立的 Live 委托进程。该进程不通过 Finance HTTP 契约或本看板暴露下单接口。Fertile 主生产机在本机单独启用配置页，行情网关始终只读。不要将该配置页代理到公开看板。同步来源后，使用 `scripts/gen-finance-client.sh --check-from-finance ../finance` 从记录的提交重新导出 OpenAPI 和流协议，核对生成结果。
+
 工作流中的检出、缓存、Java 和 Python 环境操作均固定完整提交，操作本身使用 Node.js 24。更新时同时检查操作运行时、Java 生成、缓存命中与未命中、SQLx 元数据和 OpenAPI 差异。任何生成内容都应通过 [客户端生成器](scripts/gen-finance-client.sh) 更新。
 
 一个任务对应一个 issue，使用 issue-<号>-<简述> 分支和 PR，CI 通过后合并，禁止直接推送 main。PR 需含 Closes #<号>、测试结果和逐条验收自检；开发问题在原分支解决，文档随行为在同一 PR 更新。文档 CI 检查必需文件、非空内容、YAML、相对链接及 PR 描述。Rust CI 检查格式、clippy、集成测试、SQLx 离线元数据和 OpenAPI 导出。
