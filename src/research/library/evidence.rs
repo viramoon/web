@@ -1,0 +1,313 @@
+//! Validate the private v2 catalog without consulting remote services or executing source material.
+use super::*;
+use sha2::{Digest, Sha256};
+use std::{collections::HashMap, io::ErrorKind, os::unix::fs::MetadataExt, path::Path};
+
+#[derive(Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum RefreshFailure {
+    SourceChanged,
+    SourceUnavailable,
+    InvalidExport,
+    RevisionConflict,
+    OverlappingRanges,
+    DuplicateSource,
+    HistoryCorrupt,
+    PublicationFailed,
+    LimitExceeded,
+    VersionMissing,
+    UseRollback,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Marker {
+    reason: RefreshFailure,
+}
+
+// A missing marker is normal. Withdrawal, missing permission, unrecognized
+// states, links and malformed markers all fail closed before opening the file.
+pub(super) fn read_failure(path: &Path) -> Option<Option<RefreshFailure>> {
+    let mut location = path.as_os_str().to_owned();
+    location.push(".status");
+    let location = Path::new(&location);
+    match location.symlink_metadata() {
+        Err(e) if e.kind() == ErrorKind::NotFound => Some(None),
+        Ok(_) => Some(Some(read_snapshot::<Marker>(location, 1024)?.0.reason)),
+        _ => None,
+    }
+}
+
+// Managed files belong to a single non-public directory. Legacy v1 imports
+// retain their documented read behavior.
+pub(super) fn private_location(path: &Path, file: &std::fs::Metadata) -> Option<()> {
+    let parent = path.parent()?;
+    let root = parent.symlink_metadata().ok()?;
+    (parent.canonicalize().ok()? == parent
+        && root.is_dir()
+        && root.mode() & 0o7777 == 0o700
+        && file.is_file()
+        && file.mode() & 0o7777 == 0o600
+        && root.uid() == file.uid()
+        && file.nlink() == 1)
+        .then_some(())
+}
+
+#[derive(Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+enum SourceRole {
+    Body,
+    Data,
+    Guide,
+    View,
+}
+
+#[derive(Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+enum ColumnKind {
+    Text,
+    Identifier,
+    Decimal,
+    Percent,
+    Date,
+}
+
+#[derive(Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+struct LibraryColumn {
+    name: String,
+    label: String,
+    kind: ColumnKind,
+    unit: String,
+    zone: String,
+    missing: Vec<String>,
+}
+
+#[derive(Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub(super) struct LibrarySource {
+    entry_id: String,
+    scope: String,
+    role: SourceRole,
+    revision: String,
+    cutoff_ns: String,
+    export_sha256: String,
+    locator: String,
+    columns: Vec<LibraryColumn>,
+    digest: String,
+}
+
+#[derive(Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub(super) struct LibraryCard {
+    research_id: String,
+    version: u32,
+    template: String,
+    as_of_ns: String,
+    documents: Vec<String>,
+    tables: Vec<String>,
+    hypothesis: String,
+    formula: String,
+    baseline: String,
+    cost_bps: String,
+    counterexamples: Vec<String>,
+    data_gaps: Vec<String>,
+    status: String,
+    calendar: String,
+    cutoffs: String,
+    freeze_rule: String,
+    card_digest: String,
+}
+
+fn sha256(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+}
+
+fn ns(value: &str) -> Option<i64> {
+    if value.starts_with('0') || !value.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    value.parse().ok()
+}
+
+// Match the offline compiler's UTF-8, sorted, compact JSON. Neither timestamp
+// nor display licence renewal changes the identity of an existing research card.
+fn fingerprint(record: &impl Serialize, field: &str, evidence: &impl Serialize) -> Option<String> {
+    let mut value = serde_json::to_value((record, evidence)).ok()?;
+    value[0].as_object_mut()?.remove(field)?;
+    value.sort_all_objects();
+    Some(format!(
+        "{:x}",
+        Sha256::digest(serde_json::to_vec(&value).ok()?)
+    ))
+}
+
+fn valid_cost(value: &str) -> bool {
+    let (whole, fraction) = value.split_once('.').unwrap_or((value, ""));
+    !value.ends_with('.')
+        && !whole.is_empty()
+        && (whole == "0" || !whole.starts_with('0'))
+        && whole
+            .bytes()
+            .chain(fraction.bytes())
+            .all(|n| n.is_ascii_digit())
+        && fraction.len() <= 16
+        && rust_decimal::Decimal::from_str_exact(value)
+            .is_ok_and(|cost| cost <= rust_decimal::Decimal::from(1000))
+}
+
+fn described(value: &str, max: usize) -> bool {
+    !value.trim().is_empty() && text(value, max)
+}
+
+impl LibraryColumn {
+    fn valid(&self, name: &str) -> bool {
+        self.name == name
+            && label(&self.label)
+            && described(&self.unit, 64)
+            && (!matches!(self.kind, ColumnKind::Percent) || self.unit == "%")
+            && text(&self.zone, 64)
+            && (!matches!(self.kind, ColumnKind::Date) || !self.zone.is_empty())
+            && (self.zone.is_empty() || self.zone.parse::<chrono_tz::Tz>().is_ok())
+            && self.missing.len() <= 12
+            && self.missing.iter().all(|s| text(s, 64))
+            && self.missing.iter().collect::<HashSet<_>>().len() == self.missing.len()
+    }
+}
+
+impl LibraryCard {
+    fn valid(&self, sources: &HashMap<&str, &LibrarySource>) -> Option<()> {
+        let id = &self.research_id;
+        let cutoff = ns(&self.as_of_ns)?;
+        if !(1..=48).contains(&id.len())
+            || !id.as_bytes()[0].is_ascii_lowercase()
+            || !id
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+            || !(1..=1_000_000).contains(&self.version)
+            || !matches!(
+                self.template.as_str(),
+                "prediction-audit-v1"
+                    | "drawdown-audit-v1"
+                    | "expiry-pricing-v1"
+                    | "intraday-direction-v1"
+                    | "event-surprise-v1"
+            )
+            || !matches!(
+                self.status.as_str(),
+                "historical" | "awaiting_data" | "refuted"
+            )
+            || self.status == "awaiting_data" && self.data_gaps.is_empty()
+            || self.counterexamples.is_empty()
+            || !valid_cost(&self.cost_bps)
+            || ![
+                &self.hypothesis,
+                &self.formula,
+                &self.baseline,
+                &self.calendar,
+                &self.cutoffs,
+                &self.freeze_rule,
+            ]
+            .iter()
+            .all(|v| described(v, 2048))
+            || ![&self.counterexamples, &self.data_gaps]
+                .iter()
+                .all(|items| items.len() <= 48 && items.iter().all(|v| described(v, 1024)))
+        {
+            return None;
+        }
+        let mut used = HashSet::new();
+        let mut digests = Vec::new();
+        for (entries, docs) in [(&self.documents, true), (&self.tables, false)] {
+            if !(1..=100).contains(&entries.len()) {
+                return None;
+            }
+            for entry in entries {
+                let source = sources.get(entry.as_str())?;
+                if !used.insert(entry)
+                    || matches!(source.role, SourceRole::Body) != docs
+                    || ns(&source.cutoff_ns)? > cutoff
+                {
+                    return None;
+                }
+                digests.push(&source.digest);
+            }
+        }
+        (fingerprint(self, "card_digest", &digests)? == self.card_digest).then_some(())
+    }
+}
+
+impl ResearchLibrary {
+    pub(super) fn valid_evidence(&self) -> bool {
+        if self.version == 1 {
+            return self.sources.is_none() && self.cards.is_none() && self.valid_until.is_none();
+        }
+        let (Some(entries), Some(cards), Some(until)) =
+            (&self.sources, &self.cards, self.valid_until)
+        else {
+            return false;
+        };
+        if until <= Utc::now()
+            || until <= self.published_at
+            || entries.len() != self.documents.len() + self.tables.len()
+            || !(1..=100).contains(&cards.len())
+        {
+            return false;
+        }
+        let mut by_id = HashMap::new();
+        let now = Utc::now().timestamp_nanos_opt().unwrap_or(0);
+        let day_limit = self
+            .as_of
+            .and_hms_opt(23, 59, 59)
+            .unwrap()
+            .and_utc()
+            .timestamp();
+        for source in entries {
+            if by_id.insert(source.entry_id.as_str(), source).is_some()
+                || !sha256(&source.scope)
+                || !sha256(&source.export_sha256)
+                || !described(&source.revision, 160)
+                || !label(&source.locator)
+                || ns(&source.cutoff_ns).is_none_or(|v| v > now || v / 1_000_000_000 > day_limit)
+            {
+                return false;
+            }
+        }
+        for doc in &self.documents {
+            let Some(source) = by_id.get(doc.id.as_str()) else {
+                return false;
+            };
+            if !matches!(source.role, SourceRole::Body)
+                || !source.columns.is_empty()
+                || fingerprint(source, "digest", doc).as_ref() != Some(&source.digest)
+            {
+                return false;
+            }
+        }
+        for table in &self.tables {
+            let Some(source) = by_id.get(table.id.as_str()) else {
+                return false;
+            };
+            if matches!(source.role, SourceRole::Body)
+                || source.columns.len() != table.columns.len()
+                || !source
+                    .columns
+                    .iter()
+                    .zip(&table.columns)
+                    .all(|(c, name)| c.valid(name))
+                || fingerprint(source, "digest", table).as_ref() != Some(&source.digest)
+            {
+                return false;
+            }
+        }
+        let mut plans = HashSet::new();
+        cards.iter().all(|c| {
+            plans.insert(&c.research_id)
+                && ns(&c.as_of_ns).is_some_and(|v| v <= now && v / 1_000_000_000 <= day_limit)
+                && c.valid(&by_id).is_some()
+        })
+    }
+}

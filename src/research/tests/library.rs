@@ -155,3 +155,182 @@ fn config_disallows_relative_paths_and_public_content() {
     .unwrap();
     assert!(ops.validate(root.path()).is_ok());
 }
+
+fn private_example(root: &Path) -> std::path::PathBuf {
+    let result = std::process::Command::new("python3")
+        .args([
+            "-I",
+            "-B",
+            "tests/test_research_library_sources.py",
+            "--sample",
+        ])
+        .arg(root)
+        .output()
+        .unwrap();
+    assert!(result.status.success(), "synthetic library compilation");
+    root.join("published/library.json")
+}
+
+#[tokio::test]
+async fn managed_copy_requires_a_private_location_and_single_link() {
+    use std::os::unix::fs::PermissionsExt;
+    let scratch = tempfile::tempdir().unwrap();
+    let file = private_example(scratch.path());
+    let web = gateway(Some(&file));
+    let denied = || async {
+        web.json(
+            web.admin(Request::get(PATH)),
+            Value::Null,
+            StatusCode::SERVICE_UNAVAILABLE,
+        )
+        .await;
+    };
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o644)).unwrap();
+    denied().await;
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+    let parent = file.parent().unwrap();
+    fs::set_permissions(parent, fs::Permissions::from_mode(0o755)).unwrap();
+    denied().await;
+    fs::set_permissions(parent, fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(web.get(PATH).await["version"], 2);
+    fs::hard_link(&file, scratch.path().join("second")).unwrap();
+    denied().await;
+}
+
+#[tokio::test]
+async fn signed_in_reader_sees_only_bound_evidence_and_safe_stale_codes() {
+    let scratch = tempfile::tempdir().unwrap();
+    let file = private_example(scratch.path());
+    let web = gateway(Some(&file));
+    let clean: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+    assert_eq!(web.get(PATH).await, clean);
+    assert_eq!(clean["cards"][0]["version"], 1);
+    assert_eq!(clean["cards"][0]["as_of_ns"], "1111111111111111111");
+    assert_eq!(clean["tables"][1]["rows"][0][3], "9007199254740993");
+    let status = file.with_file_name("library.json.status");
+    fs::write(&status, r#"{"reason":"source_changed"}"#).unwrap();
+    let mut stale = web.get(PATH).await;
+    assert_eq!(
+        stale.as_object_mut().unwrap().remove("stale_reason"),
+        Some(json!("source_changed"))
+    );
+    assert_eq!(stale, clean);
+    for reason in ["revoked", "access_expired", "secret details"] {
+        fs::write(&status, json!({"reason":reason}).to_string()).unwrap();
+        let error = web
+            .json(
+                web.admin(Request::get(PATH)),
+                Value::Null,
+                StatusCode::SERVICE_UNAVAILABLE,
+            )
+            .await;
+        assert_eq!(error["error"]["code"], "library_unavailable");
+        assert!(!error.to_string().contains(reason));
+    }
+    fs::remove_file(&status).unwrap();
+    std::os::unix::fs::symlink(&file, &status).unwrap();
+    web.json(
+        web.admin(Request::get(PATH)),
+        Value::Null,
+        StatusCode::SERVICE_UNAVAILABLE,
+    )
+    .await;
+    fs::remove_file(&status).unwrap();
+    for (pointer, value) in [
+        ("/valid_until", json!("2000-01-01T00:00:00Z")),
+        ("/version", json!(1)),
+        ("/sources/0/cutoff_ns", json!(1111111111111111110u64)),
+        ("/sources/0/revision", json!("another")),
+        ("/cards/0/cost_bps", json!("0.0004")),
+        ("/cards/0/tables", json!(["article"])),
+        ("/cards/0/status", json!("approved")),
+        (
+            "/documents/0/source_url",
+            json!("https://docs.google.com/document/d/doc/edit?tab=t.0&extra=1"),
+        ),
+        ("/tables/0/rows/0/0", json!("altered")),
+        ("/tables/1/rows/0/1", json!("7.5%")),
+        ("/documents/0/sections/0/body", json!("replacement")),
+    ] {
+        let mut candidate = clean.clone();
+        *candidate.pointer_mut(pointer).unwrap() = value;
+        fs::write(&file, candidate.to_string()).unwrap();
+        web.json(
+            web.admin(Request::get(PATH)),
+            Value::Null,
+            StatusCode::SERVICE_UNAVAILABLE,
+        )
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn library_does_not_accept_an_invalidated_browser_session() {
+    let scratch = tempfile::tempdir().unwrap();
+    let file = scratch.path().join("library.json");
+    fs::write(&file, sample().to_string()).unwrap();
+    let web = gateway(Some(&file));
+    let session = "/api/v1/admin/session";
+    let response = web
+        .send(
+            web.admin(Request::post(session))
+                .header(header::ORIGIN, ORIGIN),
+            Body::empty(),
+        )
+        .await;
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let cookie = response.headers()[header::SET_COOKIE]
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_owned();
+    let receipt: Value =
+        serde_json::from_slice(&to_bytes(response.into_body(), 4096).await.unwrap()).unwrap();
+    let with_cookie = |request: Builder, origin: &str| {
+        request
+            .header(header::ORIGIN, origin)
+            .header(header::COOKIE, &cookie)
+    };
+    assert_eq!(
+        web.json(
+            with_cookie(Request::get(PATH), ORIGIN),
+            Value::Null,
+            StatusCode::OK
+        )
+        .await,
+        sample()
+    );
+    for verb in [Method::GET, Method::HEAD] {
+        let denied = web
+            .send(
+                with_cookie(
+                    Request::builder().method(verb).uri(PATH),
+                    "https://other.example.test",
+                ),
+                Body::empty(),
+            )
+            .await;
+        assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+        assert_eq!(denied.headers()[header::CACHE_CONTROL], "no-store");
+    }
+    let logout = web
+        .send(
+            with_cookie(Request::delete(session), ORIGIN)
+                .header("x-csrf-token", receipt["csrf_token"].as_str().unwrap()),
+            Body::empty(),
+        )
+        .await;
+    assert_eq!(logout.status(), StatusCode::NO_CONTENT);
+    for verb in [Method::GET, Method::HEAD] {
+        let old = web
+            .send(
+                with_cookie(Request::builder().method(verb).uri(PATH), ORIGIN),
+                Body::empty(),
+            )
+            .await;
+        assert_eq!(old.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(old.headers()[header::CACHE_CONTROL], "no-store");
+    }
+}

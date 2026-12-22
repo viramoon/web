@@ -1,0 +1,85 @@
+# 研究资料的受控离线导入
+
+授权的读取器只把选定内容写入暂存目录。Web 在收到管理员请求时读取本机快照。两端都没有远程搜索或按标题猜测文件的功能。原件、导出、索引、许可、来源定位和研究卡全部按私有数据管理。接口行为见 [API](api.md#私有研究资料库)，取舍见 [ADR-0004](adr/ADR-0004-library-sources.md)。
+
+## 用合成数据走通
+
+在非生产 Linux 主机用 Python 3.11 以上版本和系统 IANA 时区库运行。并发控制使用本地文件系统上的 `flock`、`fsync` 和同目录原子替换。下列命令在 Web 仓库运行。发布包只需安装 [research_library.py](../scripts/research_library.py) 这一个文件，替换 `TOOL` 的绝对路径即可。`tests/` 只生成合成示例。
+
+~~~sh
+umask 077
+DEMO="$(mktemp -d)"
+TOOL="$PWD/scripts/research_library.py"
+python3 -I -B tests/test_research_library_sources.py --sample "$DEMO"
+SOURCE="$DEMO/exports/manifest.json"
+POLICY="$DEMO/authorized/access.json"
+DEST="$DEMO/published/library.json"
+python3 -I -B "$TOOL" --dry-run "$SOURCE" "$DEST" --policy "$POLICY"
+python3 -I -B "$TOOL" --publish "$SOURCE" "$DEST" --policy "$POLICY"
+python3 -I -B "$TOOL" --verify "$DEST" --policy "$POLICY"
+~~~
+
+示例已发布过一次。预期为一篇、两区、三行、一张卡，增删改均为零，重发返回 `unchanged`，回读返回 `verified`。合成许可只准显示。用 `--typed` 导出计算输入会被拒绝。合成表的两个区域各自指定表头，覆盖前导空行、说明、百分比、精确小数、长编号与公式样式文本。完整可运行结构在 [example](../tests/test_research_library_sources.py) 中。
+
+## 授权和读取边界
+
+1. 由资料管理者逐项确认只读范围、使用目的、允许的衍生用途和到期点。快照用于管理员阅读，导出计算输入需单独许可。操作员在独立的 `library-access.v1` 记录 `valid_until` 和 `sources`。到期点采用 UTC 整秒 `YYYY-MM-DDTHH:MM:SSZ`。每项填写 `parent_id`、`file_id`、`tab` 或 `gid` 之一，以及布尔值 `display`、`derive`。每个身份最多一项，缺省不授权。此文件只反映已经核对的许可，工具不签发权限，不读取云端 ACL。
+2. 每批按父目录分页列出原件，对照目录、文件 ID、文档标签或工作表 gid。标题仅供复查。相同显示名可以对应不同身份。重复身份或无法确认的同名项须隔离，先以核验后的清单重跑。移动目录、改名或重排后重新确认身份、修订和区域。不得移动、编辑、评论或共享原件。快捷方式、站点备份和主机安装用的同步配置均不参与读取。
+3. 用获准的结构化读取器选取 Docs 的指定标签和 Sheets 的单独页签。读取前后核实修订、父目录与标签未变。Sheets 的范围请求要对照页签元数据，将原始行列坐标补齐，使用显示字符串。不确定是否跨修订时丢弃本次暂存结果。对每个原始导出文件按字节计算小写 SHA-256，独立复核来源。自填相同的 ID 和摘要不能证明来源可信。
+4. 暂存、许可、发布、计算用四个物理隔离的私有目录，各自 0700，普通文件 0600，同一运行用户持有。命令使用绝对路径，禁止软硬链接、公共静态目录、仓库、诊断与自动备份。计算输入、正式报告、策略、历史主副本、凭据、灾备分别按自己的许可管理。不要把真实导出或输出摘要写进日志。示例与调试仅用合成数据。
+
+## 版本化输入
+
+`library-sources.v2` 的顶层键为 `schema`、`target_version`（整数 2）、`as_of`（UTC 截止日）、`sources` 和 `cards`。JSON 使用 UTF-8。禁止重复键、额外配置和执行指令。
+
+| 对象 | 必填项及约束 |
+| --- | --- |
+| 来源 | 一个身份一项，含与许可一致的身份字段，`kind` 为 `kol` 或 `strategy`，`revision` 为已核修订，`cutoff_ns` 为数据实际可见截止点。`input` 为清单同目录单一文件名，`sha256` 为该文件的原始字节摘要。`views` 给出阅读区域 |
+| 导出 | 身份字段与 `observed_revision` 再次核对清单。另含原始 `title` 和 `body` 或 `values`。文档保留选中标签的结构化 `body.content`，表格使用从 A1 对齐的显示值二维数组，元素为字符串或空值。说明和前导空行须保留坐标，尾部预留区可裁剪 |
+| 阅读区 | 全局稳定且唯一的 `id`、阅读 `title` 与 `role`。文档只有一个 `body` 区，按序保留标题、纯文本和矩形文内表。批注、图片与样式留在原件 |
+| 表格区 | `role` 为 `data`、`guide` 或 `view`。`description` 记录口径或区域前说明。`first_column`、`first_row`、`last_row` 从 1 起算，包含终点，区域不得相交。`header_row` 在数据之前，只有导读允许 0，此时用列字母核对。`columns` 指定连续列，`date_column`、`category_column` 可选并指向展示列名 |
+| 列 | `label` 对应原始表头，重名列用互异的 `name` 消歧。`kind` 可用 `text`、`identifier`、`decimal`、`percent`、`date`。`unit` 显式给出，百分数用 `%`。`zone` 为 IANA 时区，非日期可留空。`missing` 为逐字匹配的空值串数组，不把零当缺失 |
+| 研究卡 | `research_id`、单调递增的整数 `version`、`template`、`as_of_ns`、`documents` 和 `tables` 关联具体条目。`hypothesis`、`formula`、`baseline`、`calendar`、`cutoffs`、`freeze_rule` 说明样本、假设、公式、基准、日历、窗口切分和冻结规则。`cost_bps` 为精确基点字符串。`counterexamples` 至少一项，`data_gaps` 记录缺失资料，含未知成本。状态 `status` 仅允许 `historical`、`awaiting_data` 或 `refuted`，待数据必须列明缺口 |
+
+所有纳秒值为正的 UTC 十进制字符串。来源时点不能晚于关联卡，二者均不超过现在和截止日。模板名限 `prediction-audit-v1`、`drawdown-audit-v1`、`expiry-pricing-v1`、`intraday-direction-v1`、`event-surprise-v1`。模板名只定位研究意图，能否预览、运行和回读由对应版本的 Finance 契约决定。导入不创建计划、不执行公式、不授权 Paper 或 Live。历史导入不等于独立复现。缺失成本不得当作零成本证据。
+
+## 对账、发布和回读
+
+`--dry-run` 只在本机核对许可、导出摘要、定位、区域、类型、预算、卡版本和历史，返回计数及是否已有同版本。空白行在选定区域内保留原位。行数包含导读与重复视图，不代表独立样本。拒绝超过 6 MiB 的单项导出、累计超过 24 MiB 的原始导出，阅读快照仍按 6 MiB、100 篇、100 表、每表 48 列及 20,000 行、全库 240,000 个数据单元格限制。大规模事件与行情留在独立研究存储。
+
+`--publish` 在目标目录加锁。每次重核导出字节，复用版本、字段、范围和类型均未变的已验证阅读区。清单来源顺序和暂存文件名不影响版本。精确来源摘要绑定阅读内容、定位、原始导出摘要、修订、时点和列规则。`card_digest` 为卡片正文与所列文档、表格的有序来源摘要共同计算的 SHA-256。编码为排序键、紧凑 UTF-8 JSON。绑定内容变化必须升卡版本。同一逻辑版本写入不同内容报 `revision_conflict`。
+
+`DEST.versions/` 内按内容摘要保存版本，`index.json` 登记当前版本、许可范围、卡历史和选择条件。重发不新增版本，续期不改卡摘要。临时索引 `next.json` 与阅读副本一致才可接续。替换后按字节回读并提交索引，`--verify` 再按当前许可核对归档和阅读副本。禁止记录索引、URL、原始值或摘要。
+
+首次接入将 `WEB_RESEARCH_LIBRARY_FILE` 指向 `DEST` 并按部署流程重启 Web。管理员访问 `/research-library`，检查 `GET /api/v1/research/library` 的截止日、来源、区域、显示精度和研究卡。前端按文本显示，退出后清空私有视图。旧前端只支持 v1 时保持使用[独立的 v1 文件](../RUNBOOK.md#私有研究资料库)，等客户端和 Web 均支持 v2 后再切换。不得把旧服务直接指向受时限和撤权标记管理的目录。
+
+## 回滚、撤权与诊断
+
+| 结果 | 操作 |
+| --- | --- |
+| `source_changed`、`duplicate_source`、`overlapping_ranges`、`invalid_export`、`source_unavailable` | 复核原件身份、修订、表头、权限与摘要，重新导出。原有获准副本仍可读，状态来自 `DEST.status` |
+| `limit_exceeded`、`revision_conflict`、`use_rollback` | 缩小授权阅读集、补正确的卡版本或显式回滚已有版本。不要改大容量上限 |
+| `history_corrupt`、`publication_failed`、`version_missing` | 停止写入，复核空间、属主、权限和索引。只有仍获准且摘要一致的历史可恢复。必要时在独立新目录从核准材料重建 |
+| `access_unavailable`、过期或撤权 | 立即停止访问。读取服务不轮询云端授权。主动撤权时先停同步并撤下许可，立即运行 `--revoke`。到期后 Web 自行拒绝。许可损坏导致发布关闭读取，确认后重发或撤销 |
+| `library_unconfigured`、`library_unavailable` | 核对路径、私有权限、期限、状态文件、快照与并发。Web 只给固定错误，不泄露内部路径。无效状态和关闭标记均拒绝读取 |
+
+仅在仍有完整许可时，从私有索引选取已核准的 `VERSION`。以下为互相独立的管理操作。
+
+~~~sh
+python3 -I -B "$TOOL" --rollback "$VERSION" "$DEST" --policy "$POLICY"
+python3 -I -B "$TOOL" --verify "$DEST" --policy "$POLICY"
+python3 -I -B "$TOOL" --revoke "$DEST"
+~~~
+
+`--dry-run` 和 `--verify` 不撤权也不更新状态。`--publish` 与 `--rollback` 发现历史范围缩小或许可过期时，执行与 `--revoke` 相同的关闭操作。先写拒绝读取标记，再删除可确认归属的受管阅读副本和历史。保留标记，不手工删除。遇到损坏先阻断，再由管理者核查残留。导出原件、计算输入、报告和其他备份必须按各自许可另行处理。恢复显示需重新确认许可并显式发布。
+
+## 独立计算输入和旧包核对
+
+`--typed` 需要每个数据来源均有 `display` 与 `derive`，目标文件必须还不存在。`library-values.v1` 仅输出 `data` 区、来源定位、列规则、阅读版本和有效期。百分数去掉百分号并保留百分单位，小数去千分位且保留小数位，两者仍为字符串。日期要求 `YYYY-MM-DD`，编号不转数值，声明的缺失值才转 `null`。调用方使用 Decimal，另行核实计算许可和数据时点。
+
+~~~sh
+python3 -I -B "$TOOL" --typed "$SOURCE" "$NEW_VALUES" --policy "$POLICY"
+python3 -I -B "$TOOL" --verify-archive "$ZIP" --sha256-file "$CHECKSUM"
+~~~
+
+旧阅读包须独立核对外部 SHA-256，`CHECKSUM` 是私有普通文件，只含小写十六进制摘要。单独设置 `TMPDIR` 指向受控暂存目录。命令核对包内摘要和成员边界，仅将 `source/` 的普通 JSON、CSV 文件按单层文件名暂存，重建后仅忽略 `published_at` 比较 `library.json`。不托管 HTML，不执行附件。其他归档、脚本和批量历史不在此命令范围。合成回归见 `python3 -B -m unittest discover -s tests -p 'test_research_library*.py'` 和 `cargo test --locked research::tests::library`。

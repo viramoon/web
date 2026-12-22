@@ -26,6 +26,8 @@ CI 对同一提交导出两次，并与仓库中的[快照](../openapi/web.opena
 
 导出时使用 OpenAPI 的 `components.responses` 表示重复的通用错误响应，保留各操作的状态码、专用说明和响应头。相同的 U64Text 约束与重复参数使用组件引用。只有响应和参数的内部引用名使用短键，不改变字段名、参数名、模型名和操作 ID。仅查询参数的可选标记使用 OpenAPI 缺省值，必填参数与操作权限仍显式声明。导出测试将引用和默认值还原后与原对象逐项比对。
 
+浏览器导出器最后将每个完全相同的通用 JSON 错误引用指向本文件根扩展 `#/x-error`。扩展值为完整的 OpenAPI Response Object。原有响应组件保留，以维持生成类型名。含专属描述、响应头或其他 schema 的响应独立保留。导出器测试逆向展开短引用后逐项比对，另用锁定的 Hey API 生成客户端核对类型与调用。详见 [ADR-0004](adr/ADR-0004-library-sources.md)。
+
 本仓 CI 在临时目录校验导出内容，校验结果只显示状态。web 导出使用排序键和紧凑 JSON，保留上游 JSON Schema 关键字并符合 WG 的 256 KiB 文件上限。OpenAPI 中的 example、examples 和生成客户端的样例须登记合成来源。生成快照与客户端仍使用各自的既有导出和再生成流程。
 
 ## finance 契约版本
@@ -133,6 +135,10 @@ finance 返回 `state: unavailable` 和原因时，旧作业、尚无成功结�
 `GET /api/v1/research/library` 返回策略研究和 KOL 复核的只读快照。GET 和 HEAD 沿用研究区管理员 Bearer 或同源会话检查，任何响应均带 `Cache-Control: no-store`。无鉴权返回 401，来源不符返回 403。接口不接受查询字符串，带查询返回 422。未设置路径返回 503 `library_unconfigured`，文件缺失、超限、解析失败或并发读取已满返回 503 `library_unavailable`。错误响应不含路径或正文。资料库的可用性不影响策略接口。
 
 版本 1 的 `as_of` 是资料截止日，`published_at` 是生成快照的 UTC 时刻。`documents` 和 `tables` 各最多 100 项，跨两组共用唯一的 `id`。分类 `kind` 取 `strategy` 或 `kol`。`sections` 按阅读顺序保留标题、纯文本及带表头的二维表。`columns` 与 `rows` 保存原表的列名及显示字符串，`date_column` 和 `category_column` 为可选筛选列名。金额、小数位和长编号保留原文。客户端只能按文本呈现正文及单元格。资料来源只允许固定 Google Docs 或 Sheets 编辑路径，工作表可带数字 gid。
+
+版本 2 保留相同的文档、表格与容量约束。文档链接要求显式标签，表格链接要求数字 gid。新增 `sources` 按 `entry_id` 指向文档或阅读区，带修订、摘要、UTC 纳秒截止、角色、列规则和 `locator`。正文定位为 `sections:起序-止序`，表格为 `A1区域@表头行号`。`cards` 按 `research_id`、`version` 和 `card_digest` 绑定假设、出处和历史复核状态。研究计划须另走受限预览与确认流程。`valid_until` 到期即拒绝。若刷新失败但旧副本仍获准，响应可能含 `stale_reason`，应显示旧版本和原因。撤权、不可识别状态、位置权限或来源摘要错误统一为 503 `library_unavailable`。
+
+[版本化来源规范](library.md)提供独立工具、合成样例、回滚和撤权步骤。v1 的兼容导入保留如下。
 
 使用[离线导入说明](../RUNBOOK.md#私有研究资料库)生成快照。文件总量上限为 6 MiB，单表最多 48 列、20,000 条记录，全库最多 240,000 个数据单元格。入口不连接外部文档服务，不接收文件名、网址或凭据。
 

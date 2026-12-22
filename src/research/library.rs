@@ -13,6 +13,9 @@ use std::collections::HashSet;
 use tokio::sync::Semaphore;
 use utoipa::ToSchema;
 
+mod evidence;
+use evidence::{LibraryCard, LibrarySource, RefreshFailure, read_failure};
+
 pub(super) const PATH: &str = "/api/v1/research/library";
 const LIMIT: u64 = 6 * 1024 * 1024;
 static READERS: Semaphore = Semaphore::const_new(3);
@@ -67,6 +70,15 @@ pub(crate) struct ResearchLibrary {
     published_at: DateTime<Utc>,
     documents: Vec<LibraryDocument>,
     tables: Vec<LibraryTable>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sources: Option<Vec<LibrarySource>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cards: Option<Vec<LibraryCard>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    valid_until: Option<DateTime<Utc>>,
+    // Only the status file written by the importer controls the warning.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stale_reason: Option<RefreshFailure>,
 }
 
 fn valid_id(id: &str) -> bool {
@@ -85,7 +97,7 @@ fn label(value: &str) -> bool {
 }
 
 // Use a canonical HTTPS path. Reject embedded credentials, redirects and arbitrary queries.
-fn source(value: &str, spreadsheet: bool) -> bool {
+fn source(value: &str, spreadsheet: bool, version: u8) -> bool {
     let prefix = if spreadsheet {
         "https://docs.google.com/spreadsheets/d/"
     } else {
@@ -98,7 +110,10 @@ fn source(value: &str, spreadsheet: bool) -> bool {
         && id
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
-        && (suffix == "edit"
+        && (suffix == "edit" && version == 1
+            || (!spreadsheet
+                && version == 2
+                && suffix.strip_prefix("edit?tab=").is_some_and(valid_id))
             || (spreadsheet
                 && suffix.strip_prefix("edit#gid=").is_some_and(|x| {
                     !x.is_empty()
@@ -123,14 +138,15 @@ impl ResearchLibrary {
     fn valid(&self) -> bool {
         let mut names = HashSet::new();
         let mut slots = 240_000;
-        self.version == 1
+        self.stale_reason.is_none()
+            && matches!(self.version, 1 | 2)
             && self.documents.len() <= 100
             && self.tables.len() <= 100
             && self.documents.iter().all(|d| {
                 valid_id(&d.id)
                     && names.insert(&d.id)
                     && label(&d.title)
-                    && source(&d.source_url, false)
+                    && source(&d.source_url, false, self.version)
                     && (1..=200).contains(&d.sections.len())
                     && d.sections.iter().all(|s| {
                         label(&s.heading)
@@ -147,7 +163,7 @@ impl ResearchLibrary {
                     && names.insert(&t.id)
                     && label(&t.title)
                     && text(&t.description, 2048)
-                    && source(&t.source_url, true)
+                    && source(&t.source_url, true, self.version)
                     && t.columns.iter().all(|c| label(c))
                     && t.columns.iter().collect::<HashSet<_>>().len() == t.columns.len()
                     && [&t.date_column, &t.category_column]
@@ -156,6 +172,7 @@ impl ResearchLibrary {
                         .all(|key| t.columns.contains(key))
                     && rectangular(&t.rows, t.columns.len(), &mut slots)
             })
+            && self.valid_evidence()
     }
 }
 
@@ -192,8 +209,18 @@ pub(crate) async fn research_library(
     let permit = READERS.try_acquire().map_err(|_| unavailable())?;
     tokio::task::spawn_blocking(move || {
         let _permit = permit;
-        let (data, _) = read_snapshot::<ResearchLibrary>(&path, LIMIT)?;
-        data.valid().then_some(Json(data))
+        // Check for withdrawn access before opening any content, and once
+        // more after validation in case a revocation raced the read.
+        read_failure(&path)?;
+        let (mut data, file) = crate::ops::read_snapshot_file::<ResearchLibrary>(&path, LIMIT)?;
+        if data.version == 2 {
+            evidence::private_location(&path, &file)?;
+        }
+        if !data.valid() {
+            return None;
+        }
+        data.stale_reason = read_failure(&path)?;
+        Some(Json(data))
     })
     .await
     .ok()
