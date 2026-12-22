@@ -217,6 +217,67 @@ async fn uncertain_registration_and_control_are_never_retried() {
 }
 
 #[tokio::test]
+async fn exact_unit_bounds_and_signed_zero_survive_the_gateway() {
+    let mut item = completed();
+    let finding = &mut item["progress"]["finding"];
+    finding["rank_ic"] = json!("-0001.0000E+0");
+    finding["drawdown"] = json!("0.00E-32");
+    finding["net_return"] = json!("-1000E-3");
+    finding["benchmark"] = json!("1.0000000000000000000000000000000001");
+    finding["turnover"] = json!("-0E99999");
+    let response = json!({"items":[item]});
+    let expected = response.clone();
+    let web =
+        Gateway::new(Router::new().route(STUDIES, get(move || async move { Json(response) })))
+            .await;
+    let data = web
+        .json(
+            web.admin(Request::get(STUDIES)),
+            Value::Null,
+            StatusCode::OK,
+        )
+        .await;
+    assert_eq!(data, expected);
+}
+
+#[tokio::test]
+async fn self_consistent_digest_does_not_authorize_invalid_preview_fields() {
+    for (name, value) in [
+        ("train", json!(0)),
+        ("train", json!(12)),
+        ("validation", json!(0)),
+        ("validation", json!(58)),
+        ("expires_at", json!(0)),
+        ("seed", json!(4_000_000_000_u64)),
+        ("priority", json!(10)),
+        ("cpu_fallback", json!(true)),
+        ("cost_bps", json!("-25")),
+        ("cost_bps", json!("1000.0000000000000001")),
+        ("cost_bps", json!("01")),
+        ("cost_bps", json!("0.")),
+        ("cost_bps", json!("1E2")),
+        ("cost_bps", json!("0.00000000000000001")),
+    ] {
+        let mut spec = canonical();
+        spec[name] = value;
+        let content = spec.to_string();
+        let mut preview = plan();
+        preview["digest"] = json!(format!("{:x}", Sha256::digest(content.as_bytes())));
+        preview["canonical"] = json!(content);
+        let web = Gateway::new(
+            Router::new().route(STUDY_PREVIEW, post(move || async move { Json(preview) })),
+        )
+        .await;
+        web.json(
+            web.admin(Request::post(STUDY_PREVIEW)),
+            json!({"content":content}),
+            StatusCode::BAD_GATEWAY,
+        )
+        .await;
+    }
+}
+
+#[tokio::test]
 async fn mismatched_receipts_and_untrusted_projection_fields_fail_closed() {
     for (pointer, value) in [
         ("/plan/digest", json!("a".repeat(64))),
@@ -224,6 +285,25 @@ async fn mismatched_receipts_and_untrusted_projection_fields_fail_closed() {
         ("/progress/permission", json!("report_approved")),
         ("/progress/revision", json!(2)),
         ("/progress/finding/net_return", json!("private-detail")),
+        (
+            "/progress/finding/net_return",
+            json!("-1.0000000000000000000000000000000001"),
+        ),
+        ("/progress/finding/benchmark", json!("-25E-1")),
+        ("/progress/finding/turnover", json!("-2")),
+        ("/progress/finding/drawdown", json!("1E-30")),
+        ("/progress/finding/drawdown", json!("-1001E-3")),
+        (
+            "/progress/finding/rank_ic",
+            json!("1.0000000000000000000000000000000001"),
+        ),
+        ("/progress/finding/rank_ic", json!("8")),
+        ("/progress/finding/rank_ic", json!("0E123456")),
+        ("/progress/finding/rank_ic", json!("0".repeat(41))),
+        (
+            "/progress/synced_at",
+            json!(chrono::Utc::now().timestamp() + 600),
+        ),
         ("/progress/accepted", json!([2, 5, 11])),
         ("/progress/sessions/0/session", json!("private-node")),
         ("/progress/report", json!("private-path")),

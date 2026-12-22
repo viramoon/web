@@ -145,7 +145,9 @@ fn safe_preview(preview: &models::StudyPreview) -> bool {
     let Some(fields) = doc.as_object() else {
         return false;
     };
-    let (Some(trials), Some(size), Some(retries)) = (
+    let (Some(train), Some(validation), Some(trials), Some(size), Some(retries)) = (
+        doc["train"].as_u64(),
+        doc["validation"].as_u64(),
         doc["trials"].as_u64(),
         doc["batch_size"].as_u64(),
         doc["retries"].as_u64(),
@@ -154,6 +156,14 @@ fn safe_preview(preview: &models::StudyPreview) -> bool {
     };
     fields.len() == 19
         && (1..=1_000_000).contains(&preview.version)
+        && (5..=12_000).contains(&train)
+        && (3..=12_000).contains(&validation)
+        && (doc["snapshot"] != "synthetic" || train + validation <= 117)
+        && doc["seed"].as_u64().is_some_and(|n| n <= i32::MAX as u64)
+        && doc["priority"].as_u64().is_some_and(|n| n <= 9)
+        && doc["expires_at"]
+            .as_i64()
+            .is_some_and(|n| (1..=1_i64 << 40).contains(&n))
         && (1..=12).contains(&trials)
         && (1..=trials).contains(&size)
         && retries <= 4
@@ -168,7 +178,9 @@ fn safe_preview(preview: &models::StudyPreview) -> bool {
         && doc["snapshot"]
             .as_str()
             .is_some_and(|s| s == "synthetic" || hex(s, 64))
-        && doc["cpu_fallback"].is_boolean()
+        && doc["cpu_fallback"]
+            .as_bool()
+            .is_some_and(|fallback| !fallback || doc["compute"] == "prefer_gpu")
         && matches!(doc["budget"].as_str(), Some("exclusive" | "bounded"))
         && matches!(
             doc["compute"].as_str(),
@@ -178,49 +190,87 @@ fn safe_preview(preview: &models::StudyPreview) -> bool {
             doc["method"].as_str(),
             Some("grid" | "sobol" | "random" | "bayes")
         )
-        && doc["cost_bps"]
-            .as_str()
-            .is_some_and(|s| s.len() <= 21 && decimal(s))
+        && doc["cost_bps"].as_str().is_some_and(cost)
         && doc["lookbacks"].as_array().is_some_and(|a| {
             (trials as usize..=12).contains(&a.len())
                 && a.windows(2).all(|v| v[0].as_u64() < v[1].as_u64())
-                && a.iter()
-                    .all(|v| v.as_u64().is_some_and(|x| (2..=252).contains(&x)))
+                && a.iter().all(|v| {
+                    v.as_u64()
+                        .is_some_and(|x| (2..=252).contains(&x) && x + 3 <= train)
+                })
         })
-        && [
-            "train",
-            "validation",
-            "seed",
-            "trials",
-            "batch_size",
-            "priority",
-            "retries",
-            "expires_at",
-        ]
-        .iter()
-        .all(|k| doc[*k].as_u64().is_some_and(|x| x <= (1 << 40)))
 }
 
 fn digits(s: &str) -> bool {
     !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())
 }
 
-fn decimal(text: &str) -> bool {
+fn cost(text: &str) -> bool {
+    let (whole, fraction) = text.split_once('.').unwrap_or((text, ""));
+    !text.ends_with('.')
+        && digits(whole)
+        && (whole.len() == 1 || !whole.starts_with('0'))
+        && fraction.len() <= 16
+        && fraction.bytes().all(|b| b.is_ascii_digit())
+        && (whole.len() <= 3 || (whole == "1000" && fraction.trim_matches('0').is_empty()))
+}
+
+// The research context can exceed rust_decimal's precision. Compare the
+// position of the first nonzero digit with the decimal point after applying
+// the exponent. Do not round away a violation at the last significant digit.
+struct Bounds {
+    sign: i8,
+    within_unit: bool,
+}
+
+fn bounds(text: &str) -> Option<Bounds> {
     if text.len() > 96 {
-        return false;
+        return None;
     }
-    let s = text.strip_prefix('-').unwrap_or(text);
-    let number = match s.split_once('E') {
-        None => s,
-        Some((v, exp)) if exp.len() <= 6 && digits(exp.strip_prefix(['+', '-']).unwrap_or(exp)) => {
-            v
+    let unsigned = text.strip_prefix('-').unwrap_or(text);
+    let (mantissa, shift) = match unsigned.split_once('E') {
+        None => (unsigned, 0),
+        Some((m, exp)) => {
+            let n = exp.strip_prefix(['+', '-']).unwrap_or(exp);
+            if n.len() > 5 || !digits(n) {
+                return None;
+            }
+            (m, exp.parse::<i32>().ok()?)
         }
-        _ => return false,
     };
-    match number.split_once('.') {
-        Some((a, b)) => digits(a) && digits(b),
-        None => digits(number),
+    let (whole, fractional) = match mantissa.split_once('.') {
+        None => (mantissa, ""),
+        Some((a, b)) if b.len() <= 40 && digits(b) => (a, b),
+        _ => return None,
+    };
+    if !digits(whole) || whole.len() > 40 {
+        return None;
     }
+    let all = format!("{whole}{fractional}");
+    let significant = all.trim_start_matches('0');
+    if significant.is_empty() {
+        return Some(Bounds {
+            sign: 0,
+            within_unit: true,
+        });
+    }
+    let width = whole.len() as i32 + shift - (all.len() - significant.len()) as i32;
+    Some(Bounds {
+        sign: if text.starts_with('-') { -1 } else { 1 },
+        within_unit: width < 1 || (width == 1 && significant.trim_end_matches('0') == "1"),
+    })
+}
+
+fn valid_metrics(f: &models::StudyFinding) -> bool {
+    f.rank_ic
+        .as_ref()
+        .and_then(|v| v.as_deref())
+        .is_none_or(|s| bounds(s).is_some_and(|v| v.within_unit))
+        && bounds(&f.drawdown).is_some_and(|v| v.sign <= 0 && v.within_unit)
+        && bounds(&f.turnover).is_some_and(|v| v.sign >= 0)
+        && [&f.net_return, &f.benchmark]
+            .iter()
+            .all(|s| bounds(s).is_some_and(|v| v.sign >= 0 || v.within_unit))
 }
 
 // Reconstruct the view to avoid reporting a cancellation, priority change,
@@ -277,7 +327,7 @@ fn safe_entry(entry: &models::StudyEntry) -> bool {
         return false;
     };
     p.revision == entry.revision
-        && (1..=1_i64 << 40).contains(&p.synced_at)
+        && (1..=chrono::Utc::now().timestamp() + 60).contains(&p.synced_at)
         && p.accepted.len() + p.pending.len() <= lags.len()
         && p.accepted.len() as u64 <= trials
         && u64::from(p.attempts)
@@ -359,13 +409,7 @@ fn safe_entry(entry: &models::StudyEntry) -> bool {
                         && f.at_boundary
                             == (lags.first().is_some_and(|v| v == f.chosen_lag)
                                 || lags.last().is_some_and(|v| v == f.chosen_lag))
-                        && f.rank_ic
-                            .as_ref()
-                            .and_then(|v| v.as_deref())
-                            .is_none_or(decimal)
-                        && [&f.net_return, &f.benchmark, &f.turnover, &f.drawdown]
-                            .into_iter()
-                            .all(|s| decimal(s))
+                        && valid_metrics(f)
                 })
         } else {
             p.verdict == "unknown" && p.report.is_empty() && finding.is_none()

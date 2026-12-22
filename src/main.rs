@@ -395,7 +395,9 @@ fn share_repeated_responses(spec: &mut Value) {
                     continue;
                 }
                 let name = names.entry(key).or_insert_with(|| {
-                    let name = format!("Shared{}", components.len());
+                    // Sort after the existing uppercase error component names.
+                    // Their compact aliases are already used by older clients.
+                    let name = format!("shared{}", components.len());
                     components.insert(name.clone(), value.clone());
                     name
                 });
@@ -507,9 +509,11 @@ fn browser_contract() -> Value {
     share_repeated_responses(&mut spec);
     share_nullable_amounts(&mut spec);
     share_exact_counts(&mut spec);
+    // Parameter extraction is size-dependent. Do it before shrinking inline
+    // schemas so the old client keeps the same public parameter aliases.
+    share_openapi_parameters(&mut spec);
     share_scalar_schemas(&mut spec);
     omit_implied_string_types(&mut spec);
-    share_openapi_parameters(&mut spec);
     omit_query_defaults(&mut spec);
     share_admin_security(&mut spec);
     compact_read_references(&mut spec);
@@ -818,6 +822,27 @@ mod tests {
         let copy = compact.clone();
         share_admin_security(&mut compact);
         assert_eq!(copy, compact);
+    }
+
+    #[test]
+    fn compact_contract_preserves_existing_parameter_and_response_aliases() {
+        let mut prior = openapi();
+        share_generic_openapi_errors(&mut prior);
+        share_nullable_amounts(&mut prior);
+        share_exact_counts(&mut prior);
+        share_openapi_parameters(&mut prior);
+        omit_query_defaults(&mut prior);
+        compact_read_references(&mut prior);
+        let current = browser_contract();
+        assert_eq!(
+            current["components"]["parameters"],
+            prior["components"]["parameters"]
+        );
+        let errors = prior["components"]["responses"].as_object().unwrap();
+        assert!(!errors.is_empty());
+        for (alias, response) in errors {
+            assert_eq!(&current["components"]["responses"][alias], response);
+        }
     }
 
     #[test]
