@@ -1,0 +1,89 @@
+# Web 模块、数据与验收地图
+
+从 [Fertile 总览](https://github.com/viramoon/fertile/blob/main/docs/agent-map.md) 找部署、采集、存储与发布，从 [Finance 模块地图](https://github.com/viramoon/finance/blob/main/docs/agent-map.md) 和[数学索引](https://github.com/viramoon/finance/blob/main/docs/math-index.md) 查研究、时点及交易算法，从 [Frontend 地图](https://github.com/viramoon/frontend/blob/main/docs/agent-map.md) 查页面和客户端。Web 负责 HTTP 网关、受限业务数据与 SPA。浏览器只访问 Web。初始化 issue #1 的纯文档范围只限初始化分支。
+
+## 共用约定
+
+下表省略 `src/` 和 API 前缀 `/api/v1`。可用表示本仓存在经测试的路径。需配置表示还依赖运行环境、许可、上游或数据。实验性和计划中均不能作为生产能力。逐操作的 schema、状态码和容量见 [API](api.md) 与[导出快照](../openapi/web.openapi.json)。默认值及环境覆盖见[配置表](../config/README.md)。角色、迁移与恢复见[数据库](database.md)和[运行手册](../RUNBOOK.md)。
+
+* 管理员走 Bearer 或同源管理会话，受保护数据禁止缓存。Cookie 写入检查 Origin 和 CSRF，WebSocket 握手要求明确 Origin。管理员身份不能替代数据展示、记录或计算许可。阈值、时间窗、限额和拒绝响应以对应 API 条目为准。
+* 金额、数量、价格、费率使用原有精确十进制类型或十进制字符串，长整数按契约保留文本。UTC 时间戳按字段区分 RFC3339、整秒与纳秒，交易日按指定市场日历。缺失为 `null` 或显式状态。Web 不用显示文本反推交易数值，不补零，不自行重建交易日、研究标签或显著性。
+* 下表最后一列给出合成测试过滤词。仓库根目录用 `cargo test --workspace --locked -- 过滤词` 定位，再跑全套。涉及 PostgreSQL 的测试用普通用户、独立本机临时端口。Python 用例和命令见末节。所有外部配置、模拟上游及示例只用于隔离环境。
+
+## 进程、身份与存储
+
+| 状态和入口 | 调用、存储、权限与最小检查 | 失败与恢复 | 过滤词 |
+| --- | --- | --- | --- |
+| 可用 · `main.rs::run`、`lib.rs::router_with_market_reconciliation`、`config.rs`、`telemetry.rs::init` | `web serve` 载入基础配置和 profile，组装路由、限额、后台任务及退出信号。`GET /healthz/live`、`/healthz/ready` 和系统状态公开。日志限固定类别、请求 ID 和路由模板 | 数据库或静态入口失败时未就绪。Finance 默认可降级，`WEB_REQUIRE_FINANCE=true` 后必需。检查版本、配置和依赖 | `health` |
+| 需配置 · `database.rs::Database::{monitor,migrate}`、`database/` | `web migrate` 或启动自动迁移。SQLx 连接 `DATABASE_URL` 指向的专用 PostgreSQL。时间戳 [migrations](../migrations/README.md) 单向增加，`.sqlx/` 为离线元数据 | 迁移失败保留审计。升级前保全一致备份，回退迁移需切换已恢复的独立实例 | `database` |
+| 需配置 · `spa.rs::{serve,available}` | Web 托管 `WEB_STATIC_ROOT` 下的前端发布文件。浏览器导航读 `index.html`，静态资源与接口分开 | 入口缺失检查构建与当前发布指针。私有文件始终放树外 | `spa` |
+| 需配置 · `auth.rs::{create_session,delete_session,capabilities}`、`sse_session.rs::supervise` | 0600 管理秘密文件。会话、写额度仅内存，默认 TTL 900 秒。`GET /me/capabilities` 区分匿名和管理身份，登出撤销。受保护长连接复查会话 | 401 重新鉴权，403 核对 Origin 与站点，429 等待限额恢复。重启需重新登录 | `session` |
+| 需配置 · `finance.rs::Finance::{probe,read,write}`、`circuit.rs` | 路由经生成客户端访问 `FINANCE_BASE_URL`，默认回环。研究、行情和账户熔断边界分开。`GET /system/status` 先查依赖。幂等读按配置重试，写入单次转发 | 502 核契约，503 查熔断和读源，504 先回查再决定重试。不上送未知认证材料 | `finance` |
+| 可用 · `blog/mod.rs::routes` | 公开 `GET /blog/posts?limit=1`、按 slug 读正文。受控数据库角色维护已发布、定时或撤下文章，UTC 发布时点，纯文本 | 404 核状态与发布时间，503 恢复数据库 | `blog` |
+| 需配置 · `accounts.rs::read`、`portfolio.rs::portfolio` | 组合与账户页管理员只读 `/accounts` 和组合快照。双方 `FERTILE_ENABLE_ACCOUNTS=1` 才启用，要求回环。上游负责采集、币种、估值、账户日和持仓 | 断开状态也可返回 200。核对双端开关、账户范围、最后可用余额与时间，禁止推导实时交易能力 | `account` |
+
+## 行情、期权与消息
+
+| 状态和入口 | 调用、存储、权限与最小检查 | 失败与恢复 | 过滤词 |
+| --- | --- | --- | --- |
+| 需配置 · `market.rs::status`、`market_reads.rs::wal_page`、`market_types.rs`、`market_event.rs`、`market_reads/` | 行情页读公开状态。管理员按许可读产品、WAL、投影、分钟历史、指标等。`GET /market/products` 先查许可，WAL 固定 `through` 上界。原始事件归 Finance，保留 schema 版本与精确文本 | 断档回查已提交偏移及来源。版本不支持拒绝解码，避免混用页边界 | `market_gateway` |
+| 需配置 · `watchlists.rs::routes`、`market_preferences.rs::reconcile` | 自选写入 PostgreSQL，深度焦点按当前状态转发。管理员读 `/market/subscriptions`，后台定期对账 Finance 的订阅需求 | 名额不足核对拒绝项。需求转发失败核对实际订阅后接续 | `watchlist` |
+| 需配置 · `market_options.rs::routes`、`market_options/{flow,interest,radar}.rs` | 管理员读期权链、希腊值、历史、深度、场所、预算、流观察和市场雷达。数据与展示许可归上游，见 [W8](api.md#w8-期权场所深度与券商线路) | 区分未授权、缺分区、未接读源及无记录。按产品和时间范围复查，不能用最新快照回填历史 | `market_options` |
+| 需配置 · `market_stream.rs::routes`、`option_flow_stream.rs::routes`、`option_flow_stream/sse.rs`、`events.rs::routes` | 行情 WS、期权流 WS/SSE 与恢复快照、运维 SSE。管理员行情流以 [schema 和合成帧](api.md#w16-期权流推送与续传) 验证。事件通道逐源应用权限 | 过期会话重新登录。序列中断按重置原因取新快照，整帧校验后才展示 | `stream` |
+| 可用 · `market_calendar.rs::calendar`、`market_calendar/schedule.rs` | 管理员读 `/market/calendar?from=2026-03-01&until=2026-03-04`。本地固定日历，UTC 半开区间与 IANA 换算。已核时点和规则提示分开 | 查 `coverage`。超出核验区间不猜假日或到期例外 | `market_calendar` |
+| 需配置 · `calendar_ai.rs::{run,external_calendar}`、`calendar_ai/openai.rs` | 后台读取已启用的外部提供方，受预算和数据库快照约束。管理员读 `/market/calendar/external`，与本地确定性日历分开 | 查断开、空、过期、预算状态。未经授权勿开启外部付费请求 | `calendar_ai` |
+
+## 研究与回测
+
+| 状态和入口 | 调用、存储、权限与最小检查 | 失败与恢复 | 过滤词 |
+| --- | --- | --- | --- |
+| 需配置 · `scripts/research_library.py`、`research/library.rs::research_library`、`research/library/evidence.rs` | [合成导入](library.md) 产出 v1 或 v2 私有文件。`WEB_RESEARCH_LIBRARY_FILE` 默认未设。管理员页面 `/research-library` 经 `GET /research/library` 读显示值。v2 研究卡和标签定位须等新版客户端与页面验证后启用 | 检查许可时效、完整性和固定状态。核对后重发或显式回滚。撤权先关闭读取 | `research::tests::library` |
+| 需配置 · `research/studies.rs::{preview,register,control,index}` | `/strategies?library=studies` 管理员经 `/research/plans` 和预览、控制端点读取 Finance 研究收件箱。Web 校验请求与响应，计划修订、实验、私有输入、报告在 Finance | 先预览和核对差异，再提交。冲突重读当前版本，超时按身份回查，未知模板不可执行 | `studies` |
+| 需配置 · `research.rs::{validate,register,validate_paper,register_paper}` | 策略和 Paper 页面由管理员发送受限 JSON/YAML 文档。上游编译、登记和按版本读取。单独的 Paper 策略不授予账户执行权限 | 先用合成文档验证，按错误位置修改。登记超时核对版本与内容摘要 | `research` |
+| 需配置 · `research.rs::{factors,evaluations,evaluation}` | 因子页 `/factors?view=screener` 经 `GET /factors` 及评估接口读 Finance 许可快照。公式、时点、显著性、审批归上游 | 缺分区或未发布则查上游状态和证据。事件报告不生成伪截面指标 | `factor` |
+| 需配置 · `backtests.rs::{submit,by_key,datasets,list,detail}`、`backtests/` | 回测与复盘读取 Finance 作业和 `backtest-review/v1`。原有可公开作业按可见性读取，策略包及按键查询限管理员。`POST /backtests` 带幂等键 | 超时先按原键查作业。复盘不可用查数据范围、可见性及旧作业字段 | `backtest` |
+| 计划中 · 新模板跨仓接续 | 研究卡可按研究 ID、来源条目与摘要定位。卡中的意图与上游可执行模板分别演进，须以已锁定接口为准 | 无对应模板时保留阅读，不能自动启动计算。见[计划接口](api.md#研究计划) | `research` |
+
+~~~mermaid
+sequenceDiagram
+    participant S as 授权读取器
+    participant W as Web 与本机发布工具
+    participant B as 管理员浏览器
+    participant F as Finance
+    participant R as 研究机
+    S->>W: 结构化导出与独立许可
+    W->>W: 对账、增量发布、回读
+    B->>W: 按已支持的版本读取资料
+    B->>W: 预览已支持的受限计划
+    W->>F: 校验和预览
+    F-->>W: 返回预览
+    W-->>B: 展示差异
+    B->>W: 确认指定修订
+    W->>F: 单次提交
+    F->>R: 由研究交换层提供获准输入
+    R-->>F: 实验、报告与缺口
+    B->>W: 回读计划和已发布因子
+    W->>F: 读取当前版本与证据
+    F-->>W: 返回报告或明确不可用
+~~~
+
+宏观入库、历史校订、双机分发、审核晋级和 Paper 回放由上游提供。Web 没有直连研究机、写行情分区、生成审批或向券商下单的接口。端到端部署与回退时序见[总仓地图](https://github.com/viramoon/fertile/blob/main/docs/agent-map.md)。
+
+## 集成、告警与恢复
+
+| 状态和入口 | 调用、存储、权限与最小检查 | 失败与恢复 | 过滤词 |
+| --- | --- | --- | --- |
+| 需配置 · `integrations.rs::routes`、`integrations/{store,market_probe,local_probe}.rs`、`credentials.rs` | 管理员配置页从 `/integrations` 查版本与测试。PostgreSQL 存生命周期和审计，本机密文目录与公钥成对配置。行情、SMTP、Drive、本机工具分开测试 | 配置缺失不开启。只允许最近通过测试的指定版本启用，回退核对凭据引用和测试证据 | `integrations` |
+| 需配置 · `notifications.rs`、`notifications/{http,business,store,model}.rs` | 管理员告警页按规则、实例、静默和确认读取。业务条件见[告警来源](business-alerts.md)。事件、规则、静默、审计、待投递记录落 PostgreSQL | 核对来源、时间、目标、静默及幂等状态，写超时先回读 | `notifications` |
+| 需配置 · `bin/web-notifier.rs`、`notifications/{worker,channel}.rs`、`delivery_attempt.rs` | 独立邮件进程消费 outbox，通过受控 SMTP 配置投递。与 Web 共用数据库。使用测试替身验证，禁止无授权发信 | 查队列、快照、超时与不确定投递，回退后先对账再恢复发送 | `notifier` |
+| 需配置 · `ops.rs::routes`、`ops/{publish,quality,connections,backup}.rs` | 运维页按许可读取独立备份状态、采集质量与探测结果。`web publish-quality INPUTS` 从核准清单产出本机质量快照。路径默认未设 | 区分未配置、缺失、过期、超限和失败，复核生产者及时间后原子重发。状态文件不能替代备份 | `quality` |
+| 实验性 · [站点 watchdog](../ops/site-watchdog/README.md) | `watchdog.py`、`watchdog_host.py`、`watchdog_notify.py` 独立候选，使用合成配置测试，凭据与正式接管配置隔离 | 未按手册交接不启用。核对进程归属，避免重复通知 | `test_site_watchdog*.py` |
+
+## 契约、构建与验证
+
+* 上游固定在 [finance.commit](../openapi/finance.commit)。`scripts/gen-finance-client.sh` 根据 OpenAPI 和锁定工具生成 [crates/finance-client](../crates/finance-client/Cargo.toml)。`bash scripts/gen-finance-client.sh --check` 与 `tests/finance_client_wire.rs` 分别检查再生成和线上格式。流 schema 和合成帧在 `openapi/`。禁止直接修改生成物。
+* `lib.rs::openapi` 和 `main.rs::browser_contract` 生成浏览器契约。`cargo run --locked -q -- export-openapi | cmp - openapi/web.openapi.json` 必须一致。Frontend 只从已合入的 Web SHA 再生成客户端。总仓锁定发布版本和组件提交。`build.rs` 负责构建标识，子仓不单独打发布标签。
+* `src/{routes,startup,domain,idempotency,static,openapi,finance_client}/` 等 README 是职责索引。实际装配以 `lib.rs`、`main.rs` 与模块源码为准。三方依赖由 `Cargo.lock` 和生成器版本维护，不在 Web 复制交易引擎或修改外部 vendor。
+* 先在隔离 PostgreSQL 执行 `cargo sqlx migrate run` 和 `cargo sqlx prepare --check -- --all-targets`。再按 [service.yml](../.github/workflows/service.yml) 检查格式、Clippy 和全套锁定测试。`tests/api/{core_http,finance_resilience,finance_writes}.py` 用构建出的 `WEB_BIN` 测真实本机进程、故障及写入回查。`tests/quality_publish.rs`、`tests/telemetry_cli.rs` 检查 CLI 和日志。
+* `python3 -B -m unittest discover -s tests -p 'test_*.py'` 覆盖资料、守护、文档与防护。`scripts/install-data-guard-hooks.sh`、`scripts/data_guard.py` 和 `scripts/ci-data-guard.sh` 保护提交与 CI。按[数据防护](data-guard.md) 修复输入，不关闭检查。
+* 安装、备份、升级与回退由 [Fertile deploy](https://github.com/viramoon/fertile/tree/main/deploy) 接管。切换前保全一致快照，核对构建、路径、权限、迁移与静态入口。切换后检查就绪、版本、授权和只读回查。需还原数据库时遵循[迁移回退](../RUNBOOK.md#含新增迁移的发布回退)。

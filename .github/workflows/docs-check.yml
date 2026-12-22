@@ -32,6 +32,8 @@ jobs:
         run: sh scripts/ci-check.sh workflow-structure python3 -B -m unittest discover -s tests -p test_ci_workflow.py -v
       - name: 检查新增迁移的发布回退
         run: sh scripts/ci-check.sh runbook-rollback python3 -B -m unittest discover -s tests -p test_runbook_rollback.py -v
+      - name: 检查受保护阅读库的合成导入、回读与撤权
+        run: sh scripts/ci-check.sh library python3 -B -m unittest discover -s tests -p 'test_research_library*.py' -v
       - name: 检查文档与 PR 描述
         run: |
           sh scripts/ci-check.sh documentation python3 - <<'PY'

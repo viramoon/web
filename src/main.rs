@@ -503,6 +503,45 @@ fn omit_implied_string_types(spec: &mut Value) {
     }
 }
 
+// The same generic error occurs hundreds of times. Use a local JSON Pointer
+// to a complete Response Object in a root extension. Keep the public response
+// components (and therefore generated type names) unchanged. A response with
+// even one extra annotation, header or schema must retain its own definition.
+fn share_browser_error(spec: &mut Value) {
+    let error = json!({
+        "description": "",
+        "content": {"application/json": {"schema": {"$ref":"#/components/schemas/ErrorBody"}}}
+    });
+    let Some(name) = spec["components"]["responses"]
+        .as_object()
+        .and_then(|responses| responses.iter().find(|(_, v)| **v == error).map(|(k, _)| k))
+    else {
+        return;
+    };
+    let original = json!({"$ref": format!("#/components/responses/{name}")});
+    let mut used = false;
+    for item in spec["paths"].as_object_mut().unwrap().values_mut() {
+        for op in item.as_object_mut().unwrap().values_mut() {
+            if let Some(values) = op.get_mut("responses").and_then(Value::as_object_mut) {
+                for value in values.values_mut() {
+                    if *value == original {
+                        *value = json!({"$ref": "#/x-error"});
+                        used = true;
+                    }
+                }
+            }
+        }
+    }
+    if used {
+        assert!(
+            spec.as_object_mut()
+                .unwrap()
+                .insert("x-error".into(), error)
+                .is_none()
+        );
+    }
+}
+
 fn browser_contract() -> Value {
     let mut spec = openapi();
     share_generic_openapi_errors(&mut spec);
@@ -517,6 +556,7 @@ fn browser_contract() -> Value {
     omit_query_defaults(&mut spec);
     share_admin_security(&mut spec);
     compact_read_references(&mut spec);
+    share_browser_error(&mut spec);
     spec
 }
 
@@ -679,6 +719,34 @@ async fn serve_or_migrate(s: Settings, migrate: bool) -> Result<(), &'static str
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn short_error_pointers_resolve_to_the_same_response_without_changing_components() {
+        let mut prior = openapi();
+        share_generic_openapi_errors(&mut prior);
+        share_repeated_responses(&mut prior);
+        compact_read_references(&mut prior);
+        let mut exported = prior.clone();
+        share_browser_error(&mut exported);
+        let definition = exported.as_object_mut().unwrap().remove("x-error").unwrap();
+        assert_eq!(
+            definition["content"]["application/json"]["schema"]["$ref"],
+            "#/components/schemas/ErrorBody"
+        );
+        for (name, path) in exported["paths"].as_object_mut().unwrap() {
+            for (verb, op) in path.as_object_mut().unwrap() {
+                for (code, value) in op["responses"].as_object_mut().unwrap() {
+                    if *value == json!({"$ref":"#/x-error"}) {
+                        let old = &prior["paths"][name][verb]["responses"][code];
+                        let pointer = old["$ref"].as_str().unwrap().strip_prefix('#').unwrap();
+                        assert_eq!(prior.pointer(pointer), Some(&definition));
+                        *value = old.clone();
+                    }
+                }
+            }
+        }
+        assert_eq!(exported, prior);
+    }
 
     #[test]
     fn finite_string_choices_preserve_every_value_and_exclude_all_other_types() {
