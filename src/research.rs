@@ -18,6 +18,8 @@ use serde_json::{Value, json, value::RawValue};
 
 mod library;
 pub(crate) use library::{__path_research_library, research_library};
+mod studies;
+pub(crate) use studies::{STUDIES, STUDY_CONTROL, STUDY_PREVIEW, STUDY_TIMEOUT};
 
 pub(crate) const STRATEGIES: &str = "/api/v1/strategies";
 pub(crate) const VALIDATE: &str = "/api/v1/strategies/validate";
@@ -36,6 +38,7 @@ pub(crate) const MAX_DOCUMENT_BYTES: usize = 256 * 1024;
 pub(crate) fn routes() -> Router<AppState> {
     Router::new()
         .route(library::PATH, get(research_library))
+        .merge(studies::routes())
         .route(STRATEGIES, get(versions).post(register))
         .route(VALIDATE, post(validate))
         .route(VERSION, get(version))
@@ -51,6 +54,9 @@ pub(crate) fn is_private(path: &str) -> bool {
     matches!(
         path,
         library::PATH
+            | STUDIES
+            | STUDY_PREVIEW
+            | STUDY_CONTROL
             | STRATEGIES
             | VALIDATE
             | VERSION
@@ -421,6 +427,9 @@ async fn evaluation(
 
 pub(crate) fn register_openapi(spec: &mut Value, upstream: &Value) {
     for path in [
+        STUDIES,
+        STUDY_PREVIEW,
+        STUDY_CONTROL,
         STRATEGIES,
         VALIDATE,
         VERSION,
@@ -451,7 +460,11 @@ pub(crate) fn register_openapi(spec: &mut Value, upstream: &Value) {
             if method == "post" {
                 responses.insert(
                     "413".into(),
-                    error_response("Request or strategy document too large"),
+                    error_response(if matches!(path, STUDIES | STUDY_PREVIEW | STUDY_CONTROL) {
+                        "Research request too large"
+                    } else {
+                        "Request or strategy document too large"
+                    }),
                 );
                 responses.insert("429".into(), error_response("Write rate limit exceeded"));
                 operation["parameters"] = json!([
@@ -510,6 +523,15 @@ pub(crate) fn register_openapi(spec: &mut Value, upstream: &Value) {
         "StrategyFormat",
         "StrategySource",
         "StrategyVersionPage",
+        "StudyAction",
+        "StudyControl",
+        "StudyDocument",
+        "StudyEntry",
+        "StudyFinding",
+        "StudyIndex",
+        "StudyPreview",
+        "StudyProgress",
+        "StudySession",
         "SubmitRequest",
         "Transition",
         "Universe",

@@ -154,6 +154,23 @@ finance 返回 `state: unavailable` 和原因时，旧作业、尚无成功结�
 
 因子页的 `limit` 为 1 至 100，默认 50，`after` 使用上页的 `next_cursor`。发布快照提供 `as_of`、版本、覆盖、许可、成分范围和可用时间规则。没有已发布快照时，列表返回空 `items` 与 `as_of: null`。报告的成本、收益、IC 等精确数值保留十进制字符串，缺失指标保留 `null`。目录按原值返回 `state`、`tradable` 和 `selectable_for_backtest`，`research_only` 只用于研究展示。[web OpenAPI](../openapi/web.openapi.json)
 
+### 研究计划
+
+沿用上表的前缀、管理员权限和同源校验。正文上限为整个 JSON 请求 16 KiB。只接受下面的操作，没有任意脚本、凭据、上传目的地或交易入口。协议由 [Finance 编译器](https://github.com/viramoon/finance/blob/main/docs/distributed-research.md) 定义。
+
+| 方法与路径 | 输入与回执 |
+| --- | --- |
+| `POST /research/plans/preview` | `StudyDocument` 只有一个字符串 `content`。传原始 JSON 文本，保留顺序和重复键供编译器校验。返回 `StudyPreview`，含研究代号、版本、规范文本、内容摘要、总尝试上限和轮数。没有登记副作用 |
+| `POST /research/plans` | 用同一份文档登记。相同代号及版本只能绑定同一内容。登记成功返回 `StudyEntry`，表明本地已接受请求。以同步时间、参数进度及验收状态区分等待、执行与完成 |
+| `GET /research/plans` | 读取 `StudyIndex.items` 内的版本、修订、状态、动作历史及可选进度。没有同修订进度时显示未确认。读取不触发同步或运行 |
+| `POST /research/plans/control` | `StudyControl` 绑定 `digest`、`expected_revision`、`action`、`value`。状态动作 `pause`、`resume`、`cancel` 带零值，`priority` 改顺序，`lower_budget` 仅下调该计划总尝试数。最后一条动作保留给取消。取消后不得恢复 |
+
+每次修改使用刚回读的修订。若发生超时、断线或无效回执，先读列表。登记按摘要、代号及版本核对，控制按摘要及原修订的下一条动作和值核对。仅在确认未落账且仍有需要时由用户重试同一内容。并发写入产生的其他修订需要重新确认。不要把新修订代入旧请求自动重发。暂停和取消经独立同步送达，离线尝试可能在安全点或租约截止才停止。
+
+进度显示同步时刻、已验收及待验的参数、失败与冲突、许可状态和匿名会话贡献。会话计数不提供设备身份。只有可核对的完成记录才显示报告引用和结论。指标保留十进制原文，缺失的 Rank IC 显示未知，模拟与真实输入分开。证据缺口和冲突需要另行复核。报告不能授予任何执行权限。
+
+无效声明返回 422，过大请求返回 413，未知控制目标返回 404，内容、修订或预算冲突返回 409。未接入该版本的列表或登记返回 503。回执摘要、审计序列或报告字段不一致返回 502。网关仅返回固定错误，不回显请求、上游诊断或文件位置。写入 504 要先回读。参见[接口决策](adr/ADR-0003-research-inbox.md)。
+
 ### Paper 分钟策略库
 
 与上表使用同样的 `/api/v1` 前缀、管理员和同源限制、会话写入 CSRF 校验及禁止缓存响应。只接受 `StrategyDocument` 的 `format` 和 `content`，解码后正文上限 **32 KiB**，整个请求仍受服务器上限约束。拒绝额外字段，不透传浏览器凭据。该库与日线回测版本独立，不能作为 `BundleSubmission` 发送。
