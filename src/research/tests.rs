@@ -21,6 +21,7 @@ use tower::ServiceExt;
 use uuid::Uuid;
 
 mod backtest_review;
+mod library;
 mod paper;
 
 const JOBS: &str = "/api/v1/backtests";
@@ -125,11 +126,16 @@ impl Gateway {
     }
 
     fn with_finance_url(finance_url: String) -> Self {
+        Self::with_library(finance_url, None)
+    }
+
+    fn with_library(finance_url: String, library: Option<&Path>) -> Self {
         let directory = tempfile::tempdir_in("/tmp").unwrap();
         let mut token_file = tempfile::NamedTempFile::new_in(directory.path()).unwrap();
         let token = Uuid::new_v4();
         writeln!(token_file, "WEB_ADMIN_TOKEN={token}").unwrap();
         let mut config = Settings::load(Path::new("config"), |_| None).unwrap();
+        config.ops.research_library_file = library.map(Path::to_path_buf);
         config.paths.static_root = directory.path().into();
         fs::write(
             directory.path().join("index.html"),

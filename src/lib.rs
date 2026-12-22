@@ -658,6 +658,7 @@ fn with_controls(routes: Router<AppState>, s: AppState) -> Router {
         ops::backup_status,
         ops::dependency_health,
         ops::quality_gaps,
+        research::research_library,
         notification_http::list_rules,
         notification_http::get_rule,
         notification_http::put_rule,

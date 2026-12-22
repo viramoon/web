@@ -128,6 +128,14 @@ finance 返回 `state: unavailable` 和原因时，旧作业、尚无成功结�
 
 ## 策略与研究
 
+### 私有研究资料库
+
+`GET /api/v1/research/library` 返回策略研究和 KOL 复核的只读快照。GET 和 HEAD 沿用研究区管理员 Bearer 或同源会话检查，任何响应均带 `Cache-Control: no-store`。无鉴权返回 401，来源不符返回 403。接口不接受查询字符串，带查询返回 422。未设置路径返回 503 `library_unconfigured`，文件缺失、超限、解析失败或并发读取已满返回 503 `library_unavailable`。错误响应不含路径或正文。资料库的可用性不影响策略接口。
+
+版本 1 的 `as_of` 是资料截止日，`published_at` 是生成快照的 UTC 时刻。`documents` 和 `tables` 各最多 100 项，跨两组共用唯一的 `id`。分类 `kind` 取 `strategy` 或 `kol`。`sections` 按阅读顺序保留标题、纯文本及带表头的二维表。`columns` 与 `rows` 保存原表的列名及显示字符串，`date_column` 和 `category_column` 为可选筛选列名。金额、小数位和长编号保留原文。客户端只能按文本呈现正文及单元格。资料来源只允许固定 Google Docs 或 Sheets 编辑路径，工作表可带数字 gid。
+
+使用[离线导入说明](../RUNBOOK.md#私有研究资料库)生成快照。文件总量上限为 6 MiB，单表最多 48 列、20,000 条记录，全库最多 240,000 个数据单元格。入口不连接外部文档服务，不接收文件名、网址或凭据。
+
 下表路径使用 `/api/v1` 前缀。所有请求使用 W1 管理员身份，响应带 `Cache-Control: no-store`。会话 POST 需要同源 Origin 和 CSRF token，脚本可使用 Bearer。POST 共用 W1 写入限额，每个请求向 finance 发送一次。正文由 web 直接转发给 finance 编译或注册。
 
 | 方法与路径 | 请求及响应 |

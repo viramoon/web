@@ -32,7 +32,10 @@ pub(crate) fn is_private(path: &str) -> bool {
     matches!(path, DEPENDENCIES | BACKUP_STATUS | QUALITY_GAPS)
 }
 
-fn read_snapshot<T: DeserializeOwned>(path: &Path, limit: u64) -> Option<(T, DateTime<Utc>)> {
+pub(crate) fn read_snapshot<T: DeserializeOwned>(
+    path: &Path,
+    limit: u64,
+) -> Option<(T, DateTime<Utc>)> {
     let file = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)

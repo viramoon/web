@@ -25,6 +25,7 @@
 | WEB_BACKUP_STATUS_FILE | ops.backup_status_file | 空 |
 | WEB_BACKUP_RESTORE_FILE | ops.backup_restore_file | 空，需同时配置状态文件 |
 | WEB_QUALITY_STATUS_FILE | ops.quality_status_file | 空 |
+| WEB_RESEARCH_LIBRARY_FILE | ops.research_library_file | 空，研究资料库未配置 |
 
 YAML 还配置请求时限 server.request_timeout_ms（默认 15000）、请求体上限 server.max_body_bytes（1 MiB）、退出宽限 server.shutdown_timeout_ms（20000）。数据库连接与连接池获取时限均为 2000ms；finance 就绪探测时限 2000ms。可在 profile 文件仅写需要覆盖的键。
 

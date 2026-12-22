@@ -13,6 +13,7 @@ pub struct OpsConfig {
     pub(crate) backup_status_file: Option<PathBuf>,
     pub(crate) backup_restore_file: Option<PathBuf>,
     pub(crate) quality_status_file: Option<PathBuf>,
+    pub(crate) research_library_file: Option<PathBuf>,
 }
 
 impl OpsConfig {
@@ -38,6 +39,7 @@ impl OpsConfig {
             (&mut self.backup_status_file, "WEB_BACKUP_STATUS_FILE"),
             (&mut self.backup_restore_file, "WEB_BACKUP_RESTORE_FILE"),
             (&mut self.quality_status_file, "WEB_QUALITY_STATUS_FILE"),
+            (&mut self.research_library_file, "WEB_RESEARCH_LIBRARY_FILE"),
         ] {
             if let Some(path) = get(key) {
                 *destination = Some(PathBuf::from(path));
@@ -67,6 +69,7 @@ impl OpsConfig {
             self.backup_status_file.as_deref(),
             self.backup_restore_file.as_deref(),
             self.quality_status_file.as_deref(),
+            self.research_library_file.as_deref(),
         ]
         .into_iter()
         .flatten()

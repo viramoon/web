@@ -2,6 +2,34 @@
 
 在 finance 与数据库所在的盒子准备好工具链、运行用户、已初始化的 PostgreSQL、可写的 web 数据库和 frontend 构建产物。数据库连接串由运维以受控文件或进程环境提供，勿将密码写入仓库或命令历史。
 
+## 私有研究资料库
+
+在仓库与静态目录之外准备两个仅属主可访问的目录。输入目录存放获准导出的单标签 Google Docs JSON（Documents.get）和 UTF-8 Sheets CSV，输出目录权限为 0700。只导出需要显示的字段。文档转换保留文本、标题和矩形表，图片、批注和文本样式留在原件。CSV 首行是互异的列名，后续行保留空字段和原有格式，筛选日期采用 YYYY-MM-DD 或以此开头的时间。每个来源文件与清单同目录，不能使用符号链接。
+
+输入清单示例仅含合成标识。将 `file_id`、`gid` 和截止日替换为获准的本地导出信息。保持每个 `id` 稳定，便于深链接和跨次复核。
+
+~~~json
+{
+  "as_of": "2025-01-02",
+  "documents": [
+    {"id":"sample","kind":"strategy","title":"样例报告","file_id":"exampleDoc","input":"article.json"}
+  ],
+  "tables": [
+    {"id":"events","kind":"kol","title":"样例记录","description":"合成数据","file_id":"exampleSheet","gid":0,"input":"events.csv","date_column":"日期","category_column":"类别"}
+  ]
+}
+~~~
+
+设 `EXPORT_DIR` 和 `PRIVATE_DIR` 为上述两个绝对路径。用 Python 3.11 或更新版本在 web 仓库运行以下命令。
+
+~~~sh
+python3 -B scripts/research_library.py "$EXPORT_DIR/manifest.json" "$PRIVATE_DIR/library.json"
+~~~
+
+将 `WEB_RESEARCH_LIBRARY_FILE` 指向输出的绝对路径，首次配置后按部署流程重启 web。更新正文时重新导出并运行转换，文件以 0600 权限原子替换。下次请求重新读取。输入错误时保留上一份，恢复时用上一批已核对的导出重新生成。请妥善保留每批输入与截止日，避免路径映射到公开目录或诊断归档。
+
+用合成样本执行 `python3 -B -m unittest discover -s tests -p test_research_library.py` 和 `cargo test --locked research::tests::library`。在已授权的研究区核对两类正文、截止日和原表行数。退出会话后确认资料撤下，匿名 GET 和 HEAD 都返回 401。错误码和容量见[资料库接口](docs/api.md#私有研究资料库)。
+
 ## 构建、迁移与启动
 
 从 fertile 仓库根目录，以持有数据目录的普通用户启动 PostgreSQL。首次在独立开发实例上创建 web 数据库。托管环境沿用运维提供的数据库和 DATABASE_URL。
