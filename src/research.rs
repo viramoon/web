@@ -16,6 +16,9 @@ use finance_client::{
 use serde::Deserialize;
 use serde_json::{Value, json, value::RawValue};
 
+mod library;
+pub(crate) use library::{__path_research_library, research_library};
+
 pub(crate) const STRATEGIES: &str = "/api/v1/strategies";
 pub(crate) const VALIDATE: &str = "/api/v1/strategies/validate";
 const VERSION: &str = "/api/v1/strategies/{id}/versions/{version}";
@@ -32,6 +35,7 @@ pub(crate) const MAX_DOCUMENT_BYTES: usize = 256 * 1024;
 
 pub(crate) fn routes() -> Router<AppState> {
     Router::new()
+        .route(library::PATH, get(research_library))
         .route(STRATEGIES, get(versions).post(register))
         .route(VALIDATE, post(validate))
         .route(VERSION, get(version))
@@ -46,7 +50,8 @@ pub(crate) fn routes() -> Router<AppState> {
 pub(crate) fn is_private(path: &str) -> bool {
     matches!(
         path,
-        STRATEGIES
+        library::PATH
+            | STRATEGIES
             | VALIDATE
             | VERSION
             | PAPER
