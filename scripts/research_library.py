@@ -23,6 +23,8 @@ import zlib
 from zoneinfo import ZoneInfo
 
 LIMIT = 6 * 1024 * 1024
+FAILURES = (ValueError, KeyError, StopIteration, AttributeError, OSError, csv.Error, TypeError,
+            IndexError, OverflowError, RuntimeError, zipfile.BadZipFile, EOFError, zlib.error, struct.error)
 
 
 def require(condition):
@@ -126,6 +128,80 @@ def document(data):
     return sections
 
 
+def structured_document(body):
+    """Read only representable v2 text and tables. Keep the v1 renderer unchanged."""
+    sections, headings, prose = [], [], []
+
+    def text(item):
+        elements = item["elements"]
+        require(isinstance(elements, list))
+        # A provider adapter must explicitly project unsupported visual elements.
+        return "".join(run["textRun"]["content"] for run in elements).strip()
+
+    def cell_text(cell):
+        nodes = cell["content"]
+        style = cell.get("tableCellStyle", {})
+        for field in ("columnSpan", "rowSpan"):
+            number(style.get(field, 1), 1, 1)
+        require(isinstance(nodes, list) and nodes)
+        # Nested or merged cells have no lossless rectangular representation.
+        require(all(isinstance(node, dict) and "paragraph" in node and "table" not in node
+                    for node in nodes))
+        return "\n".join(text(node["paragraph"]) for node in nodes).strip()
+
+    def table_rows(block):
+        rows = block["tableRows"]
+        require(isinstance(rows, list) and 1 <= len(rows) <= 20_000)
+        table = []
+        for row in rows:
+            cells = row["tableCells"]
+            require(isinstance(cells, list) and 1 <= len(cells) <= 48)
+            require(not table or len(cells) == len(table[0]))
+            table.append([clean(cell_text(cell), 16384 if table else 512, bool(table))
+                          for cell in cells])
+        return table
+
+    def finish(table=None):
+        title = "\n".join(headings)
+        content = "\n".join(prose)
+        if not content and not table:
+            if not title:
+                return
+            # A final standalone title is still readable content.
+            title, content = "标题", title
+        heading = title or ("读表说明" if sections and sections[-1]["table"] else "摘要")
+        require(len(sections) < 200)
+        sections.append({"heading": clean(heading), "body": clean(content, 131072, True),
+                         "table": table or []})
+        headings.clear()
+        prose.clear()
+
+    blocks = body["content"]
+    require(isinstance(blocks, list))
+    for block in blocks:
+        require(isinstance(block, dict) and
+                len({"paragraph", "table", "sectionBreak"}.intersection(block)) == 1)
+        if "sectionBreak" in block:
+            continue
+        if "table" in block:
+            finish(table_rows(block["table"]))
+            continue
+        item = block["paragraph"]
+        value = text(item)
+        if not value:
+            continue
+        style = item.get("paragraphStyle", {}).get("namedStyleType", "")
+        if style == "TITLE" or style.startswith("HEADING_"):
+            if prose:
+                finish()
+            headings.append(clean(value))
+        else:
+            prose.append(value)
+    finish()
+    require(sections)
+    return sections
+
+
 def pack(manifest):
     directory = manifest.resolve().parent
     data = decode(local(directory, manifest.name).read_bytes())
@@ -186,7 +262,7 @@ def publish(manifest, destination):
     require(destination.parent.resolve() != manifest.resolve().parent)
     blob = pack(manifest)
     # The legacy command must not replace a managed snapshot or bypass its revocation.
-    with exclusive(destination.parent):
+    with directory_lock(destination.parent):
         require(not history(destination).exists() and not marker(destination).exists())
         atomic(destination, blob)
 
@@ -261,11 +337,11 @@ def sync_directory(root):
 
 
 @contextmanager
-def exclusive(root):
+def directory_lock(root, *, shared=False):
     private_dir(root)
     fd = os.open(root, os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
-        fcntl.flock(fd, fcntl.LOCK_EX)
+        fcntl.flock(fd, fcntl.LOCK_SH if shared else fcntl.LOCK_EX)
         yield
     finally:
         os.close(fd)
@@ -300,26 +376,48 @@ def identity(record):
     return {key: record[key] for key in ("parent_id", "file_id", tag)}
 
 
-def authorize(policy):
+def utc_instant(value):
+    require(re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z", value))
+    return dt.datetime.fromisoformat(value)
+
+
+def read_grant(policy):
     # Check consent before opening any export. No discovery by title or directory scan.
     grant = decode(read(policy))
     keys(grant, ("schema", "valid_until", "sources"))
     require(grant["schema"] == "library-access.v1")
     expiry = grant["valid_until"]
-    require(re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ", expiry))
-    check(dt.datetime.fromisoformat(expiry) > dt.datetime.now(dt.timezone.utc), "access_expired")
+    check(utc_instant(expiry) > dt.datetime.now(dt.timezone.utc), "access_expired")
     require(isinstance(grant["sources"], list) and len(grant["sources"]) <= 200)
-    scopes = {}
+    scopes, seen = {}, set()
     for rule in grant["sources"]:
         who = identity(rule)
         keys(rule, [*who, "display", "derive"])
         scope = digest(who)
-        require(scope not in scopes)
+        tab = (who["file_id"], who.get("gid"), who.get("tab"))
+        require(tab not in seen)
+        seen.add(tab)
         require(type(rule["display"]) is bool and type(rule["derive"]) is bool)
         if rule["display"]:
             scopes[scope] = rule["derive"]
     check(scopes, "access_denied")
     return expiry, scopes
+
+
+def authorize(policy):
+    """All grant failures, including read limits and races, must fail closed."""
+    try:
+        return read_grant(policy)
+    except FAILURES as exc:
+        if isinstance(exc, Problem) and exc.reason in ("access_denied", "access_expired"):
+            raise
+        raise Problem("access_unavailable") from None
+
+
+def confirm_policy(path, expected):
+    current = authorize(path)
+    check(expected[1].keys() <= current[1].keys(), "access_denied")
+    check(expected == current, "access_unavailable")
 
 
 def typed(column, value):
@@ -350,11 +448,18 @@ def checked_column(column, original):
     require(isinstance(column["missing"], list) and len(column["missing"]) <= 12)
     for token in column["missing"]:
         clean(token, 64, empty=True)
+        if column["kind"] in ("decimal", "percent"):
+            require(not re.fullmatch(r"[+-]?0+(?:,000)*(?:\.0+)?%?", token.strip()))
     require(len(set(column["missing"])) == len(column["missing"]))
     if column["kind"] == "percent":
         require(column["unit"] == "%")
     zone = clean(column["zone"], 64, empty=True)
     if zone:
+        # ZoneInfo also accepts host-dependent aliases such as "localtime".
+        require(zone in ("UTC", "Etc/UTC") or zone.partition("/")[0] in {
+            "Africa", "America", "Antarctica", "Arctic", "Asia", "Atlantic",
+            "Australia", "Europe", "Indian", "Pacific",
+        })
         ZoneInfo(zone)
     elif column["kind"] == "date":
         raise ValueError("Date requires time zone")
@@ -455,7 +560,7 @@ def source_items(spec, data, derived):
             keys(view, ("id", "title", "role"))
             require(view["role"] == "body")
             item["source_url"] = f"https://docs.google.com/document/d/{original}/edit?tab={spec['tab']}"
-            item["sections"] = document(data)
+            item["sections"] = structured_document(data["body"])
             fields["locator"] = f"sections:1-{len(item['sections'])}"
             cells = sum(len(r) for section in item["sections"] for r in section["table"])
             group, rows = "documents", None
@@ -599,7 +704,7 @@ def verify_archive(path, sha256):
     """Validate an authorized v1 reading package. Never extract paths or run embedded code."""
     raw = read(path, 2 * LIMIT)
     check(hashlib.sha256(raw).hexdigest() == checked_sha(sha256), "archive_changed")
-    with zipfile.ZipFile(io.BytesIO(raw)) as archive, tempfile.TemporaryDirectory() as tmp:
+    with zipfile.ZipFile(io.BytesIO(raw)) as archive, tempfile.TemporaryDirectory(dir=path.parent) as tmp:
         items = archive.infolist()
         require(1 <= len(items) <= 256 and sum(x.file_size for x in items) <= 4 * LIMIT)
         by_name, spellings = {}, set()
@@ -637,7 +742,7 @@ def verify_archive(path, sha256):
         rebuilt = decode(pack(Path(tmp) / "manifest.json"))
         saved.pop("published_at")
         rebuilt.pop("published_at")
-        check(saved == rebuilt, "archive_mismatch")
+        check(canonical(saved) == canonical(rebuilt), "archive_mismatch")
         return summary("archive_verified", rebuilt)
 
 
@@ -663,121 +768,244 @@ def key_for(library):
     return digest({k: v for k, v in library.items() if k not in ("published_at", "valid_until")})
 
 
+CLOSED = {"revoked", "access_denied", "access_expired", "access_unavailable",
+          "catalog_unavailable", "publication_pending"}
+STALE = {"source_changed", "source_unavailable", "invalid_export", "revision_conflict",
+         "overlapping_ranges", "duplicate_source", "history_corrupt", "publication_failed",
+         "limit_exceeded", "version_missing", "use_rollback"}
+
+
+def empty_catalog():
+    return {"schema": "library-history.v1", "current": None, "versions": [], "files": {},
+            "cards": {}, "scopes": []}
+
+
 def read_catalog(path):
     data = decode(read(path))
-    keys(data, ("current", "versions", "cards", "scopes"), ("selected",))
-    checked_sha(data["current"])
-    require(data["current"] in data["versions"])
-    for revision in data["versions"]:
+    keys(data, (*empty_catalog(), "index_sha256"), ("selected",))
+    checksum = data.pop("index_sha256")
+    require(checksum == digest(data))
+    require(data["schema"] == "library-history.v1")
+    versions, files = data["versions"], data["files"]
+    require(isinstance(versions, list) and isinstance(files, dict))
+    require(len(versions) == len(files) and set(versions) == files.keys())
+    require(checked_sha(data["current"]) in files)
+    for revision, sha in files.items():
         checked_sha(revision)
+        checked_sha(sha)
+    require(data["scopes"] and data["scopes"] == sorted(set(data["scopes"])))
+    for scope in data["scopes"]:
+        checked_sha(scope)
+    require(data["cards"])
+    for name, versions in data["cards"].items():
+        require(re.fullmatch(r"[a-z][a-z0-9-]{0,47}", name) and versions)
+        for version, sha in versions.items():
+            require(str(number(int(version), 1, 1_000_000)) == version)
+            checked_sha(sha)
+    for scope, sha in data.get("selected", {}).items():
+        require(scope in data["scopes"])
+        checked_sha(sha)
     return data
 
 
-def catalog(destination):
+def archive_bytes(root, target, index):
+    blob = read(root / f"{target}.json")
+    require(hashlib.sha256(blob).hexdigest() == index["files"][target])
+    return blob
+
+
+def resolve_catalog(destination, repair):
+    """Under the publisher lock, identify the transaction selected by the reading copy."""
     root = history(destination)
+    if not root.exists():
+        require(not root.is_symlink() and not destination.exists())
+        return empty_catalog()
+    private_dir(root)
     staged, committed = root / "next.json", root / "index.json"
-    # Replacement of the reading copy is the commit point. A recovery after
-    # power loss must choose the matching catalog, never a failed newer one.
-    if staged.exists() and destination.exists():
-        data = read_catalog(staged)
-        if data["current"] == key_for(decode(read(destination))):
-            return data
-    if committed.exists():
-        return read_catalog(committed)
-    return {"current": None, "versions": [], "cards": {}, "scopes": []}
+    names = {p.name for p in root.iterdir()}
+    index = read_catalog(committed) if "index.json" in names else empty_catalog()
+    names.discard("index.json")
+    if "next.json" in names:
+        names.remove("next.json")
+        next_index = read_catalog(staged)
+        target = next_index["current"]
+        # Only one new archive can belong to this interrupted transaction.
+        expected = index["versions"] + ([] if target in index["files"] else [target])
+        require(next_index["versions"] == expected)
+        require(index["files"].items() <= next_index["files"].items())
+        active = key_for(decode(read(destination))) if destination.exists() else None
+        if active == target:
+            index = next_index
+            if repair:
+                os.replace(staged, committed)
+                sync_directory(root)
+        else:
+            require(active == index["current"])
+            name = f"{target}.json"
+            if target not in index["files"] and name in names:
+                # An uncommitted archive is removable only if we can prove
+                # ownership from the journal and the exact original bytes.
+                archive_bytes(root, target, next_index)
+                names.remove(name)
+                if repair:
+                    (root / name).unlink()
+                    sync_directory(root)
+            if repair:
+                staged.unlink()
+                sync_directory(root)
+    # A lost index, interrupted withdrawal or unknown file is never a fresh store.
+    require(names == {f"{key}.json" for key in index["versions"]})
+    require(bool(index["current"]) == destination.exists())
+    return index
 
 
-def check_revisions(index, library):
+def catalog(destination, *, repair=False):
+    try:
+        return resolve_catalog(destination, repair)
+    except FAILURES:
+        raise Problem("catalog_unavailable") from None
+
+
+def check_revisions(index, library, *, allow_older=False):
     for card in library["cards"]:
         revisions = index["cards"].setdefault(card["research_id"], {})
         version = str(card["version"])
+        latest = max(map(int, revisions), default=0)
         if version in revisions:
             check(revisions[version] == card["card_digest"], "revision_conflict")
+            check(allow_older or card["version"] == latest, "revision_conflict")
         else:
-            check(card["version"] > max(map(int, revisions), default=0), "revision_conflict")
+            check(card["version"] > latest, "revision_conflict")
             revisions[version] = card["card_digest"]
 
 
 def restore_copy(destination, target, policy, index):
     check(checked_sha(target) in index["versions"], "version_missing")
-    snapshot = decode(read(history(destination) / f"{target}.json"))
-    check(key_for(snapshot) == target, "history_corrupt")
+    try:
+        blob = archive_bytes(history(destination), target, index)
+        snapshot = decode(blob)
+        require(canonical(snapshot) == blob and key_for(snapshot) == target)
+        number(snapshot["version"], 2, 2)
+        published = utc_instant(snapshot["published_at"])
+        require(published <= dt.datetime.now(dt.timezone.utc))
+        require(published < utc_instant(snapshot["valid_until"]))
+        require(all(s["scope"] in index["scopes"] for s in snapshot["sources"]))
+        require(all(index["cards"][c["research_id"]][str(c["version"])] == c["card_digest"]
+                    for c in snapshot["cards"]))
+    except FAILURES:
+        raise Problem("history_corrupt") from None
     check(all(s["scope"] in policy[1] for s in snapshot["sources"]), "access_denied")
     snapshot["valid_until"] = policy[0]
     return snapshot
 
 
-def commit(destination, library, index):
+def active_copy(destination, index, policy, action):
+    if index["current"] is None:
+        return None
+    try:
+        original = restore_copy(destination, index["current"], policy, index)
+        blob = read(destination)
+        active = decode(blob)
+        expiry = utc_instant(active["valid_until"])
+        require(canonical({**original, "valid_until": active["valid_until"]}) == blob)
+        require(expiry > utc_instant(active["published_at"]))
+        # An unsuccessful data refresh must never prolong access. Narrow the
+        # previous copy before parsing a single new source, even on rollback.
+        if action in ("publish", "rollback") and active["valid_until"] > policy[0]:
+            atomic(destination, canonical(original))
+            active = original
+    except FAILURES:
+        raise Problem("catalog_unavailable") from None
+    if action == "verify":
+        check(active["valid_until"] <= policy[0], "access_unavailable")
+        check(expiry > dt.datetime.now(dt.timezone.utc), "access_expired")
+    return active
+
+
+def commit(destination, library, index, policy_file, policy):
     root = history(destination)
-    root.mkdir(mode=0o700, exist_ok=True)
-    private_dir(root)
     target = key_for(library)
-    path = root / f"{target}.json"
-    if path.exists():
-        copy = decode(read(path))
-        check(key_for(copy) == target, "history_corrupt")
-        library["published_at"] = copy["published_at"]
-    else:
+    fresh = target not in index["files"]
+    if fresh:
         library["published_at"] = dt.datetime.now(dt.timezone.utc).isoformat(
             timespec="seconds").replace("+00:00", "Z")
-        check(len(canonical(library)) <= LIMIT, "limit_exceeded")
-        atomic(path, canonical(library))
+    else:
+        library["published_at"] = restore_copy(destination, target, policy, index)["published_at"]
     blob = canonical(library)
-    if target not in index["versions"]:
+    check(len(blob) <= LIMIT, "limit_exceeded")
+    if fresh:
         index["versions"].append(target)
+        index["files"][target] = hashlib.sha256(blob).hexdigest()
     index["scopes"] = sorted(set(index["scopes"]) | {s["scope"] for s in library["sources"]})
+    index["current"] = target
+    journal = canonical({**index, "index_sha256": digest(index)})
+    check(len(journal) <= LIMIT, "limit_exceeded")
     previous = read(destination) if destination.exists() else None
     unchanged = previous == blob
-    # Finish any earlier interrupted transaction before reusing its staging slot.
     staged = root / "next.json"
-    if staged.exists() and previous and read_catalog(staged)["current"] == key_for(decode(previous)):
-        os.replace(staged, root / "index.json")
-        sync_directory(root)
-    index["current"] = target
-    atomic(staged, canonical(index))
     try:
+        root.mkdir(mode=0o700, exist_ok=True)
+        private_dir(root)
+        # Journal first. No new version file can escape the journal's scope.
+        atomic(staged, journal)
+        if fresh:
+            atomic(root / f"{target}.json", blob)
+        archive_bytes(root, target, index)
+        confirm_policy(policy_file, policy)
         if not unchanged:
             atomic(destination, blob)
         check(read(destination) == blob, "publication_failed")
-        os.replace(staged, root / "index.json")
-    except (ValueError, OSError):
-        if previous is None:
-            destination.unlink(missing_ok=True)
-        elif not destination.exists() or read(destination) != previous:
-            atomic(destination, previous)
+        confirm_policy(policy_file, policy)
+    except FAILURES as exc:
+        try:
+            if previous is None:
+                destination.unlink(missing_ok=True)
+                sync_directory(destination.parent)
+            elif not destination.exists() or read(destination) != previous:
+                atomic(destination, previous)
+            catalog(destination, repair=True)
+        except FAILURES:
+            raise Problem("catalog_unavailable") from None
+        if isinstance(exc, Problem) and exc.reason in CLOSED:
+            raise
         raise PublicationError("publication_failed") from None
-    sync_directory(root)
-    marker(destination).unlink(missing_ok=True)
-    sync_directory(destination.parent)
+    # From here the verified new reading copy is authoritative. Do not report
+    # an import failure or silently roll it back after the commit point.
+    try:
+        os.replace(staged, root / "index.json")
+        sync_directory(root)
+        marker(destination).unlink(missing_ok=True)
+        sync_directory(destination.parent)
+    except OSError:
+        try:
+            mark(destination, "publication_pending")
+        except OSError:
+            # A second storage error cannot undo the committed reading copy.
+            pass
+        return summary("published_pending_recovery", library)
     return summary("unchanged" if unchanged else "published", library)
 
 
 def revoke(destination):
-    # Never remove an input, a v1 snapshot or an unrelated file.
+    # Stop serving before inspecting or removing any managed files. A damaged
+    # index must not allow us to claim ownership of unrelated files.
     mark(destination, "revoked")
     root = history(destination)
     if not root.exists():
         return {"state": "revoked"}
-    private_dir(root)
-    index = catalog(destination)
+    index = catalog(destination, repair=True)
     if destination.exists():
         data = decode(read(destination))
-        check(key_for(data) in index["versions"], "history_corrupt")
+        check(key_for(data) == index["current"], "history_corrupt")
         destination.unlink()
-    for path in root.iterdir():
-        if re.fullmatch(r"[a-f0-9]{64}\.json", path.name):
-            check(path.stem == key_for(decode(read(path))), "history_corrupt")
-            path.unlink()
-    (root / "next.json").unlink(missing_ok=True)
+    for target in index["versions"]:
+        path = root / f"{target}.json"
+        check(path.stem == key_for(decode(read(path))), "history_corrupt")
+        path.unlink()
     (root / "index.json").unlink(missing_ok=True)
     sync_directory(root)
     sync_directory(destination.parent)
     return {"state": "revoked"}
-
-
-CLOSED = {"revoked", "access_denied", "access_expired", "access_unavailable"}
-FAILURES = (ValueError, KeyError, StopIteration, AttributeError, OSError, csv.Error, TypeError,
-            IndexError, OverflowError, RuntimeError, zipfile.BadZipFile, EOFError, zlib.error, struct.error)
 
 
 def reason_for(exc):
@@ -794,7 +1022,20 @@ def status_signal(destination):
     flag = marker(destination)
     if not flag.exists() and not flag.is_symlink():
         return None
-    return decode(read(flag, 1024))["reason"]
+    try:
+        data = decode(read(flag, 1024))
+        keys(data, ("reason",))
+        require(data["reason"] in STALE | CLOSED)
+        return data["reason"]
+    except FAILURES:
+        raise Problem("status_unavailable") from None
+
+
+def record_failure(destination, signal, reason):
+    if reason in ("access_denied", "access_expired"):
+        revoke(destination)
+    elif signal not in CLOSED:
+        mark(destination, reason if reason in STALE | CLOSED else "access_unavailable")
 
 
 def manage(destination, policy_file, *, manifest=None, action, target=None):
@@ -803,33 +1044,31 @@ def manage(destination, policy_file, *, manifest=None, action, target=None):
     require(policy_file.parent != destination.parent)
     if manifest is not None:
         require(manifest.parent not in (destination.parent, policy_file.parent))
-    with exclusive(destination.parent):
+    mutate = action in ("publish", "rollback")
+    with directory_lock(destination.parent, shared=not mutate):
         signal = status_signal(destination)
+        policy = None
         try:
-            try:
-                policy = authorize(policy_file)
-            except Problem:
-                raise
-            except FAILURES:
-                raise Problem("access_unavailable") from None
-            check(signal not in CLOSED or action in ("publish", "dry_run"), "access_denied")
-            index = catalog(destination)
+            policy = authorize(policy_file)
+            if signal in CLOSED and action not in ("publish", "dry_run"):
+                raise Problem("access_denied" if signal == "revoked" else signal)
+            index = catalog(destination, repair=mutate)
             check(set(index["scopes"]) <= policy[1].keys(), "access_denied")
+            old = active_copy(destination, index, policy, action)
             if action == "verify":
-                expected = restore_copy(destination, index["current"], policy, index)
-                check(read(destination) == canonical(expected), "history_corrupt")
-                return summary(signal or "verified", expected)
+                check(old is not None, "version_missing")
+                confirm_policy(policy_file, policy)
+                return summary(signal or "verified", old)
             if action == "rollback":
                 library = restore_copy(destination, target, policy, index)
                 index.pop("selected", None)
             else:
-                old = None
-                if index["current"]:
-                    old = restore_copy(destination, index["current"], policy, index)
                 cache = (index.get("selected", {}), old) if old is not None else None
                 library, _, index["selected"] = compile_sources(manifest, policy, cache=cache)
                 target = key_for(library)
-            check_revisions(index, library)
+            check_revisions(index, library,
+                            allow_older=action == "rollback" or target == index["current"])
+            confirm_policy(policy_file, policy)
             if action == "dry_run":
                 previous = {}
                 if old is not None:
@@ -842,16 +1081,18 @@ def manage(destination, policy_file, *, manifest=None, action, target=None):
                         "known_version": target in index["versions"]}
             check(action == "rollback" or target not in index["versions"]
                   or target == index["current"], "use_rollback")
-            # Re-check before making data available after lengthy parsing.
-            check(authorize(policy_file) == policy, "access_denied")
-            return commit(destination, library, index)
+            return commit(destination, library, index, policy_file, policy)
         except FAILURES as exc:
-            if action in ("publish", "rollback"):
+            if mutate:
                 reason = reason_for(exc)
-                if reason in ("access_denied", "access_expired"):
-                    revoke(destination)
-                elif signal not in CLOSED:
-                    mark(destination, reason)
+                if policy is not None and reason not in CLOSED:
+                    # A failed conversion can race a grant change too.
+                    try:
+                        confirm_policy(policy_file, policy)
+                    except Problem as auth:
+                        record_failure(destination, signal, auth.reason)
+                        raise auth from None
+                record_failure(destination, signal, reason)
             raise
 
 
@@ -863,15 +1104,27 @@ def export_typed(manifest, destination, policy_file):
     body = canonical({"schema": "library-values.v1", "valid_until": policy[0],
                       "library": key_for(data), "tables": tables})
     check(len(body) <= LIMIT, "limit_exceeded")
-    with exclusive(destination.parent):
-        check(authorize(policy_file) == policy, "access_denied")
-        require(not destination.exists())
-        atomic(destination, body)
+    with directory_lock(destination.parent):
+        confirm_policy(policy_file, policy)
+        require(not destination.exists() and not destination.is_symlink())
+        try:
+            atomic(destination, body)
+            confirm_policy(policy_file, policy)
+        except FAILURES:
+            if destination.exists() and read(destination) == body:
+                destination.unlink()
+                sync_directory(destination.parent)
+            raise
     return {"state": "exported", "tables": len(tables)}
 
 
+class PrivateParser(argparse.ArgumentParser):
+    def error(self, message):
+        raise Problem("invalid_arguments")
+
+
 def run(argv):
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = PrivateParser(description=__doc__, prog="research-library", allow_abbrev=False)
     choices = parser.add_mutually_exclusive_group()
     for action in ("dry-run", "publish", "verify", "revoke", "typed"):
         choices.add_argument("--" + action, action="store_true")
@@ -888,7 +1141,7 @@ def run(argv):
     if args.revoke:
         destination, = args.paths
         require(not args.policy)
-        with exclusive(destination.parent):
+        with directory_lock(destination.parent):
             return revoke(destination)
     if args.verify or args.rollback is not None:
         destination, = args.paths
@@ -910,7 +1163,10 @@ def run(argv):
 
 if __name__ == "__main__":
     try:
-        print(json.dumps(run(sys.argv[1:])))
+        result = run(sys.argv[1:])
+        print(json.dumps(result))
+        if result["state"] == "published_pending_recovery":
+            sys.exit(2)
     except FAILURES as err:
         print(json.dumps({"state": "blocked", "reason": reason_for(err)}), file=sys.stderr)
         sys.exit(1)

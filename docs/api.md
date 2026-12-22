@@ -136,7 +136,7 @@ finance 返回 `state: unavailable` 和原因时，旧作业、尚无成功结�
 
 版本 1 的 `as_of` 是资料截止日，`published_at` 是生成快照的 UTC 时刻。`documents` 和 `tables` 各最多 100 项，跨两组共用唯一的 `id`。分类 `kind` 取 `strategy` 或 `kol`。`sections` 按阅读顺序保留标题、纯文本及带表头的二维表。`columns` 与 `rows` 保存原表的列名及显示字符串，`date_column` 和 `category_column` 为可选筛选列名。金额、小数位和长编号保留原文。客户端只能按文本呈现正文及单元格。资料来源只允许固定 Google Docs 或 Sheets 编辑路径，工作表可带数字 gid。
 
-版本 2 保留相同的文档、表格与容量约束。文档链接要求显式标签，表格链接要求数字 gid。新增 `sources` 按 `entry_id` 指向文档或阅读区，带修订、摘要、UTC 纳秒截止、角色、列规则和 `locator`。正文定位为 `sections:起序-止序`，表格为 `A1区域@表头行号`。`cards` 按 `research_id`、`version` 和 `card_digest` 绑定假设、出处和历史复核状态。研究计划须另走受限预览与确认流程。`valid_until` 到期即拒绝。若刷新失败但旧副本仍获准，响应可能含 `stale_reason`，应显示旧版本和原因。撤权、不可识别状态、位置权限或来源摘要错误统一为 503 `library_unavailable`。
+版本 2 保留相同的文档、表格与容量约束。文档链接要求显式标签，表格链接要求数字 gid。新增 `sources` 按 `entry_id` 指向文档或阅读区，带修订、摘要、UTC 纳秒截止、角色、列规则和 `locator`。正文定位为 `sections:起序-止序`，表格为 `A1区域@表头行号`。`cards` 按 `research_id`、`version` 和 `card_digest` 绑定假设、出处和历史复核状态。研究计划须另走受限预览与确认流程。`valid_until` 到期即拒绝。若刷新失败但旧副本仍获准，响应可能含 `stale_reason`，应显示旧版本和原因。撤权、不可识别状态、发布独占锁、待恢复标记、位置权限或来源摘要错误统一为 503 `library_unavailable`。
 
 [版本化来源规范](library.md)提供独立工具、合成样例、回滚和撤权步骤。v1 的兼容导入保留如下。
 

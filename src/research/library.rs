@@ -209,6 +209,10 @@ pub(crate) async fn research_library(
     let permit = READERS.try_acquire().map_err(|_| unavailable())?;
     tokio::task::spawn_blocking(move || {
         let _permit = permit;
+        // The offline publisher holds an exclusive flock on this directory.
+        // Do not race a shortened licence or read a partially committed refresh.
+        let directory = std::fs::File::open(path.parent()?).ok()?;
+        directory.try_lock_shared().ok()?;
         // Check for withdrawn access before opening any content, and once
         // more after validation in case a revocation raced the read.
         read_failure(&path)?;
@@ -220,6 +224,9 @@ pub(crate) async fn research_library(
             return None;
         }
         data.stale_reason = read_failure(&path)?;
+        if data.valid_until.is_some_and(|until| until <= Utc::now()) {
+            return None;
+        }
         Some(Json(data))
     })
     .await

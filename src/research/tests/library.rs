@@ -334,3 +334,68 @@ async fn library_does_not_accept_an_invalidated_browser_session() {
         assert_eq!(old.headers()[header::CACHE_CONTROL], "no-store");
     }
 }
+
+#[tokio::test]
+async fn managed_reader_excludes_writers_and_fails_closed_on_unverifiable_refresh() {
+    let scratch = tempfile::tempdir().unwrap();
+    let root = scratch.path();
+    let file = private_example(root);
+    let web = gateway(Some(&file));
+    let denied = || async {
+        let response = web.send(web.admin(Request::get(PATH)), Body::empty()).await;
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+    };
+    let directory = fs::File::open(file.parent().unwrap()).unwrap();
+    directory.lock().unwrap();
+    denied().await;
+    drop(directory);
+    assert_eq!(web.get(PATH).await["version"], 2);
+
+    let grant = root.join("authorized/access.json");
+    let publish = || {
+        std::process::Command::new("python3")
+            .args(["-I", "-B", "scripts/research_library.py", "--publish"])
+            .arg(root.join("exports/manifest.json"))
+            .arg(&file)
+            .arg("--policy")
+            .arg(&grant)
+            .output()
+            .unwrap()
+    };
+    let original = fs::read(&grant).unwrap();
+    let mut reduced: Value = serde_json::from_slice(&original).unwrap();
+    reduced["valid_until"] = json!("2098-01-01T00:00:00Z");
+    fs::write(&grant, reduced.to_string()).unwrap();
+    let sheet = root.join("exports/原表.json");
+    let bytes = fs::read(&sheet).unwrap();
+    fs::write(&sheet, b"incomplete").unwrap();
+    assert!(!publish().status.success());
+    let old = web.get(PATH).await;
+    assert_eq!(old["valid_until"], "2098-01-01T00:00:00Z");
+    assert_eq!(old["stale_reason"], "source_changed");
+    fs::write(&sheet, bytes).unwrap();
+
+    fs::write(&grant, b"{}").unwrap();
+    assert!(!publish().status.success());
+    denied().await;
+    fs::write(&grant, original).unwrap();
+    assert!(publish().status.success());
+    assert_eq!(web.get(PATH).await["version"], 2);
+
+    let mut data = web.get(PATH).await;
+    data["published_at"] = json!("2098-01-01T00:00:00Z");
+    let saved = fs::read(&file).unwrap();
+    fs::write(&file, data.to_string()).unwrap();
+    denied().await;
+    fs::write(&file, saved).unwrap();
+    fs::remove_file(
+        file.with_file_name("library.json.versions")
+            .join("index.json"),
+    )
+    .unwrap();
+    reduced["sources"][1]["display"] = json!(false);
+    fs::write(&grant, reduced.to_string()).unwrap();
+    assert!(!publish().status.success());
+    denied().await;
+}

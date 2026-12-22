@@ -37,7 +37,7 @@
 
 | 状态和入口 | 调用、存储、权限与最小检查 | 失败与恢复 | 过滤词 |
 | --- | --- | --- | --- |
-| 需配置 · `scripts/research_library.py`、`research/library.rs::research_library`、`research/library/evidence.rs` | [合成导入](library.md) 产出 v1 或 v2 私有文件。`WEB_RESEARCH_LIBRARY_FILE` 默认未设。管理员页面 `/research-library` 经 `GET /research/library` 读显示值、版本和研究卡 | 检查许可时效、完整性和固定状态。核对后重发或显式回滚。撤权先关闭读取 | `research::tests::library` |
+| 需配置 · `scripts/research_library.py`、`research/library.rs::research_library`、`research/library/evidence.rs` | [合成导入](library.md) 产出 v1 或 v2 私有文件。`WEB_RESEARCH_LIBRARY_FILE` 默认未设。管理员页面 `/research-library` 经 `GET /research/library` 读显示值。v2 研究卡和标签定位须等新版客户端与页面验证后启用 | 检查许可时效、完整性和固定状态。核对后重发或显式回滚。撤权先关闭读取 | `research::tests::library` |
 | 需配置 · `research/studies.rs::{preview,register,control,index}` | `/strategies?library=studies` 管理员经 `/research/plans` 和预览、控制端点读取 Finance 研究收件箱。Web 校验请求与响应，计划修订、实验、私有输入、报告在 Finance | 先预览和核对差异，再提交。冲突重读当前版本，超时按身份回查，未知模板不可执行 | `studies` |
 | 需配置 · `research.rs::{validate,register,validate_paper,register_paper}` | 策略和 Paper 页面由管理员发送受限 JSON/YAML 文档。上游编译、登记和按版本读取。单独的 Paper 策略不授予账户执行权限 | 先用合成文档验证，按错误位置修改。登记超时核对版本与内容摘要 | `research` |
 | 需配置 · `research.rs::{factors,evaluations,evaluation}` | 因子页 `/factors?view=screener` 经 `GET /factors` 及评估接口读 Finance 许可快照。公式、时点、显著性、审批归上游 | 缺分区或未发布则查上游状态和证据。事件报告不生成伪截面指标 | `factor` |
@@ -53,10 +53,11 @@ sequenceDiagram
     participant R as 研究机
     S->>W: 结构化导出与独立许可
     W->>W: 对账、增量发布、回读
-    B->>W: 读取资料与研究卡
+    B->>W: 按已支持的版本读取资料
     B->>W: 预览已支持的受限计划
     W->>F: 校验和预览
-    F-->>B: 经 Web 返回差异
+    F-->>W: 返回预览
+    W-->>B: 展示差异
     B->>W: 确认指定修订
     W->>F: 单次提交
     F->>R: 由研究交换层提供获准输入

@@ -164,16 +164,59 @@ fn described(value: &str, max: usize) -> bool {
 }
 
 impl LibraryColumn {
+    fn valid_zone(&self) -> bool {
+        match self.zone.as_str() {
+            "" => !matches!(self.kind, ColumnKind::Date),
+            "UTC" | "Etc/UTC" => true,
+            zone => {
+                matches!(
+                    zone.split_once('/').map(|(area, _)| area),
+                    Some(
+                        "Africa"
+                            | "America"
+                            | "Antarctica"
+                            | "Arctic"
+                            | "Asia"
+                            | "Atlantic"
+                            | "Australia"
+                            | "Europe"
+                            | "Indian"
+                            | "Pacific"
+                    )
+                ) && zone.parse::<chrono_tz::Tz>().is_ok()
+            }
+        }
+    }
+
+    fn valid_missing(&self, token: &str) -> bool {
+        if !text(token, 64) {
+            return false;
+        }
+        if !matches!(self.kind, ColumnKind::Decimal | ColumnKind::Percent) {
+            return true;
+        }
+        let raw = token.trim();
+        let raw = raw.strip_suffix('%').unwrap_or(raw);
+        let raw = raw.strip_prefix(['-', '+']).unwrap_or(raw);
+        let (whole, fraction) = raw.split_once('.').unwrap_or((raw, ""));
+        let mut parts = whole.split(',');
+        let integer = parts.next().unwrap_or("");
+        integer.is_empty()
+            || !integer.bytes().all(|b| b == b'0')
+            || !parts.all(|group| group == "000")
+            || raw.ends_with('.')
+            || !fraction.bytes().all(|b| b == b'0')
+    }
+
     fn valid(&self, name: &str) -> bool {
         self.name == name
             && label(&self.label)
             && described(&self.unit, 64)
             && (!matches!(self.kind, ColumnKind::Percent) || self.unit == "%")
             && text(&self.zone, 64)
-            && (!matches!(self.kind, ColumnKind::Date) || !self.zone.is_empty())
-            && (self.zone.is_empty() || self.zone.parse::<chrono_tz::Tz>().is_ok())
+            && self.valid_zone()
             && self.missing.len() <= 12
-            && self.missing.iter().all(|s| text(s, 64))
+            && self.missing.iter().all(|s| self.valid_missing(s))
             && self.missing.iter().collect::<HashSet<_>>().len() == self.missing.len()
     }
 }
@@ -252,6 +295,9 @@ impl ResearchLibrary {
         };
         if until <= Utc::now()
             || until <= self.published_at
+            || self.published_at > Utc::now()
+            || self.published_at.timestamp_subsec_nanos() != 0
+            || until.timestamp_subsec_nanos() != 0
             || entries.len() != self.documents.len() + self.tables.len()
             || !(1..=100).contains(&cards.len())
         {
@@ -309,5 +355,35 @@ impl ResearchLibrary {
                 && ns(&c.as_of_ns).is_some_and(|v| v <= now && v / 1_000_000_000 <= day_limit)
                 && c.valid(&by_id).is_some()
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn numeric_zero_is_a_value_and_timezone_must_be_portable() {
+        let mut column = LibraryColumn {
+            name: "sample".into(),
+            label: "sample".into(),
+            kind: ColumnKind::Percent,
+            unit: "%".into(),
+            zone: "UTC".into(),
+            missing: vec![String::new(), "N/A".into()],
+        };
+        for zone in ["UTC", "Etc/UTC", "America/New_York", "Asia/Shanghai"] {
+            column.zone = zone.into();
+            assert!(column.valid("sample"));
+        }
+        for zone in ["localtime", "posix/America/New_York", "US/Eastern"] {
+            column.zone = zone.into();
+            assert!(!column.valid("sample"));
+        }
+        column.zone = "UTC".into();
+        for value in ["0", "+0.0%", "-0.00", "00.000%", "0,000.00%"] {
+            column.missing = vec![value.into()];
+            assert!(!column.valid("sample"));
+        }
     }
 }
