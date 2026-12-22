@@ -353,7 +353,44 @@ fn matches_journal(entry: &models::StudyEntry, doc: &Value) -> bool {
         && entry.attempt_limit == limit
 }
 
-fn safe_entry(entry: &models::StudyEntry) -> bool {
+// The producer rebuilds attempts before cancellation, but stops before
+// selecting candidates or reporting any result. A pause happens later and
+// may retain a reverified report, a no-score diagnosis or an expired study.
+fn matches_control(entry: &models::StudyEntry, p: &models::StudyProgress) -> bool {
+    let pair = (p.status.as_str(), p.reason.as_str());
+    match entry.state.as_str() {
+        "cancelled" => {
+            p.accepted.is_empty()
+                && p.pending.is_empty()
+                && p.duplicates == 0
+                && match pair {
+                    ("cancelled", "cancelled") | ("blocked", "permission") => p.conflicts == 0,
+                    ("review", "conflict") => true,
+                    _ => false,
+                }
+        }
+        "paused" => matches!(
+            pair,
+            ("paused", "paused")
+                | ("complete", "none")
+                | ("expired", "expired")
+                | ("blocked", "no_score" | "permission")
+                | ("review", "conflict" | "divergence" | "unverified")
+        ),
+        // Lowering the ceiling to zero stops new work without revoking
+        // previously verified reports, exclusion counts or diagnostics.
+        "active" => {
+            (entry.attempt_limit != 0 || !matches!(pair.0, "queued" | "running"))
+                && !matches!(
+                    pair,
+                    ("cancelled" | "paused", _) | (_, "cancelled" | "paused")
+                )
+        }
+        _ => false,
+    }
+}
+
+fn safe_entry(entry: &mut models::StudyEntry) -> bool {
     let Ok(doc) = serde_json::from_str::<Value>(&entry.plan.canonical) else {
         return false;
     };
@@ -363,6 +400,17 @@ fn safe_entry(entry: &models::StudyEntry) -> bool {
     let Some(p) = entry.progress.as_ref().and_then(|v| v.as_deref()) else {
         return true;
     };
+    let valid = safe_progress(p, &doc, entry.revision);
+    // A contradictory projection must neither override a verified stop nor
+    // hide the journal, the current revision or the rest of the inbox.
+    if !matches_control(entry, p) || (entry.state == "cancelled" && !valid) {
+        entry.progress = None;
+        return true;
+    }
+    valid
+}
+
+fn safe_progress(p: &models::StudyProgress, doc: &Value, revision: u32) -> bool {
     let mut unique = BTreeSet::new();
     let complete = p.status == "complete";
     let synthetic = doc["snapshot"] == "synthetic";
@@ -370,7 +418,7 @@ fn safe_entry(entry: &models::StudyEntry) -> bool {
     let Some(lags) = doc["lookbacks"].as_array() else {
         return false;
     };
-    p.revision == entry.revision
+    p.revision == revision
         && (1..=chrono::Utc::now().timestamp() + 60).contains(&p.synced_at)
         && p.accepted.len() + p.pending.len() <= lags.len()
         && p.accepted.len() as u64 <= trials
@@ -439,7 +487,7 @@ fn safe_entry(entry: &models::StudyEntry) -> bool {
             p.resource_trend.as_str(),
             "rising" | "stable" | "falling" | "unknown"
         )
-        && events::valid_summary(p, &doc, lags, trials)
+        && events::valid_summary(p, doc, lags, trials)
         && if complete {
             hex(&p.report, 64)
                 && p.reason == "none"
@@ -454,7 +502,7 @@ fn safe_entry(entry: &models::StudyEntry) -> bool {
 }
 
 async fn read_index(s: &AppState) -> Result<models::StudyIndex, Response> {
-    let items = s
+    let mut items = s
         .finance
         .read(|cfg| async move { upstream::list_studies(&cfg).await })
         .await
@@ -463,7 +511,7 @@ async fn read_index(s: &AppState) -> Result<models::StudyIndex, Response> {
     if items.items.len() > 64
         || !items
             .items
-            .iter()
+            .iter_mut()
             .all(|e| safe_entry(e) && keys.insert((&e.plan.research_id, e.plan.version)))
     {
         return Err(Fault::invalid_response().into_response());
@@ -560,6 +608,12 @@ async fn preview(State(s): State<AppState>, body: Body) -> Response {
     }
 }
 
+fn checked_entry(mut entry: models::StudyEntry) -> Result<models::StudyEntry, Fault> {
+    safe_entry(&mut entry)
+        .then_some(entry)
+        .ok_or_else(Fault::invalid_response)
+}
+
 async fn register(State(s): State<AppState>, body: Body) -> Response {
     let input = match request(body) {
         Ok(v) => v,
@@ -576,8 +630,9 @@ async fn register(State(s): State<AppState>, body: Body) -> Response {
             async move { upstream::register_study(&cfg, input).await }
         })
         .await
+        .and_then(checked_entry)
     {
-        Ok(v) if safe_entry(&v) && matches_request(&input, &v.plan) => Json(v).into_response(),
+        Ok(v) if matches_request(&input, &v.plan) => Json(v).into_response(),
         Ok(_) => Fault::invalid_response().into_response(),
         Err(fault) => failed(fault, true, false),
     }
@@ -603,10 +658,10 @@ async fn control(State(s): State<AppState>, body: Body) -> Response {
             async move { upstream::control_study(&cfg, input).await }
         })
         .await
+        .and_then(checked_entry)
     {
         Ok(v)
-            if safe_entry(&v)
-                && v.plan.digest == input.digest
+            if v.plan.digest == input.digest
                 && v.actions
                     .get(input.expected_revision as usize)
                     .is_some_and(|a| a.action == input.action && a.value == input.value) =>

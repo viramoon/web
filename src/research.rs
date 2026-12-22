@@ -359,7 +359,16 @@ async fn factors(
         })
         .await
         .and_then(|page| {
-            if page.schema_version == 1 && page.items.iter().all(factors::valid_factor) {
+            if page.schema_version == 1
+                && page.items.iter().all(|item| {
+                    query
+                        .factor_id
+                        .as_ref()
+                        .is_none_or(|id| id == &item.factor_id)
+                        && query.version.as_ref().is_none_or(|v| v == &item.version)
+                        && factors::valid_factor(item)
+                })
+            {
                 Ok(page)
             } else {
                 Err(crate::finance::Fault::invalid_response())
@@ -404,7 +413,13 @@ async fn evaluations(
         })
         .await
         .and_then(|page| {
-            if page.schema_version == 1 && page.items.iter().all(factors::valid_report) {
+            if page.schema_version == 1
+                && page.items.iter().all(|item| {
+                    item.factor_id == id
+                        && query.version.as_ref().is_none_or(|v| v == &item.version)
+                        && factors::valid_report(item)
+                })
+            {
                 Ok(page)
             } else {
                 Err(crate::finance::Fault::invalid_response())
@@ -438,7 +453,12 @@ async fn evaluation(
         })
         .await
         .and_then(|page| {
-            if page.schema_version == 1 && factors::valid_report(&page.item) {
+            if page.schema_version == 1
+                && page.item.factor_id == id
+                && page.item.version == query.version
+                && page.item.evaluation_id == evaluation_id
+                && factors::valid_report(&page.item)
+            {
                 Ok(page)
             } else {
                 Err(crate::finance::Fault::invalid_response())

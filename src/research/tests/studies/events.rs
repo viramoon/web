@@ -238,3 +238,198 @@ fn event_schemas_match_the_pinned_upstream() {
         assert_eq!(*schema, upstream["components"]["schemas"][name]);
     }
 }
+
+fn after_controls(mut item: Value, actions: &[&str]) -> Value {
+    let history: Vec<_> = actions
+        .iter()
+        .enumerate()
+        .map(|(index, action)| {
+            item["state"] = match *action {
+                "pause" => json!("paused"),
+                "resume" => json!("active"),
+                "cancel" => json!("cancelled"),
+                "lower_budget" => {
+                    item["attempt_limit"] = json!(0);
+                    item["state"].clone()
+                }
+                _ => unreachable!(),
+            };
+            json!({"revision":index+1,"created":1_700_000_000,"action":action,"value":0})
+        })
+        .collect();
+    item["actions"] = json!(history);
+    item["revision"] = json!(actions.len());
+    item["progress"]["revision"] = item["revision"].clone();
+    item
+}
+
+fn diagnostic(mut item: Value, status: &str, reason: &str) -> Value {
+    let p = &mut item["progress"];
+    for key in ["finding", "event_finding", "event_gaps"] {
+        p.as_object_mut().unwrap().remove(key);
+    }
+    p["status"] = json!(status);
+    p["reason"] = json!(reason);
+    p["report"] = json!("");
+    p["verdict"] = json!("unknown");
+    p["accepted"] = json!([]);
+    p["duplicates"] = json!(0);
+    p["conflicts"] = json!(u32::from(reason == "conflict"));
+    if reason == "permission" {
+        p["permission"] = json!("unknown");
+    }
+    item
+}
+
+async fn omitted(item: Value) {
+    let mut without = item.clone();
+    without.as_object_mut().unwrap().remove("progress");
+    let peer = if item["plan"]["research_id"] == "demo" {
+        report()
+    } else {
+        completed()
+    };
+    let upstream = json!({"items":[item,peer]});
+    let web =
+        Gateway::new(Router::new().route(STUDIES, get(move || async move { Json(upstream) })))
+            .await;
+    assert_eq!(web.get(STUDIES).await, json!({"items":[without,peer]}));
+}
+
+#[tokio::test]
+async fn cancelled_journal_suppresses_relabelled_evidence_but_pause_keeps_verified_results() {
+    for original in [report(), completed(), blocked()] {
+        let paused = after_controls(original.clone(), &["pause"]);
+        check(&paused, StatusCode::OK).await;
+        let terminal = after_controls(original, &["pause", "cancel"]);
+        omitted(terminal).await;
+    }
+    let cancelled = after_controls(report(), &["cancel"]);
+    for (status, reason) in [
+        ("cancelled", "cancelled"),
+        ("review", "conflict"),
+        ("blocked", "permission"),
+    ] {
+        check(
+            &diagnostic(cancelled.clone(), status, reason),
+            StatusCode::OK,
+        )
+        .await;
+    }
+    let stopped = diagnostic(cancelled.clone(), "cancelled", "cancelled");
+    for (key, value) in [
+        ("accepted", json!([2])),
+        ("pending", json!([3])),
+        ("duplicates", json!(1)),
+        ("report", json!("a".repeat(64))),
+        (
+            "event_finding",
+            report()["progress"]["event_finding"].clone(),
+        ),
+    ] {
+        let mut invalid = stopped.clone();
+        invalid["progress"][key] = value;
+        omitted(invalid).await;
+    }
+    let paused = after_controls(report(), &["pause"]);
+    for (status, reason) in [
+        ("paused", "paused"),
+        ("expired", "expired"),
+        ("review", "conflict"),
+        ("review", "divergence"),
+        ("review", "unverified"),
+        ("blocked", "permission"),
+    ] {
+        check(&diagnostic(paused.clone(), status, reason), StatusCode::OK).await;
+    }
+    omitted(diagnostic(paused, "running", "lease")).await;
+    omitted(diagnostic(
+        after_controls(report(), &["pause", "resume"]),
+        "paused",
+        "paused",
+    ))
+    .await;
+    omitted(diagnostic(report(), "cancelled", "cancelled")).await;
+}
+
+#[tokio::test]
+async fn a_bad_projection_cannot_hide_the_cancel_acknowledgement_or_replace_the_journal() {
+    let bad = after_controls(report(), &["pause", "cancel"]);
+    let mut expected = bad.clone();
+    expected.as_object_mut().unwrap().remove("progress");
+    let send =
+        json!({"digest":bad["plan"]["digest"],"action":"cancel","expected_revision":1,"value":0});
+    let web =
+        Gateway::new(Router::new().route(STUDY_CONTROL, post(move || async move { Json(bad) })))
+            .await;
+    assert_eq!(
+        web.json(
+            web.admin(Request::post(STUDY_CONTROL)),
+            send.clone(),
+            StatusCode::OK
+        )
+        .await,
+        expected
+    );
+
+    let mut invalid = expected;
+    invalid["actions"][1]["action"] = json!("resume");
+    let web = Gateway::new(
+        Router::new().route(STUDY_CONTROL, post(move || async move { Json(invalid) })),
+    )
+    .await;
+    web.json(
+        web.admin(Request::post(STUDY_CONTROL)),
+        send,
+        StatusCode::BAD_GATEWAY,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn zero_budget_hides_retagged_work_but_keeps_results_and_stop_acknowledgements() {
+    for (status, reason) in [
+        ("queued", "none"),
+        ("running", "none"),
+        ("running", "lease"),
+    ] {
+        let item = diagnostic(report(), status, reason);
+        check(&item, StatusCode::OK).await;
+        let limited = after_controls(item, &["lower_budget"]);
+        omitted(limited.clone()).await;
+        let mut expected = limited.clone();
+        expected.as_object_mut().unwrap().remove("progress");
+        let body = json!({"digest":limited["plan"]["digest"],"action":"lower_budget","expected_revision":0,"value":0});
+        let web = Gateway::new(
+            Router::new().route(STUDY_CONTROL, post(move || async move { Json(limited) })),
+        )
+        .await;
+        assert_eq!(
+            web.json(
+                web.admin(Request::post(STUDY_CONTROL)),
+                body,
+                StatusCode::OK
+            )
+            .await,
+            expected
+        );
+    }
+    let controls = ["lower_budget", "pause", "resume"];
+    for original in [report(), completed(), blocked()] {
+        check(&after_controls(original, &controls), StatusCode::OK).await;
+    }
+    for (status, reason) in [
+        ("blocked", "budget"),
+        ("blocked", "ownership"),
+        ("blocked", "permission"),
+        ("review", "unverified"),
+        ("review", "conflict"),
+        ("expired", "expired"),
+    ] {
+        check(
+            &after_controls(diagnostic(report(), status, reason), &controls),
+            StatusCode::OK,
+        )
+        .await;
+    }
+}
