@@ -85,15 +85,42 @@ Web 只读本机[获准的资料副本](library.md)，经生成客户端访问 F
 
 ## 离线验证
 
-在普通用户的独立目录中使用纯合成材料。在 Web 仓根运行下列命令。最后两条需要 `FINANCE_BIN` 指向按 [finance.commit](../openapi/finance.commit) 构建的 `finance-api` 绝对路径。最后一条另需同提交的 `FINANCE_PYTHON` 源码目录，例如 `../finance/python`，并使用 Python 3.12。发布候选可把两个变量指向同一候选的 `bin/web` 和 `bin/finance-api`。工具不会访问现有服务。
+以普通用户在独立的 Web 源码仓根运行，使用 Python 3.12 和已缓存的锁定依赖。测试只用合成材料、临时目录和本机回环端口。先跑资料与研究回归，再在同一个 shell 中任选一种方式设置联调路径。
 
 ~~~sh
+set -eu
+umask 077
 python3 -B -m unittest discover -s tests -p 'test_research_library*.py'
-cargo test --locked --lib research::tests
-cargo build --locked --bin web
-WEB_BIN="${CARGO_TARGET_DIR:-$PWD/target}/debug/web" python3 -B tests/api/study_evidence.py
-WEB_BIN="${CARGO_TARGET_DIR:-$PWD/target}/debug/web" python3 -B tests/api/study_evidence.py --finance "$FINANCE_BIN"
-WEB_BIN="${CARGO_TARGET_DIR:-$PWD/target}/debug/web" python3 -B tests/api/study_evidence.py --finance "$FINANCE_BIN" --finance-python "$FINANCE_PYTHON"
+cargo test --offline --locked --lib research::tests
+~~~
+
+**从源码构建**。下例假定相邻的 Finance 是 [finance.commit](../openapi/finance.commit) 指定的干净检出。若设置了 `CARGO_TARGET_DIR`，使用绝对路径。只测 Web 时执行前两行即可。
+
+~~~sh
+cargo build --offline --locked --bin web
+export WEB_BIN="${CARGO_TARGET_DIR:-$PWD/target}/debug/web"
+FINANCE_DIR=$(cd ../finance && pwd)
+test "$(git -C "$FINANCE_DIR" rev-parse HEAD)" = "$(cat openapi/finance.commit)"
+test -z "$(git -C "$FINANCE_DIR" status --porcelain)"
+cargo build --offline --locked --manifest-path "$FINANCE_DIR/Cargo.toml" -p finance-api --bin finance-api
+FINANCE_BIN="${CARGO_TARGET_DIR:-$FINANCE_DIR/target}/debug/finance-api"
+FINANCE_PYTHON="$FINANCE_DIR/python"
+~~~
+
+**改用同版发布候选**。用下面三行替换上面的构建和赋值，先将 `CANDIDATE` 设为已核对来源的解包根目录绝对路径。`WEB_BIN` 和 `FINANCE_BIN` 分别指向两个可执行文件。`FINANCE_PYTHON` 必须是与 `finance-api` 同提交、包含 `fertile_finance` 包的源码目录。
+
+~~~sh
+export WEB_BIN="$CANDIDATE/bin/web"
+FINANCE_BIN="$CANDIDATE/bin/finance-api"
+FINANCE_PYTHON="$CANDIDATE/finance/python"
+~~~
+
+**启动联调**。按需运行第一条、前两条或全部三条。命令沿用上面导出的 `WEB_BIN`，不要再在命令前内联指定本地构建路径。
+
+~~~sh
+python3 -B tests/api/study_evidence.py
+python3 -B tests/api/study_evidence.py --finance "$FINANCE_BIN"
+python3 -B tests/api/study_evidence.py --finance "$FINANCE_BIN" --finance-python "$FINANCE_PYTHON"
 ~~~
 
 Rust 回归通过生成客户端和本机上游桩读取上表的合成回执，核对原文并拒绝相反结论。无上游模式验证独立安装路径中的发布工具、Web 实际进程、同源和会话过期、撤权及登记拒绝。双进程模式另在临时收件箱核对七种模板、两种首报类别、登记、撤回与 CLI 一致性。指定 `--finance-python` 后还会分别发布八项合成模拟，由独立进程计算候选、核对待留出状态和回写最终报告。逐项对照 HTTP 回执、CLI 与原报告中的声明、费用、留出统计及代码和分区摘要，撤下阅读副本后再核对取消前后的历史摘要。真实计算和独立评价另用 [Finance 复算流程](https://github.com/viramoon/finance/blob/main/docs/study-evidence.md)及[总仓验收](https://github.com/viramoon/fertile/blob/main/docs/research-workflow.md)。本机演练不能替代真实来源核验、跨机许可和发布验收。
