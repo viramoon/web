@@ -184,6 +184,112 @@ async fn only_nonpositive_score_or_net_can_refute_a_real_event() {
     }
 }
 
+fn intraday_projection(fee: &str) -> Value {
+    let mut result = report();
+    let mut doc: Value =
+        serde_json::from_str(result["plan"]["canonical"].as_str().unwrap()).unwrap();
+    doc["research_id"] = json!("fee-boundary");
+    doc["template"] = json!("intraday-direction-v1");
+    doc["category"] = json!("intraday");
+    doc["cost_bps"] = json!(fee);
+    doc["snapshot"] = json!("6".repeat(64));
+    result["plan"] = evidence::mapped_plan(&doc);
+    let p = &mut result["progress"];
+    p["permission"] = json!("report_approved");
+    let f = &mut p["event_finding"];
+    f["checkpoint"] = Value::Null;
+    f["excluded"] = json!(0);
+    f["exclusions"] = json!({});
+    result
+}
+
+#[tokio::test]
+async fn intraday_fee_boundary_preserves_paired_results_and_checks_the_net_sign_without_a_score() {
+    // Repeat each pair once to fill lag 2. With just the first observation,
+    // only the net sign can distinguish the verdicts. See docs/studies.md.
+    let mut result = intraday_projection("100.0000000000000001");
+    let positive = "1.000000000000000001000000000000000E-38";
+    let reversed = "-0.02000000000000000002000000000000000";
+    let negative = "-1.010101010101010100999897969594939E-40";
+    let tiny_gain = "1.010101010101009998979695949392929E-54";
+    let tiny_loss = "-1.010101010101010203040506070809111E-54";
+    for (net, hit, baseline, score, rejected) in [
+        (positive, "1", "0", "1", false),
+        (reversed, "0", "1", "-1", true),
+        (negative, "0", "0", "0", true),
+        ("0", "0", "0", "0", true),
+        ("0E-20", "0", "0", "0", true),
+        (tiny_gain, "1", "0", "1", false),
+        (tiny_loss, "0", "0", "0", true),
+    ] {
+        for n in [1, 2] {
+            let f = &mut result["progress"]["event_finding"];
+            f["evaluated"] = json!(n);
+            f["mean_net_return"] = json!(net);
+            f["hit_rate"] = json!(hit);
+            f["baseline_rate"] = json!(baseline);
+            f["joint_misses"] = json!(if hit == "0" && baseline == "0" { n } else { 0 });
+            f["score"] = json!((n == 2).then_some(score));
+            let verdicts = if rejected {
+                ["rejected", "inconclusive"]
+            } else {
+                ["inconclusive", "rejected"]
+            };
+            result["progress"]["verdict"] = json!(verdicts[0]);
+            check(&result, StatusCode::OK).await;
+            result["progress"]["verdict"] = json!(verdicts[1]);
+            check(&result, StatusCode::BAD_GATEWAY).await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn positive_rolling_score_cannot_override_a_nonpositive_aggregate_return() {
+    // The rounded individual returns cancel in all three Finance samples.
+    // With losses on the outside and gains in the middle, each lag-3
+    // window has a paired advantage of one hit for three observations.
+    let mut result = intraday_projection("7.0000000000000001");
+    let f = &mut result["progress"]["event_finding"];
+    f["chosen_lag"] = json!(3);
+    f["at_boundary"] = json!(false);
+    f["evaluated"] = json!(4);
+    f["hit_rate"] = json!("0.5");
+    f["baseline_rate"] = json!("0.5");
+    f["score"] = json!("0.3333333333333333333333333333333333");
+    for (net, verdict) in [
+        ("1.101915831071513440342514760699997E-37", "inconclusive"),
+        ("-3.656150094626820968512753056799472E-37", "rejected"),
+        ("0", "rejected"),
+    ] {
+        result["progress"]["event_finding"]["mean_net_return"] = json!(net);
+        result["progress"]["verdict"] = json!(verdict);
+        check(&result, StatusCode::OK).await;
+        result["progress"]["verdict"] = json!(if verdict == "rejected" {
+            "inconclusive"
+        } else {
+            "rejected"
+        });
+        check(&result, StatusCode::BAD_GATEWAY).await;
+    }
+}
+
+#[tokio::test]
+async fn tiny_event_returns_still_require_bounded_decimal_text() {
+    let mut item = report();
+    for (value, status) in [
+        (json!(format!("0.{}1", "0".repeat(39))), StatusCode::OK),
+        (
+            json!(format!("0.{}1", "0".repeat(40))),
+            StatusCode::BAD_GATEWAY,
+        ),
+        (json!("1e-54"), StatusCode::BAD_GATEWAY),
+        (json!(0), StatusCode::BAD_GATEWAY),
+    ] {
+        item["progress"]["event_finding"]["mean_net_return"] = value;
+        check(&item, status).await;
+    }
+}
+
 #[tokio::test]
 async fn all_excluded_is_a_diagnostic_with_no_report_or_performance() {
     let sample = blocked();

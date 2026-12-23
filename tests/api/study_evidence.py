@@ -92,6 +92,7 @@ def evaluate(root, registry, source, plan, read):
     def progress():
         entry, = (item for item in read()["items"] if item["plan"]["digest"] == digest)
         assert entry["plan"] == plan
+        assert entry["revision"] == entry["progress"]["revision"] == 0
         return entry["progress"]
 
     assert sync(root / "publisher") == "queued"
@@ -114,6 +115,22 @@ def evaluate(root, registry, source, plan, read):
     published = json.loads(report)
     assert published["request"] == digest and published["schema"] == "event-evidence.v1"
     assert published["spec"] == json.loads(plan["canonical"])
+    frozen, chosen = published["plan"], published["diagnostics"]
+    assert frozen["cost_bps"] == published["spec"]["cost_bps"] == "5.0000000000000001"
+    assert published["verdict"] == result["verdict"]
+    final = published["final"]["out_of_sample"]
+    # Compare decimal strings and nulls verbatim. Only the approved fields
+    # may cross the HTTP boundary, even for pricing and intraday reports.
+    assert finding == {
+        "chosen_lag": chosen["best_lag"], "at_boundary": chosen["boundary"], "tied": chosen["tied"],
+        "source_sha256": frozen["source_sha256"], "development_sha256": frozen["study"],
+        "holdout_sha256": frozen["holdout"], "code_sha256": frozen["runner"],
+        "checkpoint": frozen["checkpoint"], "exclusions": final["reasons"],
+        **{key: final[key] for key in (
+            "evaluated", "excluded", "overlapping", "joint_misses", "hit_rate", "baseline_rate",
+            "brier", "baseline_brier", "score", "mean_net_return",
+        )},
+    }
 
 
 def run(root, stack, finance, finance_python):
@@ -207,7 +224,8 @@ def run(root, stack, finance, finance_python):
                 workspace = root / name
                 workspace.mkdir(mode=0o700)
                 evaluate(workspace, registry, finance_python, plan, readback)
-        assert len(readback()["items"]) == 8
+        before_withdrawal = readback()["items"]
+        assert len(before_withdrawal) == 8
     deadline = time.monotonic() + 5
     while time.monotonic() < deadline:
         try:
@@ -225,10 +243,14 @@ def run(root, stack, finance, finance_python):
     call(LIBRARY, 503, headers=admin)
     call(PLANS, 503, body=doc, headers=admin)
     if finance:
-        entry = call(PLANS, headers=admin)[0]["items"][0]
+        assert readback()["items"] == before_withdrawal
+        entry, = (item for item in before_withdrawal
+                  if item["plan"]["research_id"] == "intraday-direction-v1")
         control = {"digest": entry["plan"]["digest"], "expected_revision": 0, "action": "cancel", "value": 0}
-        assert call(PLANS + "/control", body=control, headers=admin)[0]["state"] == "cancelled"
-        readback()
+        stopped = call(PLANS + "/control", body=control, headers=admin)[0]
+        assert stopped["plan"] == entry["plan"] and stopped["revision"] == 1
+        assert stopped["state"] == "cancelled" and "progress" not in stopped
+        assert readback()["items"] == [stopped if item == entry else item for item in before_withdrawal]
 
 
 if __name__ == "__main__":
