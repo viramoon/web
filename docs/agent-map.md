@@ -79,6 +79,7 @@ sequenceDiagram
 | 需配置 · `integrations.rs::routes`、`integrations/{store,market_probe,local_probe}.rs`、`credentials.rs` | 管理员配置页从 `/integrations` 查版本与测试。PostgreSQL 存生命周期和审计，本机密文目录与公钥成对配置。行情、SMTP、Drive、本机工具分开测试 | 配置缺失不开启。只允许最近通过测试的指定版本启用，回退核对凭据引用和测试证据 | `integrations` |
 | 需配置 · `notifications.rs`、`notifications/{http,business,store,model}.rs` | 管理员告警页按规则、实例、静默和确认读取。业务条件见[告警来源](business-alerts.md)。事件、规则、静默、审计、待投递记录落 PostgreSQL | 核对来源、时间、目标、静默及幂等状态，写超时先回读 | `notifications` |
 | 需配置 · `bin/web-notifier.rs`、`notifications/{worker,channel}.rs`、`delivery_attempt.rs` | 独立邮件进程消费 outbox，通过受控 SMTP 配置投递。与 Web 共用数据库。使用测试替身验证，禁止无授权发信 | 查队列、快照、超时与不确定投递，回退后先对账再恢复发送 | `notifier` |
+| 需配置 · `ops/production.rs`、`finance.rs::radar` | [生产机状态](api.md#生产机状态)只读主机汇总，雷达单独走 Unix 套接字。配置由总仓提供 | 检查本机目录权限和快照时间 | `cargo test --lib production`、`cargo test --lib supervised_radar` |
 | 需配置 · `ops.rs::routes`、`ops/{publish,quality,connections,backup}.rs` | 运维页按许可读取独立备份状态、采集质量与探测结果。`web publish-quality INPUTS` 从核准清单产出本机质量快照。路径默认未设 | 区分未配置、缺失、过期、超限和失败，复核生产者及时间后原子重发。状态文件不能替代备份 | `quality` |
 | 实验性 · [站点 watchdog](../ops/site-watchdog/README.md) | `watchdog.py`、`watchdog_host.py`、`watchdog_notify.py` 独立候选，使用合成配置测试，凭据与正式接管配置隔离 | 未按手册交接不启用。核对进程归属，避免重复通知 | `test_site_watchdog*.py` |
 

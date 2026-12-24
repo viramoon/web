@@ -66,6 +66,8 @@ pub struct DatabaseConfig {
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FinanceConfig {
+    #[serde(skip)]
+    pub(crate) radar_socket: Option<PathBuf>,
     pub base_url: String,
     pub ready_timeout_ms: u64,
     pub required_for_ready: bool,
@@ -197,6 +199,11 @@ impl Settings {
         }
         cfg.local_probes.overlay(&get);
         cfg.ops.overlay(&get)?;
+        cfg.finance.radar_socket = cfg
+            .ops
+            .production_dir
+            .as_ref()
+            .map(|dir| dir.join("radar.sock"));
         cfg.calendar_provider = CalendarProviderSettings::load(&get);
         cfg.validate()?;
         Ok(cfg)
@@ -255,6 +262,13 @@ impl Settings {
             return Err("private accounts require loopback finance".into());
         }
         let url = Url::parse(&self.finance.base_url)?;
+        if self.finance.radar_socket.is_some()
+            && (!crate::finance::loopback_endpoint(&self.finance.base_url)
+                || url.scheme() != "http"
+                || url.path() != "/")
+        {
+            return Err("private radar requires a local Finance base URL".into());
+        }
         if !matches!(url.scheme(), "http" | "https")
             || url.host().is_none()
             || !url.username().is_empty()

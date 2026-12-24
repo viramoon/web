@@ -176,6 +176,7 @@ impl IntoResponse for Fault {
 
 #[derive(Clone)]
 pub struct Finance {
+    radar_client: Option<Arc<Self>>,
     connection: Arc<Configuration>,
     stream_connection: Arc<Configuration>,
     probe_client: Option<reqwest::Client>,
@@ -187,10 +188,19 @@ pub struct Finance {
 
 impl Finance {
     pub fn new(config: &FinanceConfig) -> Result<Self, ConfigError> {
-        Self::build(config, |builder| builder)
+        let mut core = Self::build(config, |builder| builder)?;
+        if let Some(socket) = &config.radar_socket {
+            core.radar_client = Some(Arc::new(Self::new_for_unix_socket(config, socket)?));
+        }
+        Ok(core)
     }
 
-    #[cfg(test)]
+    // A supervised live feed has its own circuit. Losing it must never route
+    // a live query to the replay domain or open the job/account circuits.
+    pub(crate) fn radar(&self) -> &Self {
+        self.radar_client.as_deref().unwrap_or(self)
+    }
+
     pub(crate) fn new_for_unix_socket(
         config: &FinanceConfig,
         path: &std::path::Path,
@@ -235,6 +245,7 @@ impl Finance {
             )
         };
         Ok(Self {
+            radar_client: None,
             connection: Arc::new(connection),
             stream_connection: Arc::new(stream_connection),
             probe_client,
@@ -648,6 +659,62 @@ mod tests {
         option_flow_stream_api::SnapshotError,
     };
     use serde_json::json;
+
+    #[tokio::test]
+    async fn supervised_radar_uses_the_private_socket_without_replacing_core() {
+        use tokio::{
+            io::{AsyncReadExt, AsyncWriteExt},
+            net::{TcpListener, UnixListener},
+        };
+        let root = tempfile::tempdir().unwrap();
+        let core = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = core.local_addr().unwrap();
+        let socket = root.path().join("radar.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let settings =
+            crate::config::Settings::load(std::path::Path::new("config"), |key| match key {
+                "FINANCE_BASE_URL" => Some(format!("http://{address}")),
+                "WEB_PRODUCTION_DIR" => Some(root.path().to_str().unwrap().into()),
+                _ => None,
+            })
+            .unwrap();
+        let finance = Finance::new(&settings.finance).unwrap();
+        let worker = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 2048];
+            let n = stream.read(&mut buf).await.unwrap();
+            assert!(buf[..n].starts_with(b"GET /api/v1/market/radar "));
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\nlive")
+                .await
+                .unwrap();
+        });
+        let client = &finance.radar().connection;
+        let live = format!("{}/api/v1/market/radar", client.base_path);
+        let reply = client.client.get(&live).send().await.unwrap();
+        assert_eq!(reply.text().await.unwrap(), "live");
+        worker.await.unwrap();
+        assert!(client.client.get(live).send().await.is_err());
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = core.accept().await.unwrap();
+            let mut buf = [0u8; 2048];
+            let n = stream.read(&mut buf).await.unwrap();
+            assert!(buf[..n].starts_with(b"GET /readyz "));
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\ncore")
+                .await
+                .unwrap();
+        });
+        let reply = finance
+            .connection
+            .client
+            .get(format!("http://{address}/readyz"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(reply.text().await.unwrap(), "core");
+        server.await.unwrap();
+    }
 
     #[test]
     fn subscription_demand_errors_never_copy_finance_fields() {

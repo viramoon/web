@@ -462,6 +462,7 @@ pub(super) async fn read(
     let symbol = q.symbol.as_deref();
     let raw: Box<RawValue> = state
         .finance
+        .radar()
         .read_optional_market(|cfg| async move {
             radar_api::market_radar(&cfg, q.scope, q.focus, q.board, symbol, q.offset, q.limit)
                 .await
@@ -616,6 +617,7 @@ pub(super) async fn interest(
     let root = q.root.as_str();
     let raw: Box<RawValue> = state
         .finance
+        .radar()
         .read_radar_interest(|cfg| async move {
             radar_interest_api::radar_interest(
                 &cfg,

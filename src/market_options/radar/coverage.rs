@@ -221,6 +221,7 @@ pub(crate) async fn read(
     let req = &q;
     let raw: Box<RawValue> = state
         .finance
+        .radar()
         .read_optional_market(|cfg| async move {
             radar_coverage_api::minute_coverage(
                 &cfg,

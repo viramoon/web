@@ -10,6 +10,7 @@
 | DATABASE_URL | database.url | postgres://localhost/web |
 | WEB_AUTO_MIGRATE | database.auto_migrate | true |
 | FINANCE_BASE_URL | finance.base_url | http://127.0.0.1:8081 |
+| WEB_PRODUCTION_DIR | 仅环境变量 | 空，由总仓 production 安装器设置 |
 | WEB_REQUIRE_FINANCE | finance.required_for_ready | false |
 | WEB_ADMIN_TOKEN_FILE | security.admin_token_file | /home/box/fertile/secrets/web.env |
 | WEB_PUBLIC_ORIGIN | security.public_origin | 空，浏览器管理会话限同源 HTTP 回环地址 |
@@ -53,3 +54,9 @@ export WEB_PROBE_GOOGLE_DRIVE=true
 ```
 
 重启 web 后在系统页查看[连接结果](../docs/api.md#外部依赖连接检查)。检查从 web 主机发起。与券商或行情服务分机部署时，回环端口只代表 web 所在主机。可配置受信任的只读 HTTPS 状态接口。
+
+## 生产机接线
+
+总仓的 `sudo ./install.sh production` 为 Web 设置 `WEB_PRODUCTION_DIR`。要求使用服务账户所有的 0700 绝对目录，不能经过符号链接。只读取固定的 `status.json` 和 `radar.sock`。管理接口最多读取 16 KiB 快照，状态说明见[生产机状态](../docs/api.md#生产机状态)。
+
+此模式要求 `FINANCE_BASE_URL` 使用 HTTP 回环地址和根路径。已有独立部署保持该目录为空，即可沿用原 Finance 连接。研究机不安装 Web。

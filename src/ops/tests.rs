@@ -446,7 +446,7 @@ fn quality_test_router() -> (tempfile::TempDir, axum::Router, String) {
 #[tokio::test]
 async fn ops_routes_require_admin_and_forbid_caching_and_invalid_queries() {
     let (_directory, app, bearer) = quality_test_router();
-    for route in [BACKUP_STATUS, QUALITY_GAPS, DEPENDENCIES] {
+    for route in [BACKUP_STATUS, QUALITY_GAPS, DEPENDENCIES, PRODUCTION] {
         let response = app
             .clone()
             .oneshot(Request::get(route).body(Body::empty()).unwrap())
@@ -457,6 +457,12 @@ async fn ops_routes_require_admin_and_forbid_caching_and_invalid_queries() {
     }
     for (route, expected, value) in [
         (BACKUP_STATUS.to_string(), StatusCode::OK, "disabled"),
+        (PRODUCTION.to_string(), StatusCode::OK, "unmanaged"),
+        (
+            format!("{PRODUCTION}?path=synthetic-redaction-marker"),
+            StatusCode::BAD_REQUEST,
+            "invalid_query",
+        ),
         (
             format!("{QUALITY_GAPS}?product=trades&limit=1"),
             StatusCode::OK,

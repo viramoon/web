@@ -429,6 +429,17 @@ WS 与 SSE 共享 16 条并发连接及每分钟 120 次建立请求的限额。
 
 测试状态包括 `pending`、`passed`、`failed`、`unavailable` 和 `superseded`。测试与版本绑定，完成后保留活动版本，且只有最新的通过测试允许启用。`evidence.kind` 为 `market`、`local`、`smtp` 或 `adapter`。`details` 提供固定结果码、观测时间及对应的结构化验证摘要。行情证据区分休市、延迟、权限不足和行满。SMTP 候选在 outbox 排队，通过表示中继已接收。启用版本和回滚继承相应测试的加密 SMTP 配置引用，响应仍只提供有限结果码。未绑定快照的旧 SMTP 历史版本不可直接启用或回滚。Drive 候选返回本机加密往返结果。[行情生产者契约](market-probes.md) · [运行手册](../RUNBOOK.md#集成配置及凭据)
 
+## 生产机状态
+
+管理员使用 `GET /api/v1/system/production` 查看生产机的只读快照。接口不接受查询参数。凭据、目录、日志、券商标识及单笔交易内容均不返回。外部账户尚未配置时，管理页和就绪探测仍然独立可用。
+
+- `state` 为 `unmanaged` 表示未接管生产服务，`unconfigured` 表示还没有快照，`invalid` 表示路径、权限、时间或内容校验失败。以上状态不返回明细。
+- `current` 表示在 120 秒内更新过，`stale` 保留上次的 `observed_at` 和 `detail` 供排查。状态过期时不能把上次的 running 当作在线。
+- `detail.services` 逐项给出网关、终端、Drive、名录、雷达、IBKR、Theta、期权、宏观、归档和研究服务的运行状态。`detail.symbols` 为名录数量，`detail.storage` 给出缓存预算、用量和所在卷的可用与总容量，单位 MiB。
+- `detail.coverage` 以产品汇总首尾日期、完成、待处理、缺口、受限和已归档数量。各产品的工作单元可能不同，不能相加推算全市场覆盖率。缺少产品记录表示尚无可读统计。每个产品和组件只能出现一次。
+
+生产模式下，七个雷达读接口使用同一专用本机套接字及独立熔断器。套接字断开时显示不可用，不回退到回放行情。账户、委托、回测和就绪探测继续使用原 Finance 连接。接线说明见[部署配置](../config/README.md)。
+
 ## 备份与采集质量
 
 `GET /api/v1/backup/status` 和 `GET /api/v1/quality/gaps` 需要管理员权限，返回 `Cache-Control: no-store`。两个查询从部署提供的本机文件读取，独立于公开系统状态和就绪探测。
