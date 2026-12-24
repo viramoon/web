@@ -91,6 +91,7 @@ pub(crate) async fn heatmap(
     let req = &q;
     let raw: Box<RawValue> = state
         .finance
+        .radar()
         .read_optional_market(|cfg| async move {
             api::option_heatmap(
                 &cfg,
@@ -123,6 +124,7 @@ pub(crate) async fn prints(
     let req = &q;
     let raw: Box<RawValue> = state
         .finance
+        .radar()
         .read_optional_market(|cfg| async move {
             api::option_prints(
                 &cfg,
@@ -160,6 +162,7 @@ pub(crate) async fn reconciliation(
     let req = &q;
     let raw: Box<RawValue> = state
         .finance
+        .radar()
         .read_optional_market(|cfg| async move {
             api::option_reconciliation(&cfg, &req.root, req.start.to_string(), req.end.to_string())
                 .await

@@ -113,6 +113,7 @@ pub(crate) async fn read(
     let cursor = q.before.as_deref();
     let raw: Box<RawValue> = state
         .finance
+        .radar()
         .read_optional_market(|cfg| async move {
             radar_alerts_api::radar_alerts(
                 &cfg,

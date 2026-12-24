@@ -508,8 +508,20 @@ fn omit_implied_string_types(spec: &mut Value) {
 // components (and therefore generated type names) unchanged. A response with
 // even one extra annotation, header or schema must retain its own definition.
 fn share_browser_error(spec: &mut Value) {
+    share_error_response(spec, "x-error", "");
+}
+
+const FREQUENT_ERRORS: [(&str, &str); 5] = [
+    ("x-401", "Authentication required"),
+    ("x-403", "Product access denied"),
+    ("x-429", "Read rate limit exceeded"),
+    ("x-502", "Finance response error"),
+    ("x-503", "Finance unavailable"),
+];
+
+fn share_error_response(spec: &mut Value, extension: &str, description: &str) {
     let error = json!({
-        "description": "",
+        "description": description,
         "content": {"application/json": {"schema": {"$ref":"#/components/schemas/ErrorBody"}}}
     });
     let Some(name) = spec["components"]["responses"]
@@ -525,7 +537,7 @@ fn share_browser_error(spec: &mut Value) {
             if let Some(values) = op.get_mut("responses").and_then(Value::as_object_mut) {
                 for value in values.values_mut() {
                     if *value == original {
-                        *value = json!({"$ref": "#/x-error"});
+                        *value = json!({"$ref": format!("#/{extension}")});
                         used = true;
                     }
                 }
@@ -536,7 +548,7 @@ fn share_browser_error(spec: &mut Value) {
         assert!(
             spec.as_object_mut()
                 .unwrap()
-                .insert("x-error".into(), error)
+                .insert(extension.into(), error)
                 .is_none()
         );
     }
@@ -557,6 +569,9 @@ fn browser_contract() -> Value {
     share_admin_security(&mut spec);
     compact_read_references(&mut spec);
     share_browser_error(&mut spec);
+    for (alias, description) in FREQUENT_ERRORS {
+        share_error_response(&mut spec, alias, description);
+    }
     spec
 }
 
@@ -719,6 +734,36 @@ async fn serve_or_migrate(s: Settings, migrate: bool) -> Result<(), &'static str
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn frequent_error_references_preserve_the_complete_response_and_its_description() {
+        let mut prior = openapi();
+        share_generic_openapi_errors(&mut prior);
+        share_repeated_responses(&mut prior);
+        compact_read_references(&mut prior);
+        let mut exported = prior.clone();
+        for (alias, description) in FREQUENT_ERRORS {
+            share_error_response(&mut exported, alias, description);
+            let definition = exported.as_object_mut().unwrap().remove(alias).unwrap();
+            assert_eq!(definition["description"], description);
+            let mut changed = 0;
+            for (name, path) in exported["paths"].as_object_mut().unwrap() {
+                for (verb, op) in path.as_object_mut().unwrap() {
+                    for (code, value) in op["responses"].as_object_mut().unwrap() {
+                        if *value == json!({"$ref":format!("#/{alias}")}) {
+                            let old = &prior["paths"][name][verb]["responses"][code];
+                            let pointer = old["$ref"].as_str().unwrap().strip_prefix('#').unwrap();
+                            assert_eq!(prior.pointer(pointer), Some(&definition));
+                            *value = old.clone();
+                            changed += 1;
+                        }
+                    }
+                }
+            }
+            assert!(changed > 1);
+        }
+        assert_eq!(exported, prior);
+    }
 
     #[test]
     fn short_error_pointers_resolve_to_the_same_response_without_changing_components() {
