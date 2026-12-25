@@ -10,7 +10,7 @@
 | /healthz/ready | 检查 database、static_index 与 finance 并返回 checks（name、ok、required）。数据库不可用或静态目录缺 index.html 为 503 / not_ready；finance 不可达默认返回 200 / degraded，设置 WEB_REQUIRE_FINANCE=true 后返回 503。全部就绪为 200 / ready |
 | /api/v1/system/status | 200，含 web.version、web.commit、web.started_at、database.ok / latency_ms、finance.ok / latency_ms。下游不可用时仍能读取各依赖状态 |
 
-总仓构建时把所选提交的 `VERSION` 通过 `FERTILE_BUILD_VERSION` 传给 Cargo。该值应为三段十进制数字，各段除零本身外不带前导零。独立编译时省略此变量，沿用 Web 包版本。状态中的 `web.version` 和请求 Finance 使用的 `web/<版本>` 标识均在编译期确定，重启时设置环境变量不会改写它们。`web.commit` 对应 Web 源码提交。OpenAPI 的接口版本独立于本次部署。
+总仓构建时把所选提交的 `VERSION` 通过 `FERTILE_BUILD_VERSION` 传给 Cargo。该值应为三段十进制数字，各段除零本身外不带前导零。独立编译时省略此变量，沿用 Web 包版本。状态中的 `web.version` 和请求 Finance 使用的 `web/<版本>` 标识均在编译期确定，重启时设置环境变量不会改写它们。`web.commit` 对应 Web 源码提交。整个系统仅总仓 `fertile` 对外携带 `vX.Y.Z` 发布标签，Web 等子仓不单独打标签而由总仓 gitlink 锁定；版本记录准备、对合入提交打 `vX.Y.Z` 标签、GitHub Release 签名发布与主机部署分别独立授权（见 [fertile 发版规则](https://github.com/viramoon/fertile/blob/main/docs/release.md)）。OpenAPI 的接口版本独立于本次部署。
 
 在同一个工作树内切换版本或回退时，按目标提交重新构建并核对状态。手工并行维护多个 Git 工作树时，为每个工作树使用独立的 `CARGO_TARGET_DIR`。否则 Cargo 可能复用另一个工作树中构建时间较新的产物，包括旧版 `build.rs`。若版本或提交不匹配，请从独立目标目录重新编译，再核对版本和完整提交号。
 
@@ -438,7 +438,9 @@ WS 与 SSE 共享 16 条并发连接及每分钟 120 次建立请求的限额。
 - `detail.services` 逐项给出网关、终端、Drive、名录、雷达、IBKR、Theta、期权、宏观、归档和研究服务的运行状态。`detail.symbols` 为名录数量，`detail.storage` 给出缓存预算、用量和所在卷的可用与总容量，单位 MiB。
 - `detail.coverage` 以产品汇总首尾日期、完成、待处理、缺口、受限和已归档数量。各产品的工作单元可能不同，不能相加推算全市场覆盖率。缺少产品记录表示尚无可读统计。每个产品和组件只能出现一次。
 
-生产模式下，七个雷达读接口使用同一专用本机套接字及独立熔断器。套接字断开时显示不可用，不回退到回放行情。账户、委托、回测和就绪探测继续使用原 Finance 连接。接线说明见[部署配置](../config/README.md)。
+生产模式下，七个雷达读接口使用同一专用本机套接字（`radar.sock`）及独立熔断器。套接字断开时显示不可用，不回退到回放行情。原有的只读账户组合、成交与 Paper 委托核验（`accounts/activity`）、回测和就绪探测继续使用原回环 Finance 连接。接线说明见[部署配置](../config/README.md)。
+
+部署与交易通道边界：Web 仅部署在生产机或独立网关环境，不在 24 小时离线研究节点（`install.sh research`）运行，不直连研究机，不代理本机配置台（`:8091`），且绝不持有研究节点密钥、研究同步凭据、原始私有交易数据或实盘交易凭据，不暴露任何下单、撤单或交易执行控制接口。上游 IBKR 默认 `IB_ACCOUNT_MODE=paper`；受管行情与账户采集 Gateway（`4001` / `4002`）的 `live` 模式仅用于单账户（`IB_ALLOWED_ACCOUNT`）只读访问，并由 `fertile` 校验 `ReadOnlyApi=yes`；`finance-execute` 仅支持本地模拟和隔离 Paper（拒绝 Live 写入）；独立实盘委托通道 `finance-execute-live`（`127.0.0.1:4004`）默认关闭且禁止开机自启，须由主机管理员经本机私有管道显式授予短期临时授权（最长 8 小时），不自动启用、不复用采集连接，也不经 Finance HTTP API 或 Web 暴露（见 [Finance 目标仓位执行](https://github.com/viramoon/finance/blob/main/docs/target-execution.md#独立-live-执行)）。
 
 ## 备份与采集质量
 

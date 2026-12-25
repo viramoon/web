@@ -23,12 +23,12 @@
 | [frontend](https://github.com/viramoon/frontend) | React + TypeScript + Vite 单页应用；只调用 web |
 | [agent](https://github.com/viramoon/agent) | 独立的开发流程知识库；通用 skill、prompt、工作流、评估和复盘 |
 
-fertile 以 git submodule 引入 finance、web、frontend；agent 是独立仓库，不是 submodule。常驻业务服务只有 finance（trader / collector / api）和 web；frontend 构建产物由 web 托管，不单独起服务。
+fertile 以 git submodule 引入 finance、web、frontend；agent 是独立仓库，不是 submodule。生产机常驻业务服务由 finance（采集、API、回测 worker 等）和 web（以及默认关闭的可选邮件投递进程 `web-notifier`）组成；独立交易执行通道默认不常驻启动，frontend 静态产物由 web 托管，不单独起服务。
 
-- **发布**由 fertile 统一管理。子仓先通过 PR 合入主线，总仓锁定完整提交、核对契约和集成结果，在发布 PR 内更新 `VERSION` 和脚本生成的 `RELEASES.md`。CI 通过并合入后，只给总仓打 `v1.0.0` 标签。部署和回滚按总仓标签还原各组件。详见 [fertile 发版规则](https://github.com/viramoon/fertile/blob/main/docs/release.md)。
-- **部署**：服务部署以 [fertile deploy/](https://github.com/viramoon/fertile/tree/main/deploy) 为唯一准绳。agent 的 deploy-map.yaml 只管 skill / prompt / 工作流分发，涉及服务只引用 fertile。
+- **发布**：仅总仓 fertile 对外携带版本号并创建附注标签 `vX.Y.Z`（`v1.0.0` 为既有历史标签）；finance、web、frontend 子仓不单独创建发布标签，均由总仓 gitlink 锁定完整提交。子仓先经 PR 合入各自 `main`，总仓核对双模式 Wheel、契约与集成结果后，在发布 PR 内更新 `VERSION` 与脚本生成的 `RELEASES.md`。准备版本记录、对获准合入 `main` 的提交打 `vX.Y.Z` 标签、签发 GitHub Release（cosign OIDC）以及主机生产部署各自需要独立授权。Maas · Ruler 仅按总仓 `fertile` 标签部署和回滚。详见 [fertile 发版规则](https://github.com/viramoon/fertile/blob/main/docs/release.md)。
+- **部署**：服务部署以 [fertile deploy/](https://github.com/viramoon/fertile/tree/main/deploy) 为唯一准绳，系统入口区分生产机（`sudo ./install.sh production`）与 24 小时离线研究节点（`sudo ./install.sh research`）。web 仅在生产机或独立网关运行，**不在 24 小时研究节点安装或运行**；生产模式下 web 只读消费[生产机状态快照](api.md#生产机状态)与独立本机雷达读套接字，保留原回环账户、Paper 委托核验、回测及就绪检查路径，不代理本机配置台（`:8091`），绝不持有研究节点密钥、私有原始交易数据或实盘交易凭据，且不暴露任何下单或交易控制接口。agent 的 deploy-map.yaml 只管 skill / prompt / 工作流分发，涉及服务只引用 fertile。
 - **契约**：finance、web 的 OpenAPI 从代码导出（Rust 侧用 utoipa），快照存放于 [fertile contracts/](https://github.com/viramoon/fertile/tree/main/contracts)，CI 比对差异；不手写契约，不手改生成客户端。web ↔ finance 走 HTTP，frontend 只调用 web。web 使用 export-openapi 命令导出当前接口。
-- **配置**：部署环境使用 `config/base.yaml` + `config/cloudbox.yaml` 或 `config/stable.yaml`，profile 与运行模式是两个独立维度。finance 的运行模式为 Backtest / Sandbox / Live；paper 与实盘是 Live 下不同账户配置。本阶段云电脑只用 IBKR paper；未来迁移专用机器的实盘需另行验证。
+- **配置与通道隔离**：web 部署环境加载 `config/base.yaml` + `config/cloudbox.yaml` 或 `config/stable.yaml`，profile 与交易账户模式彼此独立。上游 IBKR 默认 `IB_ACCOUNT_MODE=paper`；受管行情与账户采集 Gateway（`4001` / `4002`）在 `live` 模式下仅用于单账户（`IB_ALLOWED_ACCOUNT`）只读访问，并由 fertile 强制校验 `ReadOnlyApi=yes`；`finance-execute` 仅支持本地模拟与隔离 Paper（始终拒绝 Live 写入）；[独立 Live 执行通道](https://github.com/viramoon/finance/blob/main/docs/target-execution.md#独立-live-执行)（`finance-execute-live`，专用委托端口 `127.0.0.1:4004`）默认不启动且禁止写入开机任务，要求主机管理员经本机私有管道显式授予短期临时授权（最长 8 小时），严禁自动启用或复用采集连接，也不经 finance HTTP API 或 web 暴露。
 - **路径与恢复**：按只有 `/home/box` 持久处理。所有运行时路径从配置读取，默认根目录位于 `/home/box` 下，不硬编码 `/srv`、`/etc`。系统级改动纳入可重复执行的初始化设计。环境约束见 [fertile ADR-001](https://github.com/viramoon/fertile/blob/main/docs/adr/ADR-001-cloud-box-network-constraints.md)。
 - **健康**：finance、web 使用 `/healthz/live` 检查进程存活、`/healthz/ready` 检查依赖就绪状态。web/frontend 故障不影响 finance 交易核心，finance 不依赖 Cloudflare Tunnel。
 
