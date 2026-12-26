@@ -49,9 +49,23 @@ python3 -I -B "$TOOL" --verify "$DEST" --policy "$POLICY"
 
 发布器把当前获准派生的原表范围摘要写入受管索引的 `derivable`，旧索引缺省为空。该集合只认显示与派生均获准的 `data` 区。收紧授权后先停发新任务，立即按当前许可重新发布并回读。即使刷新失败也先缩小既有派生范围。许可不能从旧归档回滚。服务器只为有映射的卡附加 `study_ready`，其值来自当前索引和阅读状态，文件不得自行声明。正文、导读和重复表不能替代原表。未授权的来源如需派生，须先由管理者另行核权。
 
+### 多批次合并发布与就绪诊断
+
+当研究资料按时间或修订分多批暂存（例如在基线批次之上追加增量来源与研究卡批次）时，可通过可重复的 `--merge-batch <BATCH_DIR_OR_MANIFEST>` 按时间/修订顺序合并编译，无需手拼总清单，也不会因单次增量发布覆盖丢弃早先批次的来源和研究卡。单批次调用语法与输出保持完全兼容。
+
+~~~sh
+python3 -I -B "$TOOL" --inspect-batches "$BASE_BATCH" --merge-batch "$DELTA_BATCH" "$DEST" --policy "$POLICY"
+python3 -I -B "$TOOL" --dry-run "$BASE_BATCH" --merge-batch "$DELTA_BATCH" "$DEST" --policy "$POLICY"
+python3 -I -B "$TOOL" --publish "$BASE_BATCH" --merge-batch "$DELTA_BATCH" "$DEST" --policy "$POLICY"
+~~~
+
+- **确定性合并与血缘保留**：跨批次按顺序合并 `sources` 与 `cards`，合并后的 `as_of` 取各批截止日的最大值。相同 `(id, version, digest)` 的来源或研究卡自动幂等去重并记入 `duplicates`；同一来源或研究卡出现更高版本且时点不回退时平滑升级，保留完整版本血缘（`lineage`），并将跨批次研究卡版本摘要一并核验与写入 `DEST.versions/index.json`（`library-history.v1`）。`--rollback <VERSION>` 原子回滚到历史完整快照的流程保持不变。
+- **冲突失败关闭（fail-closed）**：若跨批次或与 `DEST` 既有历史索引出现相同 `(id, version)` 但 `digest` 不同、版本回退（`version_downgrade`），或底层引用来源已升版而依赖它的研究卡未同步升版（`unbumped_card_dependency`），命令一律以 `revision_conflict` 失败关闭并返回结构化 `conflicts` 列表（仅含受控代号、批次序号与版本号，绝不输出私有目录路径、文件 ID、URL、正文或原始摘要），既有已核验阅读副本保持不变。
+- **`study_scope` 就绪诊断**：`--inspect-batches`（可省略或附上 `DEST`）与多批次 `--dry-run` 返回 `batches`、`sources`、`duplicates`、`upgraded`、`conflicts`、`missing_study_scope` 及 `readiness`。未声明 `study_scope` 的研究卡会被显式标记为 `missing_study_scope`（`study_ready: null`），说明依据 [ADR-0005](adr/ADR-0005-study-evidence.md) 为何在维护者显式补齐 `study_scope` 并升版前 Web 不会赋予 `study_ready`、仅允许 `snapshot=synthetic` 合成模拟；已声明 `study_scope` 的研究卡则按 `historical` 状态、无 `data_gaps`、`data` 表非空及 `derive` 授权逐项诊断 `study_ready` 为 `true` 或 `false` 的阻塞原因，且绝不在磁盘 `library.json` 中写入 `study_ready`。
+
 ## 对账、发布和回读
 
-`--dry-run` 只在本机核对许可、导出摘要、定位、区域、类型、预算、卡版本和历史，返回计数及是否已有同版本。空白行在选定区域内保留原位。行数包含导读与重复视图，不代表独立样本。拒绝超过 6 MiB 的单项导出、累计超过 24 MiB 的原始导出，阅读快照仍按 6 MiB、100 篇、100 表、每表 48 列及 20,000 行、全库 240,000 个数据单元格限制。大规模事件与行情留在独立研究存储。
+`--dry-run` 只在本机核对许可、导出摘要、定位、区域、类型、预算、卡版本和历史，返回计数及是否已有同版本。空白行在选定区域内保留原位。行数包含导读与重复视图，不代表独立样本。拒绝超过 6 MiB 的单项导出、累计超过 24 MiB 的有效原始导出，阅读快照仍按 6 MiB、100 篇、100 表、每表 48 列及 20,000 行、全库 240,000 个数据单元格限制。大规模事件与行情留在独立研究存储。
 
 `--publish` 和 `--rollback` 在目标目录加独占锁，Web 与只读命令使用共享锁。写入期间 Web 快速返回 503。每次变更先移除旧发布的读取凭据并同步目录，再读取标记、许可和来源。缩短许可后先收紧旧副本及当前索引，再处理新导出。发布前、回读后及转换失败时均复核授权，失效或无法确认则关闭访问。每次重核导出字节，复用版本、字段、范围和类型均未变的已验证阅读区。清单来源顺序和暂存文件名不影响版本。精确来源摘要绑定阅读内容、定位、原始导出摘要、修订、时点和列规则。`card_digest` 为卡片正文与所列文档、表格的有序来源摘要共同计算的 SHA-256。编码为排序键、紧凑 UTF-8 JSON。绑定内容变化必须升卡版本。同一逻辑版本写入不同内容，或新快照夹带低于已知最高版本的旧卡，均报 `revision_conflict`。显式回滚后可幂等重发当前完整版本。
 
