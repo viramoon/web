@@ -53,18 +53,24 @@ async fn failed_and_capped_pulls_keep_last_result_without_dispatching_again() {
     };
     let start = Utc.with_ymd_and_hms(2026, 12, 3, 9, 0, 0).unwrap();
     let ceiling = 50_000_000;
-    refresh(&db, &provider, start, ceiling).await.unwrap();
+    refresh(&db, &provider, start, ceiling, CALENDAR_MONTHLY_LIMIT)
+        .await
+        .unwrap();
     let original = db_feed(&db).await.unwrap().page(true, start);
     assert_eq!(original.status, CalendarFeedStatus::Ready);
     assert_eq!(original.events.len(), 1);
     let again = start + chrono::TimeDelta::hours(4);
-    refresh(&db, &provider, again, ceiling).await.unwrap();
+    refresh(&db, &provider, again, ceiling, CALENDAR_MONTHLY_LIMIT)
+        .await
+        .unwrap();
     let failed = db_feed(&db).await.unwrap().page(true, again);
     assert_eq!(failed.status, CalendarFeedStatus::Stale);
     assert_eq!(failed.events[0].id, original.events[0].id);
     assert_eq!(failed.fetched_at, Some(start));
     let third = again + chrono::TimeDelta::hours(4);
-    refresh(&db, &provider, third, 1).await.unwrap();
+    refresh(&db, &provider, third, 1, CALENDAR_MONTHLY_LIMIT)
+        .await
+        .unwrap();
     let capped = db_feed(&db).await.unwrap().page(true, third);
     assert_eq!(capped.status, CalendarFeedStatus::Stale);
     assert_eq!(capped.events[0].id, original.events[0].id);
@@ -84,7 +90,7 @@ async fn stalled_budget_reservation_has_a_deadline_and_never_calls_the_provider(
     };
     let result = tokio::time::timeout(
         Duration::from_secs(6),
-        refresh(&db, &provider, Utc::now(), 1),
+        refresh(&db, &provider, Utc::now(), 1, CALENDAR_MONTHLY_LIMIT),
     )
     .await
     .expect("stalled reservation blocked subsequent calendar polls");

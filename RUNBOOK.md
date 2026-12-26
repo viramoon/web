@@ -391,3 +391,7 @@ W5 升级时，停下旧 notifier，保留迁移前快照，在共用 PostgreSQL
 4. 因子目录和报告来自 finance 已发布的 F8 本机快照。目录为空且 `as_of: null` 时，核对对应快照是否已发布。浏览器按报告的版本、许可、可用时间、覆盖和 `research_only` 等状态展示。旧 `/backtests?job=<id>` 仍加载终端页面，再从作业详情 API 读取结果。
 
 [策略与研究接口](docs/api.md#策略与研究)
+
+## 公告前证据与共享额度
+
+升级前备份数据库并记录 UTC 当月已预留额，执行 `web migrate` 后核对 `20261226010000` 和原累计。先核对 `WEB_OPENAI_RATE_CARD`，再分别恢复常规日历和事件调度。遇到 `budget_exhausted` 时暂停重试，核对项目侧账单和其他用途预留。遇到 `ledger_unavailable` 时保持停付费状态，确认数据库可用后用原任务恢复。官方采集和手工复核可继续进行。交接、撤权和恢复旧库步骤见[本机操作手册](docs/macro-evidence.md)。

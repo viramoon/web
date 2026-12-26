@@ -31,6 +31,7 @@
 | 需配置 · `market_options.rs::routes`、`market_options/{flow,interest,radar}.rs` | 管理员读期权链、希腊值、历史、深度、场所、预算、流观察和市场雷达。数据与展示许可归上游，见 [W8](api.md#w8-期权场所深度与券商线路) | 区分未授权、缺分区、未接读源及无记录。按产品和时间范围复查，不能用最新快照回填历史 | `market_options` |
 | 需配置 · `market_stream.rs::routes`、`option_flow_stream.rs::routes`、`option_flow_stream/sse.rs`、`events.rs::routes` | 行情 WS、期权流 WS/SSE 与恢复快照、运维 SSE。管理员行情流以 [schema 和合成帧](api.md#w16-期权流推送与续传) 验证。事件通道逐源应用权限 | 过期会话重新登录。序列中断按重置原因取新快照，整帧校验后才展示 | `stream` |
 | 可用 · `market_calendar.rs::calendar`、`market_calendar/schedule.rs` | 管理员读 `/market/calendar?from=2026-03-01&until=2026-03-04`。本地固定日历，UTC 半开区间与 IANA 换算。已核时点和规则提示分开 | 查 `coverage`。超出核验区间不猜假日或到期例外 | `market_calendar` |
+| 需配置 · `web macro-evidence`、`calendar_ai/evidence.rs` | [独立事件检索与本机复核](macro-evidence.md)，与常规日历共用 UTC 月预留 | 默认关闭。先核对费率、域名、许可、快照幂等键与交接目录 | `calendar_ai` |
 | 需配置 · `calendar_ai.rs::{run,external_calendar}`、`calendar_ai/openai.rs` | 后台读取已启用的外部提供方，受预算和数据库快照约束。管理员读 `/market/calendar/external`，与本地确定性日历分开 | 查断开、空、过期、预算状态。未经授权勿开启外部付费请求 | `calendar_ai` |
 
 ## 研究与回测

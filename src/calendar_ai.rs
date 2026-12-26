@@ -23,7 +23,9 @@ use crate::{
     market_event::MarketEvent,
 };
 
+mod evidence;
 mod openai;
+pub use evidence::run_evidence;
 
 pub(crate) const PATH: &str = "/api/v1/market/calendar/external";
 const MAXIMUM_FEED_AGE_HOURS: i64 = 12;
@@ -146,10 +148,35 @@ fn month_window(now: DateTime<Utc>) -> (NaiveDate, DateTime<Utc>) {
     )
 }
 
+/// Serialize calendar and evidence costs on the same UTC month row, even
+/// on first use. Never release a reservation following an uncertain response.
+async fn book(
+    transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    month: NaiveDate,
+    ceiling: i64,
+    limit: i64,
+) -> Result<Option<i64>, sqlx::Error> {
+    if !(1..=CALENDAR_MONTHLY_LIMIT).contains(&ceiling)
+        || !(0..=CALENDAR_MONTHLY_LIMIT).contains(&limit)
+        || ceiling > limit
+    {
+        return Ok(None);
+    }
+    sqlx::query_scalar(
+        "INSERT INTO app.market_calendar_budget (month_start, reserved_microusd) VALUES ($1, $2)
+         ON CONFLICT (month_start) DO UPDATE
+         SET reserved_microusd = app.market_calendar_budget.reserved_microusd + EXCLUDED.reserved_microusd
+         WHERE app.market_calendar_budget.reserved_microusd + EXCLUDED.reserved_microusd <= $3
+         RETURNING reserved_microusd",
+    )
+    .bind(month).bind(ceiling).bind(limit).fetch_optional(&mut **transaction).await
+}
+
 async fn reserve(
     db: &Database,
     now: DateTime<Utc>,
     ceiling: i64,
+    limit: i64,
 ) -> Result<Option<Uuid>, sqlx::Error> {
     let mut connection = db.transaction_connection().await?;
     let mut transaction = connection.begin().await?;
@@ -169,13 +196,7 @@ async fn reserve(
         return Ok(None);
     }
     let (month, next_month) = month_window(now);
-    let booked: Option<i64> = sqlx::query_scalar(
-        "INSERT INTO app.market_calendar_budget (month_start, reserved_microusd) VALUES ($1, $2)
-         ON CONFLICT (month_start) DO UPDATE
-         SET reserved_microusd = app.market_calendar_budget.reserved_microusd + EXCLUDED.reserved_microusd
-         WHERE app.market_calendar_budget.reserved_microusd + EXCLUDED.reserved_microusd <= $3
-         RETURNING reserved_microusd",
-    ).bind(month).bind(ceiling).bind(CALENDAR_MONTHLY_LIMIT).fetch_optional(&mut *transaction).await?;
+    let booked = book(&mut transaction, month, ceiling, limit).await?;
     let attempt = if booked.is_some() {
         let id = Uuid::new_v4();
         sqlx::query("UPDATE app.market_calendar_external SET next_pull_at = $1::timestamptz + interval '4 hours', attempt_id = $2 WHERE singleton")
@@ -187,6 +208,15 @@ async fn reserve(
         None
     };
     transaction.commit().await?;
+    if let Some(reserved_microusd) = booked
+        && limit - reserved_microusd <= CALENDAR_MONTHLY_LIMIT / 5
+    {
+        tracing::warn!(
+            reserved_microusd,
+            available_microusd = limit - reserved_microusd,
+            "calendar and macro budget at eighty percent or above"
+        );
+    }
     Ok(attempt)
 }
 
@@ -220,8 +250,9 @@ async fn refresh<P: EventProvider>(
     provider: &P,
     now: DateTime<Utc>,
     ceiling: i64,
+    limit: i64,
 ) -> Result<(), sqlx::Error> {
-    if let Some(attempt) = background_query(reserve(db, now, ceiling)).await?? {
+    if let Some(attempt) = background_query(reserve(db, now, ceiling, limit)).await?? {
         let result = provider.pull(now).await;
         background_query(finish(db, attempt, now, result)).await??;
     }
@@ -236,13 +267,10 @@ pub async fn run(
     if !config.enabled() {
         return;
     }
-    let (Some(key_file), Some(model), Some(ceiling)) = (
-        config.key_file,
-        config.model,
-        config.request_ceiling_microusd,
-    ) else {
+    let (Some(key_file), Some(model)) = (config.key_file.clone(), config.model.clone()) else {
         return;
     };
+    let limit = CALENDAR_MONTHLY_LIMIT - config.other_reserved;
     let Ok(provider) = openai::OpenAi::new(key_file, model) else {
         return;
     };
@@ -253,9 +281,18 @@ pub async fn run(
             _ = shutdown.wait_for(|stop| *stop) => break,
             _ = timer.tick() => {},
         }
+        let now = Utc::now();
+        let Some(ceiling) = config.ceiling(now) else {
+            return;
+        };
+        // Do not debit a disconnected provider. The key is opened again
+        // just before dispatch so key rotation still takes effect.
+        if provider.key().await.is_err() {
+            continue;
+        }
         tokio::select! {
             _ = shutdown.wait_for(|stop| *stop) => break,
-            result = refresh(&db, &provider, Utc::now(), ceiling) => if result.is_err() {
+            result = refresh(&db, &provider, now, ceiling,limit) => if result.is_err() {
                 tracing::warn!("external calendar storage unavailable");
             },
         }
