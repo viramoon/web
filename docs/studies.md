@@ -1,13 +1,33 @@
-# 从有出处的研究卡到同一修订的报告
+# 研究任务状态与历史报告
 
-Web 只读本机[获准的资料副本](library.md)，经生成客户端访问 Finance 的[研究协议与输入审核](https://github.com/viramoon/finance/blob/main/docs/study-evidence.md)。页面由同版 Frontend 提供，入口为 `/research-library`、`/strategies?library=studies` 和 `/factors?view=screener`。必须先登录管理会话。请求、响应、正文、链接和授权材料都留在受控环境。详情见[接口](api.md#研究计划)和[设计决策](adr/ADR-0005-study-evidence.md)。
+研究任务仅通过 Google Drive 的 `research-in` 下发。Web 不接受计划提交、预览或控制。管理员从 `/strategies?library=studies` 查看补数、云端同步、Colab 阶段和结果摘要。状态查询不依赖本机[获准的资料副本](library.md)，阅读资料与因子评价分别在 `/research-library` 和 `/factors?view=screener`。详见[接口](api.md#研究计划)、[排障](../RUNBOOK.md#研究计划与证据)和[设计决策](adr/ADR-0006-drive-study-status.md)。
+
+## 核对 Drive 任务
+
+用管理员身份查询 `GET /api/v1/research/plans`，先按 `plan.canonical` 中的 `schema` 区分 `colab-task.v1` 和历史研究。上游尚未提供 Drive 摘要时，列表可能只含历史记录。页面刷新不会发起任务或改变优先级。
+
+1. 核对 `plan.research_id` 与 `task_id`。任务名不得形似券商账号。同名时用 `manifest_sha256` 区分原始任务。`plan.digest` 只校验本次规范摘要。摘要的 12 个字段仅含版本标记、任务名、原始任务摘要、日期上下界、频率、硬件、到期秒、超时秒、是否允许部分标的、证券与期权数量。脚本、明细、账户、Drive 标识及其他自由文本留在上游。
+2. 按 `progress.synced_at` 的 UTC 秒判断新鲜度。`coverage` 的三个整数依次是云端已读回验证的分区数、实际需要的分区数和排除标的数，以斜杠分隔。例如 `2/5/1` 表示还差三个分区，另有一个标的已排除。刚发现时的 `0/0/0` 不代表可以启动。`READY_FOR_COLAB`、`RUNNING_COLAB`、`COMPLETED` 三种状态必须满足所需分区数大于零且全部已验证，否则网关返回 502。
+3. 核对 `state`、`progress.status` 和 `progress.reason`。本类记录无历史控制动作，修订固定为零。回执存在时 `progress.report` 仅为小写 SHA-256。不要从覆盖计数推导数据有效性、绩效或交易权限。
+
+| 阶段 | 说明 |
+| --- | --- |
+| `DISCOVERED`、`CHECKING_DATA` | 上游发现任务并核对所需分区。已有云端或本地数据可复用 |
+| `PULLING_IBKR`、`PULLING_THETADATA`、`PULLING_BOTH` | 正股、ETF 与指数等历史数据由 IBKR 补齐，期权历史只由 ThetaData 补齐。IBKR OPRA 仅预留给引擎内部复查。宏观数据由 Google Drive 单独维护 |
+| `SYNCING_CLOUD`、`READY_FOR_COLAB`、`RUNNING_COLAB` | 核对云端上传与回读、等待执行、已开始执行。放行和回收由生产调度端负责 |
+| `COMPLETED`、`BLOCKED`、`FAILED`、`CONFLICT`、`CANCELLED` | 核对回执摘要和受限原因代码。冲突按原始任务摘要定位，不重投同名任务 |
+| 未识别的阶段代码 | 只按未知阶段处理，检查上下游版本。网关仅接受大写字母开头、由大写字母和下划线组成且不超过 32 位的代码 |
+
+`GET /api/v1/system/production` 仍从受限生产快照读取 `research` 服务和可选调度状态。其观察时刻和每个任务的同步时刻分开核对。
+
+下面各节只适用于已存档的日线和事件研究。Drive 任务的实验载荷和训练、验证、留出切分由研究方自行管理。
 
 ## 按版本查证
 
 1. 读 `GET /api/v1/research/library`（仅需卡片、来源与章节/表头概览时可用轻量 `GET /api/v1/research/library/summary` 筛选）。在 v2 中按 `entry_id` 把文档或表格与 `sources` 对齐。文档 `sections` 从第一节起，节内正文按换行定位段落。原表用 `locator` 的起始行加显示行偏移，保留列名、原列标签、单位、时区、显示精度和空值定义。跨版本不能只凭行号或标题找同一条记录。
 2. 用卡的 `documents` 或 `tables` 回查所含条目。核对原件修订、截止日、假设、基准、公式、反例、成本、样本切分和冻结条件。阅读状态 `historical` 代表历史记录，`awaiting_data` 需补全列明的分区，`refuted` 保留反证。独立复算与人工审核另查回执和因子目录。
-3. 取得 `GET /api/v1/research/plans`。核对 `items[].plan` 的研究代号、版本和规范文本 SHA-256。解析 `canonical` 中的 `card_digest`，与相同研究代号和卡版本精确匹配，再核对模板、时点、成本和适用的映射。反向从报告按 `progress.report` 找记录，要求 `progress.revision == revision`，再按上述条件找当前有权阅读的卡。已变更、未授权或无卡时保留独立的脱敏计划与缺口，不展示其他版本的原文。
-4. 只有 `complete` 的本次回执可引用报告。凭 `plan.digest`、`snapshot` 和报告摘要，到评价者的私有工作区通过 Finance 工具核对实验、选择、分区与最终回执。报告文件不能从浏览器按路径读取。审批历史中的 `study:<报告摘要>` 只可关联对应的受审日线报告。按因子 ID 和固定版本查已发布的 `GET /api/v1/factors`、`GET /api/v1/factors/screener` 与评估窗口，核对数据版本与授权；通过 `GET /api/v1/research/catalog` 与 `GET /api/v1/research/lineage` 追溯固定版本 `ObjectRef` 的正向输入依赖（`forward_dependencies`）与反向消费方（`reverse_consumers`），并通过 `GET /api/v1/research/capacity` 查看只读 Colab GPU 配额与 24 小时研究节点容量状态。评价详情还须与选定的 `evaluation_id` 一致。查询与回执不符或传入 `latest` 等可变版本别名时停止展示，不沿用其他版本。
+3. 查历史研究时取得 `GET /api/v1/research/plans`。核对 `items[].plan` 的研究代号、版本和规范文本 SHA-256。事件任务解析 `canonical` 中的 `card_digest`，与相同研究代号和卡版本精确匹配，再核对模板、时点、成本和适用的映射。反向从报告按 `progress.report` 找记录，要求 `progress.revision == revision`，再按上述条件找当前有权阅读的卡。已变更、未授权或无卡时保留独立的脱敏计划与缺口，不展示其他版本的原文。
+4. 只有 `complete` 的本次回执可引用报告。凭 `plan.digest`、适用的 `snapshot` 或固定版本输入引用和报告摘要，到评价者的私有工作区通过 Finance 工具核对实验、选择、分区与最终回执。报告文件不能从浏览器按路径读取。审批历史中的 `study:<报告摘要>` 只可关联对应的受审日线报告。按因子 ID 和固定版本查已发布的 `GET /api/v1/factors`、`GET /api/v1/factors/screener` 与评估窗口，核对数据版本与授权。通过 `GET /api/v1/research/catalog` 与 `GET /api/v1/research/lineage` 追溯固定版本 `ObjectRef` 的正向输入依赖（`forward_dependencies`）与反向消费方（`reverse_consumers`），并通过 `GET /api/v1/research/capacity` 查看只读 Colab GPU 配额与 24 小时研究节点容量状态。评价详情还须与选定的 `evaluation_id` 一致。查询与回执不符或传入 `latest` 等可变版本别名时停止展示，不沿用其他版本。
 
 ## 为真实数据确认映射
 
@@ -43,14 +63,16 @@ Web 只读本机[获准的资料副本](library.md)，经生成客户端访问 F
 
 `visibility=public` 按有证据的可见时刻，`recorded` 还要求当时已收录。截止点、延迟和窗口为无前导零的十进制纳秒字符串，上限为有符号 64 位最大值。截止点为正，不能晚于声明到期秒。窗口大于零且最多 366 日，延迟从零到一日。训练日数 5 至 12,000，验证日数 3 至 12,000。合成输入还有更小的日期和时长上限。按 Finance 的真实投影流程核实交易时段、冻结规则和留出分隔，不能把说明文字自动转换为时区、价格或切分参数。
 
-## 预览、登记和权限
+## 历史声明和资料权限
 
-* 日线 `research.v2` 只支持 `daily-ridge-v1` 的原 19 字段，无须配置资料库。新模板用 `research.v3` 的 30 字段。除映射新增的 9 项外，还须提供 `card_digest`、`as_of_ns`。映射中的 `train`、`validation` 沿用原字段。计算限定 `cpu` 或 `data_local`，禁用 GPU 回退。成本 `cost_bps` 按卡片基点原文逐字核对，范围 0 至 1000，最多 16 位小数。不能省略有意义的尾零。矩阵与 GPU 扩展任务使用 `research.v4`（上限 64 KiB），支持 `factor_mining`、`factor_correlation`、`deep_learning_factor` 与 `factor_combination_search`，所有输入 `ObjectRef`（`universe_ref`、`dataset_refs`、`factor_refs`、`corr_matrix_refs`、`model_refs`）必须固定版本与 `sha256:` 摘要，强制 `purge_bars >= label_horizon_bars` 阻断跨窗标签泄漏，并拒绝 JSON 浮点数、`latest` 别名与 `.pkl` 等不安全模型格式。
-* 在 Web 新建 v3 时，资料库必须当前可读、无刷新告警，卡片代号、版本、模板、摘要、时点和成本必须匹配。有映射时还须匹配全部 11 项。无映射的旧卡只能发起合成模拟，由用户明确选定合法口径。模拟使用 `snapshot=synthetic`，从合成带取数，不能用模拟结果证明旧结论或真实数据许可。合成带要求截止不早于 `1704067200000000000`，训练加验证不超过 117，窗口加至少 1 纳秒的有效延迟不超过四小时。待数据卡的缺口仍须保留。
-* 有映射的卡才返回 `study_ready`。只有当前状态为历史、无缺口、至少一份原表且相应 `data` 区的派生许可全部有效时，才有资格提交真实声明。没有该字段或值为假时不得提交真实输入。真实声明还要填 Finance 编译后的非零快照摘要，且到期秒不得晚于资料许可。正文、导读和重复视图作阅读依据，不参加原表计算。发布凭据和 `study_ready` 不授予研究机读取、同步、发布、留出或交易权限。
-* 通过 `POST /api/v1/research/plans/preview` 传 `{"content":"原始声明文本"}`。先看差异，确认后用完全相同的文本登记。任何变更都需重新预览。无论是预览后的登记、恢复，还是调整优先级，Web 都会重新检查卡片。资料不可用时仍可列出独立收件箱并暂停、降低预算或取消。拒绝或超时后的操作见[运行手册](../RUNBOOK.md#研究计划与证据)。
+* 日线 `research.v2` 限 `daily-ridge-v1` 的 19 字段。事件 `research.v3` 含 30 字段，核对映射和 `card_digest`、`as_of_ns`。计算限定 `cpu` 或 `data_local`，禁用 GPU 回退。费用 `cost_bps` 按原文核对，范围 0 至 1000 基点，最多 16 位小数，保留尾零。
+* 矩阵与 GPU 历史任务 `research.v4` 上限 64 KiB，包含 `factor_mining`、`factor_correlation`、`deep_learning_factor` 与 `factor_combination_search`。所有输入 `ObjectRef` 必须固定版本与 `sha256:` 摘要。强制 `purge_bars >= label_horizon_bars` 防止跨窗口标签泄漏，拒绝 JSON 浮点、`latest` 别名和 `.pkl` 等不安全格式。
+* 合成记录的 `snapshot=synthetic`。截止不早于 `1704067200000000000`，训练加验证不超过 117，窗口加至少 1 纳秒的有效延迟不超过四小时。模拟不证明历史结论或实际数据许可。
+* 仅带映射的卡返回 `study_ready`。核对当前许可、有效期、资料状态、数据缺口及原表派生范围。正文、导读和重复视图仅供阅读。发布凭据和就绪标记不授予计算、同步、发布、留出或交易权限。
 
 ## 结果与退化
+
+以下说明适用于历史 `research.v2` 至 `research.v4`。Drive 任务请按[阶段与计数](#核对-drive-任务)核对。
 
 | 状态 | 核对与处理 |
 | --- | --- |
@@ -59,9 +81,9 @@ Web 只读本机[获准的资料副本](library.md)，经生成客户端访问 F
 | 控制为 `paused` | 暂停后仍可核验已经完成的报告或检查缺口。该修订尚未复核时可见 `review/unverified`。不把暂停当成恢复执行 |
 | 控制为 `cancelled` | 不显示候选、完成报告、统计或无评分缺口。仍可查已核动作和独立的取消、冲突或撤权诊断。确认停止是否传播到已授权研究机，历史报告按原许可在独立工作区留存 |
 | `blocked/no_score` | v3 必须有 `event_gaps`。验证阶段只统计一份相同样本，全部候选都不足滚动窗。留出阶段须有最终尝试且有效数为零。按 `exclusions` 的闭集计数补证，禁止输出绩效和结论 |
-| `complete` | v2 用 `finding`，v3 用 `event_finding`，v4 用 `matrix_finding`。事件报告保留配对命中、基准、共同失效、重叠、排除、适用的概率误差和净收益，以及来源、开发、留出、代码与适用的历史检查点摘要；矩阵报告保留已完成分片、CPU 抽检/精确十进制误差、GPU/CPU 分配档位、峰值显存、计费算力单元与产出的固定版本 `emitted_refs`。有有效观察但少于滚动窗时 `score` 为空。所有统计小数保留原文，未知不补零 |
-| `simulation`、`rejected`、`inconclusive`、`candidate_verified` | 前三者分别表示合成模拟、被反证和不能下定论；`candidate_verified` 仅限非合成 `research.v4` 通过全分片校验后的候选因子/组合回执，仍须经独立的研究、样本外、仅观察和可回测审批，不能从报告直接晋级或解锁实盘交易。单资产任务不产生截面 IC |
-| 服务版本不支持或上游回执错误 | 查[来源提交](../openapi/finance.commit)和当前整包。旧版本拒绝新声明，停止写入，保留已核历史和账本。恢复同版服务后先读回再操作 |
+| `complete` | v2 用 `finding`，v3 用 `event_finding`，v4 用 `matrix_finding`。事件报告保留配对命中、基准、共同失效、重叠、排除、适用的概率误差和净收益，以及来源、开发、留出、代码与适用的历史检查点摘要。矩阵报告保留已完成分片、CPU 抽检/精确十进制误差、GPU/CPU 分配档位、峰值显存、计费算力单元与产出的固定版本 `emitted_refs`。有有效观察但少于滚动窗时 `score` 为空。所有统计小数保留原文，未知不补零 |
+| `simulation`、`rejected`、`inconclusive`、`candidate_verified` | 前三者分别表示合成模拟、被反证和不能下定论。`candidate_verified` 仅限非合成 `research.v4` 通过全分片校验后的候选因子/组合回执，仍须经独立的研究、样本外、仅观察和可回测审批，不能从报告直接晋级或解锁实盘交易。单资产任务不产生截面 IC |
+| 服务版本不支持或上游回执错误 | 查[来源提交](../openapi/finance.commit)和当前整包。保留已核历史和账本，恢复同版服务后重新查询 |
 
 假设有效数为 `n`，两组命中数为 `a`、`b`。Web 按 34 位有效数字与就近取偶的约定，分别复算命中率。换算不回整数次数的比率不能使用。共同失效数下限为 `max(0, n - a - b)`，上限为 `n - max(a, b)`。例如八次留出有七次排除，只能有零次或一次命中，不能有 50% 命中率。若八次均排除，留出没有报告。真实事件任一适用的滚动分数或平均净收益非正，结论须为 `rejected`。否则为 `inconclusive`，仍不能据此晋级。模拟只允许 `simulation`。
 
@@ -123,4 +145,10 @@ python3 -B tests/api/study_evidence.py --finance "$FINANCE_BIN"
 python3 -B tests/api/study_evidence.py --finance "$FINANCE_BIN" --finance-python "$FINANCE_PYTHON"
 ~~~
 
-Rust 回归通过生成客户端和本机上游桩读取上表的合成回执，核对原文并拒绝相反结论。无上游模式验证独立安装路径中的发布工具、Web 实际进程、同源和会话过期、撤权及登记拒绝。双进程模式另在临时收件箱核对七种模板、两种首报类别、登记、撤回与 CLI 一致性。指定 `--finance-python` 后还会分别发布八项合成模拟，由独立进程计算候选、核对待留出状态和回写最终报告。逐项对照 HTTP 回执、CLI 与原报告中的声明、费用、留出统计及代码和分区摘要，撤下阅读副本后再核对取消前后的历史摘要。真实计算和独立评价另用 [Finance 复算流程](https://github.com/viramoon/finance/blob/main/docs/study-evidence.md)及[总仓验收](https://github.com/viramoon/fertile/blob/main/docs/research-workflow.md)。本机演练不能替代真实来源核验、跨机许可和发布验收。
+另用独立测试夹具在全新的私有临时目录预置 `research.v4` 历史计划和预算下调记录，确认拒绝写请求后仍能完整回读。此命令还核对因子筛选、引用、依赖、容量和资料摘要。
+
+~~~sh
+FINANCE_BIN="$FINANCE_BIN" python3 -B tests/api/watermarks_and_research_v4.py
+~~~
+
+Rust 回归通过生成客户端和本机上游桩核对历史回执、精确数值、Drive 同名冲突、阶段和计数。Web 单进程模式配合合成 Finance 状态桩，验证 ThetaData 补数回查、匿名与同源访问、会话过期、撤权和三个写方法均不可达。双进程模式使用[合成历史账本](../tests/api/study_history.py)在全新的私有临时目录预置七种模板和两种首报类别的历史记录，并比对 Web 的只读回查。指定 `--finance-python` 后还会分别计算八项合成模拟，逐项对照 HTTP 回执、CLI 与原报告中的声明、费用、留出统计及代码和分区摘要。撤下阅读副本后验证历史记录仍可查询，确认 Finance CLI 只提供列表查询，拒绝预览、登记和控制。旧版控制记录仅由离线夹具构造。真实计算和独立评价另见 [Finance 复算流程](https://github.com/viramoon/finance/blob/main/docs/study-evidence.md)。本机测试不使用生产凭据、真实行情或云端会话。

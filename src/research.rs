@@ -25,7 +25,7 @@ pub(crate) use library::{
 mod lineage;
 mod studies;
 mod study_scope;
-pub(crate) use studies::{STUDIES, STUDY_CONTROL, STUDY_PREVIEW, STUDY_TIMEOUT};
+use studies::STUDIES;
 
 pub(crate) const STRATEGIES: &str = "/api/v1/strategies";
 pub(crate) const VALIDATE: &str = "/api/v1/strategies/validate";
@@ -71,8 +71,6 @@ pub(crate) fn is_private(path: &str) -> bool {
             | lineage::RESEARCH_LINEAGE
             | lineage::RESEARCH_CAPACITY
             | STUDIES
-            | STUDY_PREVIEW
-            | STUDY_CONTROL
             | STRATEGIES
             | VALIDATE
             | VERSION
@@ -486,8 +484,6 @@ async fn evaluation(
 pub(crate) fn register_openapi(spec: &mut Value, upstream: &Value) {
     let research_paths = [
         STUDIES,
-        STUDY_PREVIEW,
-        STUDY_CONTROL,
         lineage::RESEARCH_CATALOG,
         lineage::RESEARCH_LINEAGE,
         lineage::RESEARCH_CAPACITY,
@@ -503,7 +499,12 @@ pub(crate) fn register_openapi(spec: &mut Value, upstream: &Value) {
         EVALUATION,
     ];
     for path in research_paths {
-        let mut item = upstream["paths"][path].clone();
+        // Pinned Finance snapshots can still advertise historical study writes.
+        let mut item = if path == STUDIES {
+            json!({"get": upstream["paths"][path]["get"]})
+        } else {
+            upstream["paths"][path].clone()
+        };
         let operations = item.as_object_mut().expect("finance research path");
         for (method, operation) in operations {
             operation["security"] = json!([{"adminBearer": []}, {"adminSession": []}]);
@@ -523,11 +524,7 @@ pub(crate) fn register_openapi(spec: &mut Value, upstream: &Value) {
             if method == "post" {
                 responses.insert(
                     "413".into(),
-                    error_response(if matches!(path, STUDIES | STUDY_PREVIEW | STUDY_CONTROL) {
-                        "Research request too large"
-                    } else {
-                        "Request or strategy document too large"
-                    }),
+                    error_response("Request or strategy document too large"),
                 );
                 responses.insert("429".into(), error_response("Write rate limit exceeded"));
                 operation["parameters"] = json!([
@@ -593,8 +590,6 @@ pub(crate) fn register_openapi(spec: &mut Value, upstream: &Value) {
             "StrategySource",
             "StrategyVersionPage",
             "StudyAction",
-            "StudyControl",
-            "StudyDocument",
             "StudyEntry",
             "StudyFinding",
             "StudyIndex",

@@ -41,7 +41,7 @@ python3 -I -B "$TOOL" --verify "$DEST" --policy "$POLICY"
 | 列 | `label` 对应原始表头，重名列用互异的 `name` 消歧。`kind` 可用 `text`、`identifier`、`decimal`、`percent`、`date`。`unit` 显式给出，百分数用 `%`。`zone` 为 `UTC`、`Etc/UTC` 或系统与 Web 共用的 IANA 大区地名，例如 `America/New_York`。非日期可留空。拒绝机器本地别名。`missing` 为逐字匹配的空值串数组，数值零和百分数零均不可声明为缺失 |
 | 研究卡 | `research_id`、单调递增的整数 `version`、`template`、`as_of_ns`、`documents` 和 `tables` 关联具体条目。`hypothesis`、`formula`、`baseline`、`calendar`、`cutoffs`、`freeze_rule` 说明样本、假设、公式、基准、日历、窗口切分和冻结规则。`cost_bps` 为精确基点字符串。`counterexamples` 至少一项，`data_gaps` 记录缺失资料，含未知成本。状态 `status` 仅允许 `historical`、`awaiting_data` 或 `refuted`，待数据必须列明缺口 |
 
-来源和卡片的时点为正的 UTC 纳秒十进制字符串。映射中的延迟可以为零。来源时点不能晚于关联卡，二者均不超过现在和截止日。模板名限 `prediction-audit-v1`、`drawdown-audit-v1`、`expiry-pricing-v1`、`intraday-direction-v1`、`event-surprise-v1`、`decision-window-v1`、`news-window-v1`。模板名只定位研究意图，能否预览、运行和回读由对应版本的 Finance 契约决定。导入不创建计划、不执行公式、不授权 Paper 或 Live。历史导入不等于独立复现。缺失成本不得当作零成本证据。
+来源和卡片的时点为正的 UTC 纳秒十进制字符串。映射中的延迟可以为零。来源时点不能晚于关联卡，二者均不超过现在和截止日。模板名限 `prediction-audit-v1`、`drawdown-audit-v1`、`expiry-pricing-v1`、`intraday-direction-v1`、`event-surprise-v1`、`decision-window-v1`、`news-window-v1`。模板名只用于定位历史研究意图。新任务由 Google Drive 独立下发。导入不创建计划、不执行公式、不授权 Paper 或 Live。历史导入不等于独立复现。缺失成本不得当作零成本证据。
 
 ### 可选的研究映射
 
@@ -61,7 +61,7 @@ python3 -I -B "$TOOL" --publish "$BASE_BATCH" --merge-batch "$DELTA_BATCH" "$DES
 
 - **确定性合并与血缘保留**：跨批次按顺序合并 `sources` 与 `cards`，合并后的 `as_of` 取各批截止日的最大值。相同 `(id, version, digest)` 的来源或研究卡自动幂等去重并记入 `duplicates`；同一来源或研究卡出现更高版本且时点不回退时平滑升级，保留完整版本血缘（`lineage`），并将跨批次研究卡版本摘要一并核验与写入 `DEST.versions/index.json`（`library-history.v1`）。`--rollback <VERSION>` 原子回滚到历史完整快照的流程保持不变。
 - **冲突失败关闭（fail-closed）**：若跨批次或与 `DEST` 既有历史索引出现相同 `(id, version)` 但 `digest` 不同、版本回退（`version_downgrade`），或底层引用来源已升版而依赖它的研究卡未同步升版（`unbumped_card_dependency`），命令一律以 `revision_conflict` 失败关闭并返回结构化 `conflicts` 列表（仅含受控代号、批次序号与版本号，绝不输出私有目录路径、文件 ID、URL、正文或原始摘要），既有已核验阅读副本保持不变。
-- **`study_scope` 就绪诊断**：`--inspect-batches`（可省略或附上 `DEST`）与多批次 `--dry-run` 返回 `batches`、`sources`、`duplicates`、`upgraded`、`conflicts`、`missing_study_scope` 及 `readiness`。未声明 `study_scope` 的研究卡会被显式标记为 `missing_study_scope`（`study_ready: null`），说明依据 [ADR-0005](adr/ADR-0005-study-evidence.md) 为何在维护者显式补齐 `study_scope` 并升版前 Web 不会赋予 `study_ready`、仅允许 `snapshot=synthetic` 合成模拟；已声明 `study_scope` 的研究卡则按 `historical` 状态、无 `data_gaps`、`data` 表非空及 `derive` 授权逐项诊断 `study_ready` 为 `true` 或 `false` 的阻塞原因，且绝不在磁盘 `library.json` 中写入 `study_ready`。
+- **`study_scope` 就绪诊断**：`--inspect-batches`（可省略或附上 `DEST`）与多批次 `--dry-run` 返回 `batches`、`sources`、`duplicates`、`upgraded`、`conflicts`、`missing_study_scope` 及 `readiness`。未声明 `study_scope` 的研究卡会被显式标记为 `missing_study_scope`（`study_ready: null`），说明依据 [ADR-0005](adr/ADR-0005-study-evidence.md) 为何在维护者显式补齐 `study_scope` 并升版前 Web 不会赋予 `study_ready`；已声明 `study_scope` 的研究卡则按 `historical` 状态、无 `data_gaps`、`data` 表非空及 `derive` 授权逐项诊断 `study_ready` 为 `true` 或 `false` 的阻塞原因，且绝不在磁盘 `library.json` 中写入 `study_ready`。
 
 ## 对账、发布和回读
 

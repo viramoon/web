@@ -2,6 +2,8 @@
 
 已采纳于 2026-12-22。适用于 [Web #151](https://github.com/viramoon/web/issues/151) 的阅读发布器、网关及其对 Finance 的调用。延续[研究收件箱](ADR-0003-research-inbox.md)、[阅读副本](ADR-0004-library-sources.md)和 [Finance 事件研究协议](https://github.com/viramoon/finance/blob/main/docs/adr/ADR-0203-study-evidence.md)。
 
+> 研究计划写入口的决策已由 [ADR-0006](ADR-0006-drive-study-status.md) 取代。以下保留历史决策与回查规则。
+
 ## 背景
 
 旧网关在 Finance 接受写入后才发现不认识新声明，调用者可能误判为未登记。资料库的基准、日历和公式是供人阅读的文字。阅读许可、从表中派生数据、持有私有投影和发布报告需要分别核实。按同名文件或最新卡片找报告还可能把不同截止时点连到一起。

@@ -2,7 +2,7 @@
 
 实际入口、模块状态、生成物和验证命令见 [Web 模块地图](../docs/agent-map.md)。[受控研究资料](../docs/library.md)由独立导入工具发布，[library.rs](research/library.rs)读取，[evidence.rs](research/library/evidence.rs)复核版本、来源与权限。
 
-[studies.rs](research/studies.rs) 转发研究声明并按动作修订核对回执，[study_scope.rs](research/study_scope.rs) 核对资料映射和时点，[factors.rs](research/factors.rs) 校验独立因子目录的许可、审核顺序和受审日线报告引用。见[联动与恢复](../docs/studies.md)。
+[studies.rs](research/studies.rs) 只读查询研究任务，委托 [drive.rs](research/studies/drive.rs) 核对云端任务进度，并按版本和修订核验历史报告，[study_scope.rs](research/study_scope.rs) 核对资料映射和时点，[factors.rs](research/factors.rs) 校验独立因子目录的许可、审核顺序和受审日线报告引用。见[联动与恢复](../docs/studies.md)。
 
 入口 main.rs 装配配置、连接池、信号处理及 HTTP 服务，lib.rs 定义路由和健康响应，spa.rs 处理静态托管。按资源组织 [routes](routes/README.md)，使用 [domain](domain/README.md) 表达精确业务类型；[blog](blog/README.md)、[auth](auth/README.md)、[idempotency](idempotency/README.md) 隔离职责。
 

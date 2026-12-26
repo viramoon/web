@@ -50,10 +50,10 @@
       "source": "运行 cargo test --locked --offline --lib f10c_。期权、深度、敞口、历史、预算、覆盖和版本 3.0 的证据都在测试运行时构造。回环替身按固定错误码构造读源未接入响应，随后返回空产品目录，核对六条查询路径。 合成持仓量比较跨美东夏令时并保留超过安全整数的张数。"
     },
     "openapi/finance.openapi.json": {
-      "sha256": "947b1a869fd71c1014d2a06f130918ad6b37ccb5459a3dae2fba9ad6e8330d63",
+      "sha256": "7b60200d4aedba821d11f68b396fa5003c2eeb92c14e3fbdf794b30daabe3d74",
       "generator": "scripts/gen-finance-client.sh",
       "seed": "openapi/finance.commit 记录的 Finance 提交",
-      "source": "运行 scripts/gen-finance-client.sh from-finance LOCAL_FINANCE SHA，其中 SHA 取自 openapi/finance.commit。finance-api 从 handler 和类型紧凑导出 HTTP 契约，包含指标目录、逐笔与跨市场分析、索引行情分区查询、回测轻量列表与复盘，以及自选订阅的部分接受结果。 新增同一到期日的两日持仓量窗口、市场雷达、按日大单归档和 Theta 公布日比较。扫描器增加只读榜单、名次、筛选与实时覆盖结构。账户总览、精确十进制、敞口、对账和明细分页查询，以及多实体账户与虚拟子账户分配归因、父子双层风控与三级停发新单围栏契约。 PaperStrategy v1 和 v2 仅导出校验、登记、摘要和指定版本预览契约，不包含实际策略。v2 预览可带上游的指数类型校验范围。 增加研究计划预览、登记、读取、控制和匿名报告结构，不含任何外部计划或结果。 新增事件完成摘要与无评分阶段诊断契约，不含数据。"
+      "source": "运行 scripts/gen-finance-client.sh from-finance LOCAL_FINANCE SHA，其中 SHA 取自 openapi/finance.commit。finance-api 从 handler 和类型紧凑导出 HTTP 契约，包含指标目录、逐笔与跨市场分析、索引行情分区查询、回测轻量列表与复盘，以及自选订阅的部分接受结果。 新增同一到期日的两日持仓量窗口、市场雷达、按日大单归档和 Theta 公布日比较。扫描器增加只读榜单、名次、筛选与实时覆盖结构。账户总览、精确十进制、敞口、对账和明细分页查询，以及多实体账户与虚拟子账户分配归因、父子双层风控与三级停发新单围栏契约。 PaperStrategy v1 和 v2 仅导出校验、登记、摘要和指定版本预览契约，不包含实际策略。v2 预览可带上游的指数类型校验范围。 研究计划仅保留只读任务列表和匿名报告结构，不含任何外部计划或结果。 新增事件完成摘要与无评分阶段诊断契约，不含数据。"
     },
     "openapi/finance.option-flow-stream-examples.json": {
       "sha256": "ccaa760e1b7f854a9a612df0053d4660f73592839bb5100241a84b3d77399450",
@@ -170,10 +170,16 @@
       "source": "手写回执校验源码，包含整数命中数与精确十进制的固定边界用例。运行 cargo test --locked --lib research::，以合成摘要核对三分之一、百万观察数上限、部分排除、全部排除及真实模板的符号约束。"
     },
     "src/research/tests/studies/events.rs": {
-      "sha256": "ba6088a42867004fed6abf697f14e853e9562bef8df8d7e01c4d246b491110d7",
+      "sha256": "f18cbfcf72145d544360c83f590bf511053637c27a9c45e9bab7d373d16808b5",
       "generator": "src/research/tests/studies.rs",
       "seed": "fixed",
       "source": "运行 cargo test --locked --lib research::tests::studies::events。用 canonical 和 completed 在内存构造合成计划与回执，按 docs/studies.md 的固定价差及费用用有理数求净收益，核对打平、极小正负值、多笔相消、基准、未评分和相反结论。仅用回环替身，不含实际行情。"
+    },
+    "tests/api/study_evidence.py": {
+      "sha256": "1cd39e37a45816e8948be359a4bd21b7668902377f2d06532a03032a57983721",
+      "generator": "tests/test_research_library_studies.py",
+      "seed": "fixed",
+      "source": "用 mapped_example 构造合成研究卡，并在 drive_status 中按固定时刻、任务名、摘要和虚构分区计数构造 ThetaData 补数状态。设置 WEB_BIN 后运行 python3 -B tests/api/study_evidence.py，核对管理员只读回查、会话到期、撤权和写方法不可达。仅使用临时目录与回环测试服务。 双进程模式由 tests/api/study_history.py 在全新的私有临时目录构造旧版合成账本，检查 Finance CLI 拒绝写入，逐条比对只读列表。"
     }
   }
 }

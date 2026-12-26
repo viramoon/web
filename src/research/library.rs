@@ -193,7 +193,7 @@ pub(crate) async fn research_library(
             "The library does not accept query parameters",
         ));
     }
-    read_locked(&state).await.map(|(_, data)| Json(data))
+    read_locked(&state).await.map(Json)
 }
 
 #[derive(Deserialize, IntoParams)]
@@ -284,7 +284,7 @@ pub(crate) async fn research_library_summary(
     {
         return Err(invalid());
     }
-    let (_, data) = read_locked(&state).await?;
+    let data = read_locked(&state).await?;
     let q_lower = q.q.as_deref().map(|s| s.trim().to_ascii_lowercase());
     let q_ref = q_lower.as_deref();
 
@@ -382,11 +382,7 @@ pub(crate) async fn research_library_summary(
     }))
 }
 
-/// A v3 write keeps the shared directory lock until the single upstream
-/// request finishes. A refresh cannot replace the validated card mid-write.
-pub(super) async fn read_locked(
-    state: &AppState,
-) -> Result<(std::fs::File, ResearchLibrary), Response> {
+async fn read_locked(state: &AppState) -> Result<ResearchLibrary, Response> {
     let Some(path) = state.config.ops.research_library_file.clone() else {
         return Err(api_error(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -420,7 +416,7 @@ pub(super) async fn read_locked(
         if data.valid_until.is_some_and(|until| until <= Utc::now()) {
             return None;
         }
-        Some((directory, data))
+        Some(data)
     })
     .await
     .ok()
