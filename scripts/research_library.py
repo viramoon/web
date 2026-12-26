@@ -285,6 +285,13 @@ class Problem(ValueError):
         self.reason = reason
 
 
+class BatchConflict(Problem):
+    def __init__(self, conflicts, report=None):
+        super().__init__("revision_conflict")
+        self.conflicts = conflicts
+        self.report = report
+
+
 class PublicationError(OSError):
     """The selected output could not be committed and verified."""
 
@@ -709,76 +716,488 @@ def cached_items(spec, previous):
         yield group, item, source, cells
 
 
-def compile_sources(path, policy, *, typed_output=False, cache=None):
+def resolve_batch_manifest(target):
+    require(isinstance(target, Path) and target.is_absolute() and not target.is_symlink())
+    info = target.lstat()
+    if stat.S_ISDIR(info.st_mode):
+        private_dir(target)
+        return target / "manifest.json"
+    private_dir(target.parent)
+    return target
+
+
+def parse_revision_key(revision):
+    matched = re.fullmatch(r"([A-Za-z_-]*)([0-9]+(?:\.[0-9]+)*)", revision)
+    if not matched:
+        return None
+    prefix, numbers = matched.groups()
+    parts = numbers.split(".")
+    if any(len(part) > 1 and part.startswith("0") for part in parts):
+        return None
+    return prefix, tuple(int(part) for part in parts)
+
+
+def is_revision_downgrade(previous_rev, incoming_rev, previous_cutoff, incoming_cutoff, seen_revisions):
+    if incoming_rev in seen_revisions:
+        return True
+    prev_key = parse_revision_key(previous_rev)
+    inc_key = parse_revision_key(incoming_rev)
+    if prev_key is not None and inc_key is not None and prev_key[0] == inc_key[0]:
+        if inc_key[1] <= prev_key[1]:
+            return True
+    if ns(incoming_cutoff) < ns(previous_cutoff):
+        return True
+    return False
+
+
+def evaluate_card_readiness(library, policy, *, stale_reason=None):
+    """Mirror Web's ADR-0005 read-time study_ready rules without storing study_ready in files."""
+    _, scopes = policy
+    derivable_scopes = {
+        s["scope"] for s in library["sources"]
+        if s["role"] == "data" and scopes.get(s["scope"], False)
+    }
+    tables_by_id = {t["id"]: t for t in library["tables"]}
+    sources_by_id = {s["entry_id"]: s for s in library["sources"]}
+    non_empty_data = {}
+    for s in library["sources"]:
+        if s["role"] == "data":
+            table = tables_by_id.get(s["entry_id"])
+            non_empty_data[s["entry_id"]] = bool(table) and any(
+                any(val.strip() and val not in col["missing"]
+                    for val, col in zip(row, s["columns"], strict=True))
+                for row in table["rows"]
+            )
+    card_reports = []
+    missing_scope = []
+    for card in library["cards"]:
+        has_scope = "study_scope" in card
+        if not has_scope:
+            entry = {
+                "research_id": card["research_id"],
+                "version": card["version"],
+                "template": card["template"],
+                "status": card["status"],
+                "has_study_scope": False,
+                "study_ready": None,
+                "blocking_reasons": ["missing_study_scope"],
+                "explanation": (
+                    "study_scope is not declared; per ADR-0005 Web leaves study_ready as None "
+                    "and disables real-data study submission (only snapshot=synthetic simulation "
+                    "is permitted) until an explicit study_scope is curated and card version is bumped."
+                ),
+            }
+            missing_scope.append({
+                "research_id": card["research_id"],
+                "version": card["version"],
+                "status": card["status"],
+                "study_ready": None,
+                "reason": "missing_study_scope",
+                "explanation": entry["explanation"],
+            })
+            card_reports.append(entry)
+            continue
+        reasons = []
+        if stale_reason is not None:
+            reasons.append("library_stale")
+        if card["status"] != "historical":
+            reasons.append(f"status_{card['status']}")
+        if card["data_gaps"]:
+            reasons.append("has_data_gaps")
+        data_tables = [tid for tid in card["tables"] if sources_by_id[tid]["role"] == "data"]
+        if not data_tables:
+            reasons.append("no_data_table")
+        else:
+            if any(sources_by_id[tid]["scope"] not in derivable_scopes for tid in data_tables):
+                reasons.append("derive_permission_denied")
+            if any(not non_empty_data.get(tid, False) for tid in data_tables):
+                reasons.append("empty_data_table")
+        ready = len(reasons) == 0
+        card_reports.append({
+            "research_id": card["research_id"],
+            "version": card["version"],
+            "template": card["template"],
+            "status": card["status"],
+            "has_study_scope": True,
+            "study_ready": ready,
+            "blocking_reasons": reasons,
+            "explanation": (
+                "study_scope is declared and current library/derivation prerequisites are satisfied."
+                if ready else
+                "study_scope is declared, but status, data_gaps, or data-table derive grants block study_ready."
+            ),
+        })
+    return {
+        "study_ready_count": sum(item["study_ready"] is True for item in card_reports),
+        "study_not_ready_count": sum(item["study_ready"] is False for item in card_reports),
+        "missing_study_scope_count": len(missing_scope),
+        "missing_study_scope": missing_scope,
+        "cards": card_reports,
+    }
+
+
+def compile_batches(paths, policy, *, typed_output=False, cache=None, stale_reason=None):
     expiry, scopes = policy
-    data = decode(read(path))
-    keys(data, ("schema", "as_of", "target_version", "sources", "cards"))
-    require(data["schema"] == "library-sources.v2")
-    number(data["target_version"], 2, 2)
-    day = dt.date.fromisoformat(data["as_of"])
-    require(isinstance(data["sources"], list) and 1 <= len(data["sources"]) <= 200)
-    require(isinstance(data["cards"], list) and 1 <= len(data["cards"]) <= 100)
-    seen = set()
+    manifests = [resolve_batch_manifest(p)
+                 for p in ([paths] if isinstance(paths, Path) else list(paths))]
+    require(1 <= len(manifests) <= 64)
     now = time.time_ns()
 
-    def checked_cutoff(value):
+    def checked_cutoff(value, limit_day):
         cutoff = ns(value)
         require(cutoff <= now)
-        require(dt.datetime.fromtimestamp(cutoff // 10**9, dt.timezone.utc).date() <= day)
+        require(dt.datetime.fromtimestamp(cutoff // 10**9, dt.timezone.utc).date() <= limit_day)
 
-    for spec in data["sources"]:
-        who = identity(spec)
-        keys(spec, [*who, "input", "sha256", "revision", "cutoff_ns", "kind", "views"])
-        # One explicit selection per real tab. A duplicate under another parent is ambiguous.
-        tab = (who["file_id"], who.get("gid"), who.get("tab"))
-        check(tab not in seen, "duplicate_source")
-        seen.add(tab)
-        scope = digest(who)
-        # Current and archived scopes have already been checked. A newly proposed,
-        # unauthorized identity must not erase the still-authorized reading copy.
-        check(scope in scopes, "source_changed")
-        checked_cutoff(spec["cutoff_ns"])
-        if typed_output and any(v["role"] == "data" for v in spec["views"]):
-            check(scopes[scope], "derivation_denied")
+    parsed_batches = []
+    for manifest_path in manifests:
+        data = decode(read(manifest_path))
+        keys(data, ("schema", "as_of", "target_version", "sources", "cards"))
+        require(data["schema"] == "library-sources.v2")
+        number(data["target_version"], 2, 2)
+        day = dt.date.fromisoformat(data["as_of"])
+        require(isinstance(data["sources"], list) and 1 <= len(data["sources"]) <= 200)
+        require(isinstance(data["cards"], list) and 1 <= len(data["cards"]) <= 100)
+        seen_tabs = set()
+        for spec in data["sources"]:
+            who = identity(spec)
+            keys(spec, [*who, "input", "sha256", "revision", "cutoff_ns", "kind", "views"])
+            # One explicit selection per real tab within a single batch manifest.
+            tab = (who["file_id"], who.get("gid"), who.get("tab"))
+            check(tab not in seen_tabs, "duplicate_source")
+            seen_tabs.add(tab)
+            scope = digest(who)
+            # Current and archived scopes have already been checked. A newly proposed,
+            # unauthorized identity must not erase the still-authorized reading copy.
+            check(scope in scopes, "source_changed")
+            checked_cutoff(spec["cutoff_ns"], day)
+            if typed_output and any(v["role"] == "data" for v in spec["views"]):
+                check(scopes[scope], "derivation_denied")
+        parsed_batches.append((manifest_path, day, data))
 
-    result = {"version": 2, "as_of": day.isoformat(), "valid_until": expiry, "documents": [],
-              "tables": [], "cards": [], "sources": []}
-    entries = {}
-    selected = {}
-    derived = [] if typed_output else None
-    cells, remaining, size = 240_000, 4 * LIMIT, LIMIT
-    for spec in data["sources"]:
-        name = spec["input"]
-        require(isinstance(name, str) and name and Path(name).name == name)
-        raw = read(path.parent / name, min(LIMIT, remaining))
-        remaining -= len(raw)
-        check(hashlib.sha256(raw).hexdigest() == checked_sha(spec["sha256"]), "source_changed")
-        scope = digest(identity(spec))
-        selected[scope] = selection(spec)
-        if cache and not typed_output and cache[0].get(scope) == selected[scope]:
-            items = cached_items(spec, cache[1])
-        else:
-            items = source_items(spec, decode(raw), derived)
-        for group, item, source, used in items:
-            check(item["id"] not in entries, "duplicate_source")
-            entries[item["id"]] = (group, source)
-            cells -= used
-            size -= len(canonical([item, source]))
-            check(cells >= 0 and size >= 0 and len(result[group]) < 100, "limit_exceeded")
-            result[group].append(item)
-            result["sources"].append(source)
+    merged_day = max(day for _, day, _ in parsed_batches)
+    active_sources = {}
+    active_entries = {}
+    entry_owners = {}
+    active_cards = {}
+    duplicates = []
+    upgraded = []
+    conflicts = []
+    cached_by_id = {s["entry_id"]: s for s in cache[1]["sources"]} if cache else {}
+
+    for batch_idx, (manifest_path, batch_day, data) in enumerate(parsed_batches):
+        batch_view_ids = set()
+        batch_raw_remaining = 4 * LIMIT
+        for spec in data["sources"]:
+            name = spec["input"]
+            require(isinstance(name, str) and name and Path(name).name == name)
+            raw = read(manifest_path.parent / name, min(LIMIT, batch_raw_remaining))
+            batch_raw_remaining -= len(raw)
+            check(hashlib.sha256(raw).hexdigest() == checked_sha(spec["sha256"]), "source_changed")
+            who = identity(spec)
+            tab = (who["file_id"], who.get("gid"), who.get("tab"))
+            scope = digest(who)
+            sel = selection(spec)
+            spec_derived = [] if typed_output else None
+            if (cache and not typed_output and cache[0].get(scope) == sel
+                    and all(v["id"] in cached_by_id for v in spec["views"])):
+                compiled_views = list(cached_items(spec, cache[1]))
+            else:
+                compiled_views = list(source_items(spec, decode(raw), spec_derived))
+            for _, item, _, _ in compiled_views:
+                check(item["id"] not in batch_view_ids, "duplicate_source")
+                batch_view_ids.add(item["id"])
+            ordered_views = sorted(compiled_views, key=lambda x: x[1]["id"])
+            source_label = ",".join(item["id"] for _, item, _, _ in ordered_views)
+            bundle_digest = digest([[src_fields, item] for _, item, src_fields, _ in ordered_views])
+            primary_digest = (ordered_views[0][2]["digest"]
+                              if len(ordered_views) == 1 else bundle_digest)
+
+            if tab in active_sources:
+                prev = active_sources[tab]
+                if prev["who"] != who:
+                    conflicts.append({
+                        "kind": "source",
+                        "id": source_label,
+                        "reason": "ambiguous_source_identity",
+                        "batch": batch_idx,
+                        "previous_version": prev["revision"],
+                        "incoming_version": spec["revision"],
+                        "previous_digest": prev["scope"],
+                        "incoming_digest": scope,
+                    })
+                    continue
+                if spec["revision"] == prev["revision"]:
+                    if bundle_digest == prev["bundle_digest"]:
+                        duplicates.append({
+                            "kind": "source",
+                            "id": source_label,
+                            "version": spec["revision"],
+                            "digest": primary_digest,
+                            "batch": batch_idx,
+                        })
+                    else:
+                        conflicts.append({
+                            "kind": "source",
+                            "id": source_label,
+                            "reason": "digest_mismatch",
+                            "batch": batch_idx,
+                            "previous_version": prev["revision"],
+                            "incoming_version": spec["revision"],
+                            "previous_digest": prev["primary_digest"],
+                            "incoming_digest": primary_digest,
+                        })
+                    continue
+                if is_revision_downgrade(prev["revision"], spec["revision"],
+                                         prev["cutoff_ns"], spec["cutoff_ns"],
+                                         prev["seen_revisions"]):
+                    conflicts.append({
+                        "kind": "source",
+                        "id": source_label,
+                        "reason": "version_downgrade",
+                        "batch": batch_idx,
+                        "previous_version": prev["revision"],
+                        "incoming_version": spec["revision"],
+                        "previous_digest": prev["primary_digest"],
+                        "incoming_digest": primary_digest,
+                    })
+                    continue
+                colliding = [item["id"] for _, item, _, _ in compiled_views
+                             if item["id"] in entry_owners and entry_owners[item["id"]] != tab]
+                if colliding:
+                    existing = active_entries[colliding[0]][2]
+                    conflicts.append({
+                        "kind": "source",
+                        "id": colliding[0],
+                        "reason": "entry_id_conflict",
+                        "batch": batch_idx,
+                        "previous_version": existing["revision"],
+                        "incoming_version": spec["revision"],
+                        "previous_digest": existing["digest"],
+                        "incoming_digest": primary_digest,
+                    })
+                    continue
+                old_revision = prev["revision"]
+                for old_entry_id in prev["entry_ids"]:
+                    active_entries.pop(old_entry_id, None)
+                    entry_owners.pop(old_entry_id, None)
+                for group, item, source_fields, used_cells in compiled_views:
+                    active_entries[item["id"]] = (group, item, source_fields, used_cells)
+                    entry_owners[item["id"]] = tab
+                prev["seen_revisions"].add(spec["revision"])
+                prev["lineage"].append({"version": spec["revision"], "digest": primary_digest})
+                prev.update(
+                    revision=spec["revision"],
+                    cutoff_ns=spec["cutoff_ns"],
+                    selection=sel,
+                    raw_bytes=len(raw),
+                    bundle_digest=bundle_digest,
+                    primary_digest=primary_digest,
+                    entry_ids=[item["id"] for _, item, _, _ in compiled_views],
+                    derived=spec_derived,
+                )
+                upgraded.append({
+                    "kind": "source",
+                    "id": source_label,
+                    "from_version": old_revision,
+                    "to_version": spec["revision"],
+                    "lineage": list(prev["lineage"]),
+                    "batch": batch_idx,
+                })
+                continue
+
+            colliding = [
+                (item["id"], src_fields)
+                for _, item, src_fields, _ in compiled_views
+                if item["id"] in entry_owners
+            ]
+            if colliding:
+                entry_name, incoming_fields = colliding[0]
+                existing_fields = active_entries[entry_name][2]
+                conflicts.append({
+                    "kind": "source",
+                    "id": entry_name,
+                    "reason": ("digest_mismatch"
+                               if existing_fields["revision"] == spec["revision"]
+                               else "entry_id_conflict"),
+                    "batch": batch_idx,
+                    "previous_version": existing_fields["revision"],
+                    "incoming_version": spec["revision"],
+                    "previous_digest": existing_fields["digest"],
+                    "incoming_digest": incoming_fields["digest"],
+                })
+                continue
+
+            for group, item, source_fields, used_cells in compiled_views:
+                active_entries[item["id"]] = (group, item, source_fields, used_cells)
+                entry_owners[item["id"]] = tab
+            active_sources[tab] = {
+                "who": who,
+                "scope": scope,
+                "revision": spec["revision"],
+                "cutoff_ns": spec["cutoff_ns"],
+                "selection": sel,
+                "raw_bytes": len(raw),
+                "bundle_digest": bundle_digest,
+                "primary_digest": primary_digest,
+                "entry_ids": [item["id"] for _, item, _, _ in compiled_views],
+                "derived": spec_derived,
+                "seen_revisions": {spec["revision"]},
+                "lineage": [{"version": spec["revision"], "digest": primary_digest}],
+            }
+
+        entry_lookup = {k: (v[0], v[2]) for k, v in active_entries.items()}
+        batch_card_ids = set()
+        for card in data["cards"]:
+            record = card_record(card, entry_lookup)
+            checked_cutoff(record["as_of_ns"], batch_day)
+            card_id = record["research_id"]
+            require(card_id not in batch_card_ids)
+            batch_card_ids.add(card_id)
+            if card_id in active_cards:
+                prev_state = active_cards[card_id]
+                prev_record = prev_state["record"]
+                if record["version"] == prev_record["version"]:
+                    if record["card_digest"] == prev_record["card_digest"]:
+                        duplicates.append({
+                            "kind": "card",
+                            "id": card_id,
+                            "version": record["version"],
+                            "digest": record["card_digest"],
+                            "batch": batch_idx,
+                        })
+                    else:
+                        conflicts.append({
+                            "kind": "card",
+                            "id": card_id,
+                            "reason": "digest_mismatch",
+                            "batch": batch_idx,
+                            "previous_version": prev_record["version"],
+                            "incoming_version": record["version"],
+                            "previous_digest": prev_record["card_digest"],
+                            "incoming_digest": record["card_digest"],
+                        })
+                elif record["version"] < prev_record["version"]:
+                    conflicts.append({
+                        "kind": "card",
+                        "id": card_id,
+                        "reason": "version_downgrade",
+                        "batch": batch_idx,
+                        "previous_version": prev_record["version"],
+                        "incoming_version": record["version"],
+                        "previous_digest": prev_record["card_digest"],
+                        "incoming_digest": record["card_digest"],
+                    })
+                else:
+                    old_version = prev_record["version"]
+                    prev_state["lineage"].append({
+                        "version": record["version"],
+                        "card_digest": record["card_digest"],
+                    })
+                    prev_state.update(raw=card, record=record, batch=batch_idx)
+                    upgraded.append({
+                        "kind": "card",
+                        "id": card_id,
+                        "from_version": old_version,
+                        "to_version": record["version"],
+                        "lineage": list(prev_state["lineage"]),
+                        "batch": batch_idx,
+                    })
+            else:
+                active_cards[card_id] = {
+                    "raw": card,
+                    "record": record,
+                    "batch": batch_idx,
+                    "lineage": [{"version": record["version"], "card_digest": record["card_digest"]}],
+                }
+
+    final_lookup = {k: (v[0], v[2]) for k, v in active_entries.items()}
+    for card_id, state in sorted(active_cards.items()):
+        try:
+            rechecked = card_record(state["raw"], final_lookup)
+        except FAILURES:
+            conflicts.append({
+                "kind": "card",
+                "id": card_id,
+                "reason": "unbumped_card_dependency",
+                "batch": state["batch"],
+                "previous_version": state["record"]["version"],
+                "incoming_version": state["record"]["version"],
+                "previous_digest": state["record"]["card_digest"],
+                "incoming_digest": None,
+            })
+            continue
+        if rechecked["card_digest"] != state["record"]["card_digest"]:
+            conflicts.append({
+                "kind": "card",
+                "id": card_id,
+                "reason": "unbumped_card_dependency",
+                "batch": state["batch"],
+                "previous_version": state["record"]["version"],
+                "incoming_version": state["record"]["version"],
+                "previous_digest": state["record"]["card_digest"],
+                "incoming_digest": rechecked["card_digest"],
+            })
+
+    if conflicts:
+        raise BatchConflict(conflicts, {
+            "batches": len(manifests),
+            "sources": len(active_entries),
+            "cards": len(active_cards),
+            "duplicates": duplicates,
+            "upgraded": upgraded,
+            "conflicts": conflicts,
+        })
+
+    check(sum(s["raw_bytes"] for s in active_sources.values()) <= 4 * LIMIT, "limit_exceeded")
+    check(1 <= len(active_sources) <= 200 and 1 <= len(active_cards) <= 100, "limit_exceeded")
+    result = {
+        "version": 2,
+        "as_of": merged_day.isoformat(),
+        "valid_until": expiry,
+        "documents": [],
+        "tables": [],
+        "cards": [],
+        "sources": [],
+    }
+    cells, size = 240_000, LIMIT
+    for _, (group, item, source_fields, used_cells) in sorted(active_entries.items()):
+        cells -= used_cells
+        size -= len(canonical([item, source_fields]))
+        check(cells >= 0 and size >= 0 and len(result[group]) < 100, "limit_exceeded")
+        result[group].append(item)
+        result["sources"].append(source_fields)
     for group in ("documents", "tables"):
         result[group].sort(key=lambda x: x["id"])
     result["sources"].sort(key=lambda x: x["entry_id"])
-    ids = set()
-    for card in data["cards"]:
-        record = card_record(card, entries)
-        checked_cutoff(record["as_of_ns"])
-        require(record["research_id"] not in ids)
-        ids.add(record["research_id"])
-        result["cards"].append(record)
+    for _, state in sorted(active_cards.items()):
+        result["cards"].append(state["record"])
     result["cards"].sort(key=lambda x: x["research_id"])
     check(len(canonical(result)) + 64 <= LIMIT, "limit_exceeded")
+
+    selected = {s["scope"]: s["selection"] for s in active_sources.values()}
+    derived = None
+    if typed_output:
+        derived = [entry for s in active_sources.values() for entry in (s["derived"] or ())]
+        derived.sort(key=lambda x: x["source"]["entry_id"])
+    card_lineage = {card_id: list(state["lineage"]) for card_id, state in active_cards.items()}
+    readiness = evaluate_card_readiness(result, policy, stale_reason=stale_reason)
+    diagnostics = {
+        "batches": len(manifests),
+        "sources": len(result["sources"]),
+        "duplicates": duplicates,
+        "upgraded": upgraded,
+        "conflicts": [],
+        "card_lineage": card_lineage,
+        "missing_study_scope": readiness["missing_study_scope"],
+        "readiness": readiness,
+    }
+    return result, derived, selected, diagnostics
+
+
+def compile_sources(path, policy, *, typed_output=False, cache=None):
+    result, derived, selected, _ = compile_batches(
+        path, policy, typed_output=typed_output, cache=cache,
+    )
     return result, derived, selected
 
 
@@ -1047,17 +1466,68 @@ def catalog(destination, *, repair=False):
         raise Problem("catalog_unavailable") from None
 
 
-def check_revisions(index, library, *, allow_older=False):
+def check_revisions(index, library, *, allow_older=False, card_lineage=None):
+    conflicts = []
     for card in library["cards"]:
-        revisions = index["cards"].setdefault(card["research_id"], {})
+        card_id = card["research_id"]
+        revisions = index["cards"].setdefault(card_id, {})
+        for hist in (card_lineage or {}).get(card_id, ())[:-1]:
+            hist_ver = str(hist["version"])
+            if hist_ver in revisions:
+                if revisions[hist_ver] != hist["card_digest"]:
+                    conflicts.append({
+                        "kind": "card",
+                        "id": card_id,
+                        "reason": "digest_mismatch",
+                        "batch": None,
+                        "previous_version": hist["version"],
+                        "incoming_version": hist["version"],
+                        "previous_digest": revisions[hist_ver],
+                        "incoming_digest": hist["card_digest"],
+                    })
+            else:
+                revisions[hist_ver] = hist["card_digest"]
         version = str(card["version"])
         latest = max(map(int, revisions), default=0)
         if version in revisions:
-            check(revisions[version] == card["card_digest"], "revision_conflict")
-            check(allow_older or card["version"] == latest, "revision_conflict")
+            if revisions[version] != card["card_digest"]:
+                conflicts.append({
+                    "kind": "card",
+                    "id": card_id,
+                    "reason": "digest_mismatch",
+                    "batch": None,
+                    "previous_version": card["version"],
+                    "incoming_version": card["version"],
+                    "previous_digest": revisions[version],
+                    "incoming_digest": card["card_digest"],
+                })
+            elif not (allow_older or card["version"] == latest):
+                conflicts.append({
+                    "kind": "card",
+                    "id": card_id,
+                    "reason": "version_downgrade",
+                    "batch": None,
+                    "previous_version": latest,
+                    "incoming_version": card["version"],
+                    "previous_digest": revisions[str(latest)],
+                    "incoming_digest": card["card_digest"],
+                })
         else:
-            check(card["version"] > latest, "revision_conflict")
-            revisions[version] = card["card_digest"]
+            if card["version"] <= latest:
+                conflicts.append({
+                    "kind": "card",
+                    "id": card_id,
+                    "reason": "version_downgrade",
+                    "batch": None,
+                    "previous_version": latest,
+                    "incoming_version": card["version"],
+                    "previous_digest": revisions[str(latest)] if latest else None,
+                    "incoming_digest": card["card_digest"],
+                })
+            else:
+                revisions[version] = card["card_digest"]
+    if conflicts:
+        raise BatchConflict(conflicts)
 
 
 def restore_copy(destination, target, policy, index):
@@ -1303,12 +1773,32 @@ def record_failure(destination, signal, reason, directory, policy_file, policy):
             enable(destination, index, active, directory)
 
 
-def manage(destination, policy_file, *, manifest=None, action, target=None):
+def raw_manifest_inputs(manifest, manifests):
+    require((manifest is None) != (manifests is None))
+    raw = ([manifest] if isinstance(manifest, Path) else list(manifest)
+           if manifest is not None else list(manifests))
+    require(raw and all(isinstance(p, Path) and p.is_absolute() and not p.is_symlink() for p in raw))
+    return raw, manifests is not None or not isinstance(manifest, Path)
+
+
+def batch_root_for(target):
+    try:
+        if stat.S_ISDIR(target.lstat().st_mode):
+            return target
+    except OSError:
+        pass
+    return target.parent
+
+
+def manage(destination, policy_file, *, manifest=None, manifests=None, action, target=None):
     private_dir(destination.parent)
     require(not destination.is_symlink())
     require(policy_file.parent != destination.parent)
-    if manifest is not None:
-        require(manifest.parent not in (destination.parent, policy_file.parent))
+    raw_batches, multi_batch = (None, False)
+    if manifest is not None or manifests is not None:
+        raw_batches, multi_batch = raw_manifest_inputs(manifest, manifests)
+        require(all(batch_root_for(p) not in (destination.parent, policy_file.parent)
+                    for p in raw_batches))
     mutate = action in ("publish", "rollback")
     with directory_lock(destination.parent, shared=not mutate) as directory:
         if mutate:
@@ -1319,7 +1809,7 @@ def manage(destination, policy_file, *, manifest=None, action, target=None):
             policy = authorize(policy_file)
             if mutate:
                 recover_pending(destination)
-            if signal in CLOSED and action not in ("publish", "dry_run"):
+            if signal in CLOSED and action not in ("publish", "dry_run", "inspect"):
                 raise Problem("access_denied" if signal == "revoked" else signal)
             index = catalog(destination, repair=mutate)
             check(set(index["scopes"]) <= policy[1].keys(), "access_denied")
@@ -1329,26 +1819,55 @@ def manage(destination, policy_file, *, manifest=None, action, target=None):
                 check_binding(destination, index, old)
                 confirm_policy(policy_file, policy)
                 return summary(signal or "verified", old)
+            diagnostics = None
             if action == "rollback":
                 library = restore_copy(destination, target, policy, index)
                 index.pop("selected", None)
             else:
+                require(raw_batches is not None)
+                batch_manifests = [resolve_batch_manifest(p) for p in raw_batches]
+                require(all(m.parent not in (destination.parent, policy_file.parent)
+                            for m in batch_manifests))
                 cache = (index.get("selected", {}), old) if old is not None else None
-                library, _, index["selected"] = compile_sources(manifest, policy, cache=cache)
+                if not multi_batch and action != "inspect":
+                    library, _, index["selected"] = compile_sources(
+                        batch_manifests[0], policy, cache=cache,
+                    )
+                else:
+                    stale = signal if action == "inspect" and signal in STALE else None
+                    library, _, index["selected"], diagnostics = compile_batches(
+                        batch_manifests, policy, cache=cache, stale_reason=stale,
+                    )
                 target = key_for(library)
-            check_revisions(index, library,
-                            allow_older=action == "rollback" or target == index["current"])
+            check_revisions(
+                index, library,
+                allow_older=action == "rollback" or target == index["current"],
+                card_lineage=diagnostics["card_lineage"] if diagnostics is not None else None,
+            )
             confirm_policy(policy_file, policy)
-            if action == "dry_run":
+            if action in ("dry_run", "inspect"):
                 previous = {}
                 if old is not None:
                     previous = {s["entry_id"]: s["digest"] for s in old["sources"]}
                 current = {s["entry_id"]: s["digest"] for s in library["sources"]}
-                return {**summary("checked", library),
-                        "added": len(current.keys() - previous.keys()),
-                        "removed": len(previous.keys() - current.keys()),
-                        "changed": sum(previous[k] != current[k] for k in current.keys() & previous.keys()),
-                        "known_version": target in index["versions"]}
+                base = {
+                    **summary("inspected" if action == "inspect" else "checked", library),
+                    "added": len(current.keys() - previous.keys()),
+                    "removed": len(previous.keys() - current.keys()),
+                    "changed": sum(previous[k] != current[k] for k in current.keys() & previous.keys()),
+                    "known_version": target in index["versions"],
+                }
+                if action == "inspect" or multi_batch:
+                    base.update(
+                        batches=diagnostics["batches"],
+                        sources=diagnostics["sources"],
+                        duplicates=diagnostics["duplicates"],
+                        upgraded=diagnostics["upgraded"],
+                        conflicts=diagnostics["conflicts"],
+                        missing_study_scope=diagnostics["missing_study_scope"],
+                        readiness=diagnostics["readiness"],
+                    )
+                return base
             check(action == "rollback" or target not in index["versions"]
                   or target == index["current"], "use_rollback")
             return commit(destination, library, index, policy_file, policy, directory)
@@ -1366,10 +1885,42 @@ def manage(destination, policy_file, *, manifest=None, action, target=None):
             raise
 
 
-def export_typed(manifest, destination, policy_file):
-    require(len({manifest.parent, destination.parent, policy_file.parent}) == 3)
+def inspect_batches(manifests, policy_file, *, destination=None):
+    raw_batches, _ = raw_manifest_inputs(None, (
+        [manifests] if isinstance(manifests, Path) else list(manifests)
+    ))
+    if destination is not None:
+        return manage(destination, policy_file, manifests=raw_batches, action="inspect")
+    require(all(batch_root_for(p) != policy_file.parent for p in raw_batches))
     policy = authorize(policy_file)
-    data, tables, _ = compile_sources(manifest, policy, typed_output=True)
+    batch_manifests = [resolve_batch_manifest(p) for p in raw_batches]
+    require(all(m.parent != policy_file.parent for m in batch_manifests))
+    library, _, _, diagnostics = compile_batches(batch_manifests, policy)
+    confirm_policy(policy_file, policy)
+    return {
+        **summary("inspected", library),
+        "batches": diagnostics["batches"],
+        "sources": diagnostics["sources"],
+        "duplicates": diagnostics["duplicates"],
+        "upgraded": diagnostics["upgraded"],
+        "conflicts": diagnostics["conflicts"],
+        "missing_study_scope": diagnostics["missing_study_scope"],
+        "readiness": diagnostics["readiness"],
+    }
+
+
+def export_typed(manifest, destination, policy_file):
+    raw_batches, multi_batch = raw_manifest_inputs(manifest, None)
+    require(destination.parent != policy_file.parent)
+    require(all(batch_root_for(p) not in (destination.parent, policy_file.parent)
+                for p in raw_batches))
+    policy = authorize(policy_file)
+    batch_manifests = [resolve_batch_manifest(p) for p in raw_batches]
+    require(all(m.parent not in (destination.parent, policy_file.parent) for m in batch_manifests))
+    if not multi_batch:
+        data, tables, _ = compile_sources(batch_manifests[0], policy, typed_output=True)
+    else:
+        data, tables, _, _ = compile_batches(batch_manifests, policy, typed_output=True)
     require(tables)
     body = canonical({"schema": "library-values.v1", "valid_until": policy[0],
                       "library": key_for(data), "tables": tables})
@@ -1388,6 +1939,19 @@ def export_typed(manifest, destination, policy_file):
     return {"state": "exported", "tables": len(tables)}
 
 
+def is_batch_target(target):
+    require(isinstance(target, Path) and target.is_absolute() and not target.is_symlink())
+    if not target.exists():
+        return False
+    info = target.lstat()
+    if stat.S_ISDIR(info.st_mode):
+        return True
+    if any(fn(target).exists() for fn in (history, permit, marker)):
+        return False
+    payload = decode(read(target))
+    return isinstance(payload, dict) and payload.get("schema") == "library-sources.v2"
+
+
 class PrivateParser(argparse.ArgumentParser):
     def error(self, message):
         raise Problem("invalid_arguments")
@@ -1396,28 +1960,50 @@ class PrivateParser(argparse.ArgumentParser):
 def run(argv):
     parser = PrivateParser(description=__doc__, prog="research-library", allow_abbrev=False)
     choices = parser.add_mutually_exclusive_group()
-    for action in ("dry-run", "publish", "verify", "revoke", "typed"):
+    for action in ("dry-run", "publish", "verify", "revoke", "typed", "inspect-batches"):
         choices.add_argument("--" + action, action="store_true")
     choices.add_argument("--rollback", metavar="VERSION")
     choices.add_argument("--verify-archive", metavar="ZIP", type=Path)
+    parser.add_argument("--merge-batch", action="append", default=[], type=Path, metavar="BATCH")
     parser.add_argument("--policy", type=Path)
     parser.add_argument("--sha256-file", type=Path)
     parser.add_argument("paths", nargs="*", type=Path, metavar="PATH")
-    args = parser.parse_args(argv)
+    args = parser.parse_intermixed_args(argv)
     if args.verify_archive:
-        require(args.sha256_file and not args.paths and not args.policy)
+        require(args.sha256_file and not args.paths and not args.policy and not args.merge_batch)
         return verify_archive(args.verify_archive, read(args.sha256_file, 128).decode().strip())
     require(not args.sha256_file)
     if args.revoke:
+        require(not args.merge_batch)
         destination, = args.paths
         require(not args.policy)
         with directory_lock(destination.parent) as directory:
             return revoke(destination, directory)
     if args.verify or args.rollback is not None:
+        require(not args.merge_batch)
         destination, = args.paths
         require(args.policy)
         return manage(destination, args.policy, action="verify" if args.verify else "rollback",
                       target=args.rollback)
+    if args.inspect_batches:
+        require(args.policy)
+        destination = None
+        positional = list(args.paths)
+        if positional and not is_batch_target(positional[-1]):
+            destination = positional.pop()
+        batches = [*positional, *args.merge_batch]
+        require(batches)
+        return inspect_batches(batches, args.policy, destination=destination)
+    if args.merge_batch or len(args.paths) > 2:
+        require(args.policy and (args.publish or args.dry_run or args.typed))
+        require(len(args.paths) >= 1)
+        destination = args.paths[-1]
+        batches = [*args.paths[:-1], *args.merge_batch]
+        require(batches)
+        if args.typed:
+            return export_typed(batches, destination, args.policy)
+        return manage(destination, args.policy, manifests=batches,
+                      action="publish" if args.publish else "dry_run")
     manifest, destination = args.paths
     if args.typed:
         require(args.policy)
@@ -1438,5 +2024,11 @@ if __name__ == "__main__":
         if result["state"] == "published_pending_recovery":
             sys.exit(2)
     except FAILURES as err:
-        print(json.dumps({"state": "blocked", "reason": reason_for(err)}), file=sys.stderr)
+        payload = {"state": "blocked", "reason": reason_for(err)}
+        if isinstance(err, BatchConflict):
+            payload["conflicts"] = [
+                {k: v for k, v in item.items() if not k.endswith("_digest")}
+                for item in err.conflicts
+            ]
+        print(json.dumps(payload), file=sys.stderr)
         sys.exit(1)

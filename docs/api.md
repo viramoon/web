@@ -138,9 +138,9 @@ finance 返回 `state: unavailable` 和原因时，旧作业、尚无成功结�
 
 版本 2 保留相同的文档、表格与容量约束。文档链接要求显式标签，表格链接要求数字 gid。新增 `sources` 按 `entry_id` 指向文档或阅读区，带修订、摘要、UTC 纳秒截止、角色、列规则和 `locator`。正文定位为 `sections:起序-止序`，表格为 `A1区域@表头行号`。`cards` 按 `research_id`、`version` 和 `card_digest` 绑定假设、出处和历史复核状态。研究计划须另走受限预览与确认流程。`valid_until` 到期即拒绝。若刷新失败但旧副本仍获准，响应可能含 `stale_reason`，应显示旧版本和原因。受管 v2 同时核对 `DEST.readable`、完整快照、当前索引和归档。撤权、凭据缺失、不可识别状态、发布独占锁、待恢复事务、位置权限或摘要错误统一为 503 `library_unavailable`。
 
-[版本化来源规范](library.md)提供独立工具、合成样例、回滚和撤权步骤。v1 的兼容导入保留如下。
+[版本化来源规范](library.md)提供独立工具、多批次合并发布（`--merge-batch`）、批次就绪诊断（`--inspect-batches`）、合成样例、回滚和撤权步骤。v1 的兼容导入保留如下。
 
-可选的 `LibraryCard.study_scope` 按[受控映射](studies.md#为真实数据确认映射)绑定匿名来源、标的、可见性、窗口、比较基准和日期切分。费用另由卡片的 `cost_bps` 绑定。带映射的卡在 HTTP 响应中另有 `study_ready`，标记当前发布的资料与原表派生条件是否满足真实声明的前置要求。缺省或为假时禁用真实请求，独立计算授权仍由 Finance 复核。未绑定的文字说明继续只读。
+可选的 `LibraryCard.study_scope` 按[受控映射](studies.md#为真实数据确认映射)绑定匿名来源、标的、可见性、窗口、比较基准和日期切分。费用另由卡片的 `cost_bps` 绑定。带映射的卡在 HTTP 响应中另有 `study_ready`，标记当前发布的资料与原表派生条件是否满足真实声明的前置要求；未声明 `study_scope` 的卡在响应中不附带 `study_ready`（离线 `--inspect-batches` 会显式诊断缺失原因与阻塞条件，且磁盘文件不得自行声明 `study_ready`）。缺省或为假时禁用真实请求，独立计算授权仍由 Finance 复核。未绑定的文字说明继续只读。
 
 使用[离线导入说明](../RUNBOOK.md#私有研究资料库)生成快照。文件总量上限为 6 MiB，单表最多 48 列、20,000 条记录，全库最多 240,000 个数据单元格。入口不连接外部文档服务，不接收文件名、网址或凭据。
 
@@ -436,7 +436,9 @@ WS 与 SSE 共享 16 条并发连接及每分钟 120 次建立请求的限额。
 - `state` 为 `unmanaged` 表示未接管生产服务，`unconfigured` 表示还没有快照，`invalid` 表示路径、权限、时间或内容校验失败。以上状态不返回明细。
 - `current` 表示在 120 秒内更新过，`stale` 保留上次的 `observed_at` 和 `detail` 供排查。状态过期时不能把上次的 running 当作在线。
 - `detail.services` 逐项给出网关、终端、Drive、名录、雷达、IBKR、Theta、期权、宏观、归档和研究服务的运行状态。`detail.symbols` 为名录数量，`detail.storage` 给出缓存预算、用量和所在卷的可用与总容量，单位 MiB。
-- `detail.coverage` 以产品汇总首尾日期、完成、待处理、缺口、受限和已归档数量。各产品的工作单元可能不同，不能相加推算全市场覆盖率。缺少产品记录表示尚无可读统计。每个产品和组件只能出现一次。
+- `detail.coverage` 以产品（公开规范值 `ibkr`、`theta`、`flow`、`macro`，兼容读取本地快照中的 `ib`、`options`、`tape`、`events` 别名并归一去重）汇总首尾日期、完成、待处理、缺口、受限和已归档数量。各产品的工作单元可能不同，不能相加推算全市场覆盖率。缺少产品记录表示尚无可读统计。每个产品和组件只能出现一次。
+- 在兼容既有 v1 `status.json`（缺省时不序列化扩展键）并保持 `deny_unknown_fields` 拒绝任意未知字段的前提下，`detail.coverage` 每项可选携带已校验水位与积压摘要：`latest_data_at`（最新观测数据时刻）、`verified_archive_at`（已核验 `history-drive` 双副本归档水位）、`research_snapshot_at`（已核验 Drive 研究快照发布水位）、`next_retry_at`（下次调度重试时刻）、`backlog_by_cause`（最多 32 项受控小写原因 slug 至 `< 2^53` 精确整数计数的映射）及 `sample_gap_symbols`（最多 32 个互不重复的大写标的或期权根代号，严格拒绝文件系统路径、`..`、IBKR `DU`/`U` 账户号与凭据样式字符串）。
+- `detail.research_dispatcher` 为可选的研究调度与孤儿回收摘要，含 `status`（复用服务状态闭集）、`active_colab_sessions`、`max_colab_sessions`（校验 `active <= max <= 1024`）、可选 `last_orphan_reap_at`、`reaped_orphans`（`< 2^53`）与 `online_research_nodes`（`<= 1024`）。任一字段越界、时间异常或含未声明键均按 `invalid` 拒绝且不返回明细。
 
 生产模式下，七个雷达读接口使用同一专用本机套接字（`radar.sock`）及独立熔断器。套接字断开时显示不可用，不回退到回放行情。原有的只读账户组合、成交与 Paper 委托核验（`accounts/activity`）、回测和就绪探测继续使用原回环 Finance 连接。接线说明见[部署配置](../config/README.md)。
 

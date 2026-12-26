@@ -10,7 +10,13 @@ use axum::{
 };
 use chrono::{DateTime, NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
-use std::{collections::HashSet, fs, io::ErrorKind, os::unix::fs::MetadataExt, path::Path};
+use std::{
+    collections::{BTreeMap, HashSet},
+    fs,
+    io::ErrorKind,
+    os::unix::fs::MetadataExt,
+    path::Path,
+};
 use utoipa::ToSchema;
 
 #[derive(Debug, Serialize, ToSchema, PartialEq)]
@@ -62,9 +68,13 @@ struct ProductionService {
 #[derive(Clone, Copy, Deserialize, Serialize, ToSchema, PartialEq, Eq, Hash)]
 #[serde(rename_all = "snake_case")]
 enum ProductionProduct {
+    #[serde(alias = "ib")]
     Ibkr,
+    #[serde(alias = "options")]
     Theta,
+    #[serde(alias = "tape")]
     Flow,
+    #[serde(alias = "events")]
     Macro,
 }
 
@@ -79,6 +89,18 @@ struct ProductionCoverage {
     gaps: u64,
     blocked: u64,
     archived: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    latest_data_at: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    verified_archive_at: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    research_snapshot_at: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    next_retry_at: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    backlog_by_cause: Option<BTreeMap<String, u64>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    sample_gap_symbols: Option<Vec<String>>,
 }
 
 #[derive(Deserialize, Serialize, ToSchema)]
@@ -92,19 +114,67 @@ struct ProductionStorage {
 
 #[derive(Deserialize, Serialize, ToSchema)]
 #[serde(deny_unknown_fields)]
+struct ProductionResearchDispatcher {
+    status: ProductionServiceState,
+    active_colab_sessions: u32,
+    max_colab_sessions: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    last_orphan_reap_at: Option<DateTime<Utc>>,
+    reaped_orphans: u64,
+    online_research_nodes: u32,
+}
+
+#[derive(Deserialize, Serialize, ToSchema)]
+#[serde(deny_unknown_fields)]
 struct ProductionDetail {
     services: Vec<ProductionService>,
     coverage: Vec<ProductionCoverage>,
     symbols: u32,
     storage: ProductionStorage,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    research_dispatcher: Option<ProductionResearchDispatcher>,
+}
+
+fn valid_cause_slug(key: &str) -> bool {
+    (1..=48).contains(&key.len())
+        && key.as_bytes()[0].is_ascii_lowercase()
+        && !key.ends_with(['_', '-'])
+        && !key.contains("__")
+        && !key.contains("--")
+        && key
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-'))
+        && !matches!(
+            key,
+            "password" | "api_key" | "api_token" | "access_token" | "client_secret"
+        )
+}
+
+fn valid_gap_symbol(symbol: &str) -> bool {
+    (1..=24).contains(&symbol.len())
+        && symbol.as_bytes()[0].is_ascii_uppercase()
+        && !symbol.ends_with(['.', '-'])
+        && !symbol.contains("..")
+        && symbol
+            .bytes()
+            .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || matches!(c, b'.' | b'-'))
+        && !symbol
+            .strip_prefix("DU")
+            .or_else(|| symbol.strip_prefix('U'))
+            .is_some_and(|v| !v.is_empty() && v.bytes().all(|c| c.is_ascii_digit()))
 }
 
 impl ProductionDetail {
-    fn valid(&self) -> bool {
+    fn valid(&self, now: DateTime<Utc>) -> bool {
         let mut services = HashSet::new();
         let mut products = HashSet::new();
         let storage = &self.storage;
         let exact = |v: u64| v < (1 << 53);
+        let min_epoch = DateTime::<Utc>::from_timestamp(946_684_800, 0).unwrap();
+        let latest_allowed = now + chrono::Duration::seconds(5);
+        let max_retry = now + chrono::Duration::days(366);
+        let valid_observed =
+            |ts: Option<DateTime<Utc>>| ts.is_none_or(|t| t >= min_epoch && t <= latest_allowed);
         !self.services.is_empty()
             && self.services.iter().all(|s| services.insert(s.component))
             && self.coverage.iter().all(|c| {
@@ -114,11 +184,36 @@ impl ProductionDetail {
                     && [c.completed, c.pending, c.gaps, c.blocked, c.archived]
                         .into_iter()
                         .all(exact)
+                    && valid_observed(c.latest_data_at)
+                    && valid_observed(c.verified_archive_at)
+                    && valid_observed(c.research_snapshot_at)
+                    && c.next_retry_at
+                        .is_none_or(|t| t >= min_epoch && t <= max_retry)
+                    && c.backlog_by_cause.as_ref().is_none_or(|causes| {
+                        causes.len() <= 32
+                            && causes
+                                .iter()
+                                .all(|(slug, count)| valid_cause_slug(slug) && exact(*count))
+                    })
+                    && c.sample_gap_symbols.as_ref().is_none_or(|symbols| {
+                        let mut seen = HashSet::new();
+                        symbols.len() <= 32
+                            && symbols
+                                .iter()
+                                .all(|s| valid_gap_symbol(s) && seen.insert(s.as_str()))
+                    })
             })
             && storage.free_mib <= storage.total_mib
             && [storage.budget_mib, storage.used_mib, storage.total_mib]
                 .into_iter()
                 .all(exact)
+            && self.research_dispatcher.as_ref().is_none_or(|d| {
+                d.active_colab_sessions <= d.max_colab_sessions
+                    && d.max_colab_sessions <= 1024
+                    && d.online_research_nodes <= 1024
+                    && exact(d.reaped_orphans)
+                    && valid_observed(d.last_orphan_reap_at)
+            })
     }
 }
 
@@ -168,7 +263,7 @@ impl ProductionStatus {
         let Some((detail, time)) = read_snapshot::<ProductionDetail>(&file, 16 * 1024) else {
             return Self::empty(Invalid);
         };
-        if !detail.valid() || time > now + chrono::Duration::seconds(5) {
+        if !detail.valid(now) || time > now + chrono::Duration::seconds(5) {
             return Self::empty(Invalid);
         }
         Self {
@@ -286,5 +381,202 @@ mod tests {
             local.finance.radar_socket.as_deref(),
             Some(Path::new("/private/radar.sock"))
         );
+    }
+
+    #[test]
+    fn v1_snapshot_parses_identically_and_omits_unset_v2_fields() {
+        use ProductionState::*;
+        assert_eq!(ProductionStatus::read(None, Utc::now()).state, Unmanaged);
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path();
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).unwrap();
+        let status = dir.join("status.json");
+        assert_eq!(
+            ProductionStatus::read(Some(dir), Utc::now()).state,
+            Unconfigured
+        );
+        let v1 = json!({
+            "services":[{"component":"gateway","state":"running"},{"component":"archive","state":"running"}],
+            "symbols":12,
+            "storage":{"budget_mib":2048,"used_mib":512,"free_mib":4096,"total_mib":8192},
+            "coverage":[
+                {"product":"ibkr","first_day":"2024-01-02","last_day":"2024-04-03",
+                 "completed":60,"pending":1,"gaps":0,"blocked":0,"archived":59}
+            ]
+        });
+        fs::write(&status, v1.to_string()).unwrap();
+        let now = Utc::now();
+        let current = serde_json::to_value(ProductionStatus::read(Some(dir), now)).unwrap();
+        assert_eq!(current["state"], "current");
+        assert!(current["detail"].get("research_dispatcher").is_none());
+        let cov = current["detail"]["coverage"][0].as_object().unwrap();
+        for optional_key in [
+            "latest_data_at",
+            "verified_archive_at",
+            "research_snapshot_at",
+            "next_retry_at",
+            "backlog_by_cause",
+            "sample_gap_symbols",
+        ] {
+            assert!(!cov.contains_key(optional_key));
+        }
+        let stale = serde_json::to_value(ProductionStatus::read(
+            Some(dir),
+            now + chrono::Duration::seconds(121),
+        ))
+        .unwrap();
+        assert_eq!(stale["state"], "stale");
+        assert_eq!(stale["detail"], current["detail"]);
+    }
+
+    #[test]
+    fn extended_v2_watermarks_retry_backlog_and_dispatcher_enforce_closed_tokens() {
+        use ProductionState::*;
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path();
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).unwrap();
+        let status = dir.join("status.json");
+        let now = Utc::now();
+        let past = (now - chrono::Duration::minutes(5)).to_rfc3339();
+        let archive_ts = (now - chrono::Duration::minutes(10)).to_rfc3339();
+        let snap_ts = (now - chrono::Duration::minutes(15)).to_rfc3339();
+        let retry_ts = (now + chrono::Duration::minutes(3)).to_rfc3339();
+        let reap_ts = (now - chrono::Duration::minutes(2)).to_rfc3339();
+
+        let v2 = json!({
+            "services":[
+                {"component":"gateway","state":"running"},
+                {"component":"research","state":"running"}
+            ],
+            "symbols":42,
+            "storage":{"budget_mib":4096,"used_mib":1024,"free_mib":8192,"total_mib":16384},
+            "coverage":[
+                {
+                    "product":"ib",
+                    "first_day":"2024-01-02",
+                    "last_day":"2024-04-03",
+                    "completed":60,
+                    "pending":3,
+                    "gaps":2,
+                    "blocked":0,
+                    "archived":57,
+                    "latest_data_at":past,
+                    "verified_archive_at":archive_ts,
+                    "research_snapshot_at":snap_ts,
+                    "next_retry_at":retry_ts,
+                    "backlog_by_cause":{"rate_limit":2,"settled_sparse":1},
+                    "sample_gap_symbols":["SPY","BRK.B","VX-20260415"]
+                },
+                {
+                    "product":"options",
+                    "first_day":"2024-01-02",
+                    "last_day":"2024-04-03",
+                    "completed":50,
+                    "pending":1,
+                    "gaps":0,
+                    "blocked":0,
+                    "archived":49,
+                    "latest_data_at":past
+                },
+                {
+                    "product":"tape",
+                    "first_day":null,
+                    "last_day":null,
+                    "completed":0,
+                    "pending":0,
+                    "gaps":0,
+                    "blocked":0,
+                    "archived":0
+                },
+                {
+                    "product":"events",
+                    "first_day":"2024-01-02",
+                    "last_day":"2024-04-01",
+                    "completed":12,
+                    "pending":0,
+                    "gaps":0,
+                    "blocked":0,
+                    "archived":12,
+                    "verified_archive_at":archive_ts,
+                    "research_snapshot_at":snap_ts
+                }
+            ],
+            "research_dispatcher":{
+                "status":"running",
+                "active_colab_sessions":2,
+                "max_colab_sessions":4,
+                "last_orphan_reap_at":reap_ts,
+                "reaped_orphans":3,
+                "online_research_nodes":1
+            }
+        });
+        fs::write(&status, v2.to_string()).unwrap();
+        let parsed = ProductionStatus::read(Some(dir), Utc::now());
+        assert_eq!(parsed.state, Current);
+        let wire = serde_json::to_value(&parsed).unwrap();
+        assert_eq!(wire["detail"]["coverage"][0]["product"], "ibkr");
+        assert_eq!(wire["detail"]["coverage"][1]["product"], "theta");
+        assert_eq!(wire["detail"]["coverage"][2]["product"], "flow");
+        assert_eq!(wire["detail"]["coverage"][3]["product"], "macro");
+        assert_eq!(
+            wire["detail"]["coverage"][0]["backlog_by_cause"]["rate_limit"],
+            2
+        );
+        assert_eq!(
+            wire["detail"]["research_dispatcher"]["active_colab_sessions"],
+            2
+        );
+        assert_eq!(
+            ProductionStatus::read(Some(dir), Utc::now() + chrono::Duration::seconds(125)).state,
+            Stale
+        );
+
+        let future_obs = (Utc::now() + chrono::Duration::seconds(60)).to_rfc3339();
+        let far_retry = (Utc::now() + chrono::Duration::days(400)).to_rfc3339();
+        for (pointer, bad_value) in [
+            ("/coverage/1/product", json!("ibkr")),
+            ("/coverage/0/extra_key", json!(1)),
+            ("/research_dispatcher/extra_key", json!(true)),
+            ("/coverage/0/backlog_by_cause", json!({"/var/lib/db": 1})),
+            ("/coverage/0/backlog_by_cause", json!({"RateLimit": 1})),
+            ("/coverage/0/backlog_by_cause", json!({"api_token": 1})),
+            (
+                "/coverage/0/backlog_by_cause",
+                json!({"rate_limit": 1u64 << 53}),
+            ),
+            ("/coverage/0/sample_gap_symbols", json!(["/etc/shadow"])),
+            ("/coverage/0/sample_gap_symbols", json!(["../private"])),
+            ("/coverage/0/sample_gap_symbols", json!(["DU1234567"])),
+            ("/coverage/0/sample_gap_symbols", json!(["U7654321"])),
+            ("/coverage/0/sample_gap_symbols", json!(["Bearer_secret"])),
+            ("/coverage/0/sample_gap_symbols", json!(["SPY", "SPY"])),
+            ("/coverage/0/latest_data_at", json!(future_obs)),
+            ("/coverage/0/verified_archive_at", json!(future_obs)),
+            ("/coverage/0/research_snapshot_at", json!(future_obs)),
+            ("/coverage/0/next_retry_at", json!(far_retry)),
+            ("/research_dispatcher/active_colab_sessions", json!(5)),
+            (
+                "/research_dispatcher/last_orphan_reap_at",
+                json!(future_obs),
+            ),
+            ("/research_dispatcher/reaped_orphans", json!(1u64 << 53)),
+        ] {
+            let mut invalid = v2.clone();
+            if let Some(slot) = invalid.pointer_mut(pointer) {
+                *slot = bad_value;
+            } else {
+                let (parent_ptr, key) = pointer.rsplit_once('/').unwrap();
+                invalid
+                    .pointer_mut(parent_ptr)
+                    .unwrap()
+                    .as_object_mut()
+                    .unwrap()
+                    .insert(key.into(), bad_value);
+            }
+            fs::write(&status, invalid.to_string()).unwrap();
+            let rejected = ProductionStatus::read(Some(dir), Utc::now());
+            assert_eq!(rejected.state, Invalid, "failed to reject {pointer}");
+            assert!(rejected.detail.is_none());
+        }
     }
 }
