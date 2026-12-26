@@ -1,6 +1,7 @@
 {
   "version": 1,
   "max_blob_bytes": 262144,
+  "max_contract_blob_bytes": 1048576,
   "blocked_path_components": [
     "artifacts",
     "audit",

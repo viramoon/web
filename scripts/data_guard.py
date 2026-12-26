@@ -123,6 +123,10 @@ ALLOWED_FILE_TYPES = (
     (".github/workflows/", ("*.yml", "*.yaml"), False),
     (".github/issue_template/", ("*.md", "*.yml", "*.yaml"), False),
 )
+GENERATED_CONTRACT_FILES = frozenset({
+    "openapi/finance.openapi.json",
+    "openapi/web.openapi.json",
+})
 OID = re.compile(rb"(?:[0-9a-f]{40}|[0-9a-f]{64})")
 CONTROL = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]")
 VALUE = re.compile(r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?")
@@ -244,6 +248,7 @@ class Entry:
 @dataclass(frozen=True)
 class Rules:
     max_blob_bytes: int
+    max_contract_blob_bytes: int
     blocked_path_components: set[str]
     blocked_suffixes: tuple[str, ...]
     blocked_magic: tuple[tuple[int, bytes], ...]
@@ -328,10 +333,15 @@ def valid_path(path):
 def load_rules(tree):
     error = "invalid-rules"
     raw = policy_file(tree, RULES, error)
-    if raw.keys() != {"version", *Rules.__annotations__}:
+    allowed_keys = {"version", *Rules.__annotations__}
+    required_keys = allowed_keys - {"max_contract_blob_bytes"}
+    if not required_keys <= raw.keys() <= allowed_keys:
         raise GuardError(error)
     size = raw["max_blob_bytes"]
     if type(size) is not int or not 1 <= size <= 16 * 1024 * 1024:
+        raise GuardError(error)
+    contract_size = raw.get("max_contract_blob_bytes", size)
+    if type(contract_size) is not int or not size <= contract_size <= 16 * 1024 * 1024:
         raise GuardError(error)
 
     def strings(key, valid):
@@ -362,6 +372,7 @@ def load_rules(tree):
         signatures.append((offset, bytes.fromhex(signature)))
     return Rules(
         size,
+        contract_size,
         set(strings("blocked_path_components", lambda value: "/" not in value)),
         strings("blocked_suffixes", suffix),
         tuple(signatures),
@@ -535,6 +546,12 @@ def json_content_reason(text, *, openapi=False):
     return None
 
 
+def is_generated_contract_path(normalized):
+    return normalized in GENERATED_CONTRACT_FILES or (
+        normalized.startswith("crates/finance-client/src/") and normalized.endswith(".rs")
+    )
+
+
 def inspect_blob(path, entry, rules, source, historical_review=None):
     if not valid_path(path):
         return "invalid-path"
@@ -547,7 +564,12 @@ def inspect_blob(path, entry, rules, source, historical_review=None):
         return "blocked-extension"
     if entry.mode not in REGULAR_MODES:
         return "blocked-entry-type"
-    if blob_size(entry) > rules.max_blob_bytes:
+    max_bytes = (
+        rules.max_contract_blob_bytes
+        if is_generated_contract_path(normalized)
+        else rules.max_blob_bytes
+    )
+    if blob_size(entry) > max_bytes:
         return "oversize"
     data = blob(entry)
     if any(data.startswith(magic, offset) for offset, magic in rules.blocked_magic):
@@ -613,7 +635,7 @@ def inspect_tree(tree, before, paths, rules, report, require_sources=False, hist
     # Candidate rule changes are schema-checked without replacing the policy.
     if require_sources or tree.get(RULES) != before.get(RULES):
         load_rules(tree)
-    csv.field_size_limit(rules.max_blob_bytes)
+    csv.field_size_limit(max(rules.max_blob_bytes, rules.max_contract_blob_bytes))
     sources = load_sources(tree, require_sources)
     for path, record in sources.items():
         if not all(tree.get(item, Entry(b"", b"")).mode in REGULAR_MODES

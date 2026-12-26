@@ -621,3 +621,121 @@ sys.exit(data_guard.main())
                 self.assertNotIn(MARKER.encode(), result.stdout + result.stderr)
                 self.assertIn(b"passed" if status == 0 else b"failed (exit 5)",
                               result.stdout + result.stderr)
+
+    def test_contract_blob_limit_applies_only_to_generated_contract_paths(self):
+        model_template = {
+            "type": "object",
+            "required": ["id", "label"],
+            "properties": {
+                "id": {"type": "string"},
+                "label": {"type": "string", "description": "Synthetic schema field."},
+            },
+        }
+        entry_bytes = (
+            len('"SyntheticModel00000":')
+            + len(json.dumps(model_template, separators=(",", ":")))
+            + 1
+        )
+
+        def clean_openapi_bytes(target_bytes, extra_schema=None):
+            extra_bytes = (
+                len('"ExtraModel":') + len(json.dumps(extra_schema, separators=(",", ":"))) + 1
+                if extra_schema is not None
+                else 0
+            )
+            count = max(1, (target_bytes - extra_bytes - 256) // entry_bytes)
+            schemas = {f"SyntheticModel{i:05d}": model_template for i in range(count)}
+            if extra_schema is not None:
+                schemas["ExtraModel"] = extra_schema
+            base_doc = {
+                "openapi": "3.1.0",
+                "info": {"title": "web", "version": "0.1.0"},
+                "paths": {},
+                "components": {"schemas": schemas},
+            }
+            candidate = json.dumps(base_doc, separators=(",", ":"))
+            pad_len = target_bytes - len(candidate) - len(',"x-pad":""')
+            self.assertGreaterEqual(pad_len, 0)
+            base_doc["x-pad"] = "s" * pad_len
+            encoded = json.dumps(base_doc, separators=(",", ":")).encode("utf-8")
+            self.assertEqual(len(encoded), target_bytes)
+            return encoded
+
+        # Ordinary files (and non-snapshot files under openapi/) remain capped at 262,144 bytes.
+        for ordinary, payload in (
+            ("big.txt", b"x" * 262145),
+            ("docs/ordinary.md", b"x" * 262145),
+            ("openapi/other.json", clean_openapi_bytes(262145)),
+        ):
+            with self.subTest(ordinary=ordinary):
+                self.write(ordinary, payload)
+                self.git("add", ordinary)
+                self.assert_rejected(self.guard("staged"), "oversize")
+                self.git("rm", "-f", ordinary)
+
+        # Clean generated contract snapshots and finance-client Rust files at 320,000 bytes pass.
+        clean_spec = clean_openapi_bytes(320000)
+        rust_header = b"pub struct SyntheticGeneratedClientModel {\n    pub id: String,\n}\n"
+        clean_rust = rust_header + b"// " + b"r" * (320000 - len(rust_header) - 4) + b"\n"
+        self.assertEqual(len(clean_rust), 320000)
+        accepted = {
+            "openapi/web.openapi.json": clean_spec,
+            "openapi/finance.openapi.json": clean_spec,
+            "crates/finance-client/src/models/synthetic.rs": clean_rust,
+        }
+        for path, payload in accepted.items():
+            self.write(path, payload)
+        self.git("add", *accepted)
+        self.assertEqual(self.guard("staged").returncode, 0)
+        self.git("commit", "-qm", "Accept clean generated contract blobs within 1 MiB")
+        self.assertEqual(self.guard("range", self.base, "HEAD").returncode, 0)
+
+        # Content guards (examples, credentials) remain active on >256 KiB contract paths.
+        with_example = clean_openapi_bytes(320000, {"type": "string", "example": MARKER})
+        self.write("openapi/web.openapi.json", with_example)
+        self.git("add", "openapi/web.openapi.json")
+        self.assert_rejected(self.guard("staged"), "fixture-source-required")
+        self.write("openapi/web.openapi.json", clean_spec)
+        self.git("add", "openapi/web.openapi.json")
+
+        with_credential = clean_openapi_bytes(320000, {"api_token": MARKER})
+        self.write("openapi/finance.openapi.json", with_credential)
+        self.git("add", "openapi/finance.openapi.json")
+        self.assert_rejected(self.guard("staged"), "credential-material")
+        self.write("openapi/finance.openapi.json", clean_spec)
+        self.git("add", "openapi/finance.openapi.json")
+
+        # Generated contract blobs exceeding 1,048,576 bytes are rejected as oversize.
+        oversize_spec = clean_openapi_bytes(1048577)
+        oversize_rust = rust_header + b"// " + b"r" * (1048577 - len(rust_header) - 4) + b"\n"
+        self.assertEqual(len(oversize_rust), 1048577)
+        for path, payload, restore in (
+            ("openapi/web.openapi.json", oversize_spec, clean_spec),
+            ("openapi/finance.openapi.json", oversize_spec, clean_spec),
+            ("crates/finance-client/src/models/synthetic.rs", oversize_rust, clean_rust),
+        ):
+            with self.subTest(oversize_contract=path):
+                self.write(path, payload)
+                self.git("add", path)
+                self.assert_rejected(self.guard("staged"), "oversize")
+                self.write(path, restore)
+                self.git("add", path)
+
+        # Invalid max_contract_blob_bytes values fail closed; omitting the key defaults to max_blob_bytes.
+        rules_path = ".data-guard/rules.json"
+        base_rules = json.loads((self.repo / rules_path).read_text())
+        for bad_value in (262143, True, "1048576", 16 * 1024 * 1024 + 1):
+            with self.subTest(bad_contract_limit=bad_value):
+                candidate = dict(base_rules, max_contract_blob_bytes=bad_value)
+                self.write(rules_path, json.dumps(candidate))
+                self.git("add", rules_path)
+                self.assert_rejected(self.guard("staged"), "invalid-rules")
+
+        legacy_rules = dict(base_rules)
+        del legacy_rules["max_contract_blob_bytes"]
+        self.write(rules_path, json.dumps(legacy_rules))
+        self.git("add", rules_path)
+        self.git("commit", "-qm", "Restore legacy rules without max_contract_blob_bytes")
+        self.write("openapi/web.openapi.json", clean_openapi_bytes(320001))
+        self.git("add", "openapi/web.openapi.json")
+        self.assert_rejected(self.guard("staged"), "oversize")
