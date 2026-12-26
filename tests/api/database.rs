@@ -247,6 +247,7 @@ async fn postgres_integration_migration_upgrades_existing_schema() {
             20261212001000,
             20261212001100,
             20261213000000,
+            20261226000000,
         ]
     );
     let valid: bool = sqlx::query_scalar(
@@ -330,6 +331,12 @@ async fn postgres_integration_migration_upgrades_existing_schema() {
             .await
             .unwrap();
     assert!(watchlists_table);
+    let subaccount_audit_table: bool =
+        sqlx::query_scalar("SELECT to_regclass('app.subaccount_execution_audit') IS NOT NULL")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert!(subaccount_audit_table);
     pool.close().await;
     pg.stop();
 }

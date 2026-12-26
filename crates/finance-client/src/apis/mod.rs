@@ -114,6 +114,7 @@ impl From<&str> for ContentType {
 }
 
 pub mod accounts_api;
+pub mod accounts_subaccounts_api;
 pub mod backtest_review_api;
 pub mod bars_api;
 pub mod binance_read_api;
@@ -139,7 +140,9 @@ pub mod radar_api;
 pub mod radar_coverage_api;
 pub mod radar_interest_api;
 pub mod radar_options_api;
+pub mod radar_watermarks_api;
 pub mod research_api;
+pub mod research_index_api;
 pub mod research_plans_api;
 
 pub mod configuration;

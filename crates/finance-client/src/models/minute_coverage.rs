@@ -53,6 +53,13 @@ pub struct MinuteCoverage {
     pub strike: Option<Option<String>>,
     #[serde(rename = "symbol")]
     pub symbol: String,
+    #[serde(
+        rename = "watermarks",
+        default,
+        with = "::serde_with::rust::double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub watermarks: Option<Option<Box<models::RadarSourceWatermark>>>,
 }
 
 impl MinuteCoverage {
@@ -75,6 +82,7 @@ impl MinuteCoverage {
             right: None,
             strike: None,
             symbol,
+            watermarks: None,
         }
     }
 }

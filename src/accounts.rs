@@ -68,7 +68,7 @@ impl IntoResponse for ReadError {
     }
 }
 
-fn alias(s: &str) -> bool {
+pub(crate) fn alias(s: &str) -> bool {
     (1..=31).contains(&s.len())
         && s.as_bytes()[0].is_ascii_lowercase()
         && s.bytes()
@@ -79,7 +79,7 @@ fn alias(s: &str) -> bool {
             .is_some_and(|v| !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()))
 }
 
-fn decimal(s: &str) -> bool {
+pub(crate) fn decimal(s: &str) -> bool {
     let value = s.strip_prefix('-').unwrap_or(s);
     let (units, fraction) = value
         .split_once('.')
@@ -91,7 +91,7 @@ fn decimal(s: &str) -> bool {
             .is_none_or(|f| (1..=32).contains(&f.len()) && f.bytes().all(|b| b.is_ascii_digit()))
 }
 
-fn name(s: &str) -> bool {
+pub(crate) fn name(s: &str) -> bool {
     (1..=79).contains(&s.len())
         && s.trim() == s
         && s.as_bytes()[0].is_ascii_alphanumeric()
@@ -311,6 +311,7 @@ pub(crate) fn routes() -> Router<AppState> {
     Router::new()
         .route(OVERVIEW, get(overview))
         .route(ACTIVITY, get(activity))
+        .merge(crate::subaccounts::account_routes())
 }
 
 pub(crate) fn register_openapi(spec: &mut Value, upstream: &Value) {
@@ -322,6 +323,7 @@ pub(crate) fn register_openapi(spec: &mut Value, upstream: &Value) {
             &upstream["components"]["schemas"],
         );
     }
+    crate::subaccounts::register_openapi(spec, upstream);
 }
 
 #[cfg(test)]

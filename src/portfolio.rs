@@ -10,15 +10,47 @@ use chrono::{DateTime, NaiveDate, Utc};
 use finance_client::models::{AccountDay, AccountHolding, AccountSummary};
 #[cfg(test)]
 use rust_decimal::Decimal;
-use serde::{Serialize, Serializer};
+use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 use utoipa::ToSchema;
 
 pub(crate) const PATH: &str = "/api/v1/portfolio";
 
-#[derive(Serialize, ToSchema)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, ToSchema)]
 #[serde(transparent)]
 #[schema(value_type = String, pattern = r"^-?[0-9]+(\.[0-9]+)?$")]
-struct PortfolioDecimal<T: std::fmt::Display = String>(#[serde(serialize_with = "decimal_text")] T);
+pub(crate) struct PortfolioDecimal<T: std::fmt::Display = String>(
+    #[serde(serialize_with = "decimal_text")] pub(crate) T,
+);
+
+impl<'de> Deserialize<'de> for PortfolioDecimal<String> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct ExactDecimalVisitor;
+        impl de::Visitor<'_> for ExactDecimalVisitor {
+            type Value = PortfolioDecimal<String>;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("an exact decimal string (never a JSON float or number)")
+            }
+
+            fn visit_str<E: de::Error>(self, value: &str) -> Result<Self::Value, E> {
+                if accounts::decimal(value) {
+                    Ok(PortfolioDecimal(value.to_owned()))
+                } else {
+                    Err(E::custom("invalid exact decimal string"))
+                }
+            }
+
+            fn visit_string<E: de::Error>(self, value: String) -> Result<Self::Value, E> {
+                if accounts::decimal(&value) {
+                    Ok(PortfolioDecimal(value))
+                } else {
+                    Err(E::custom("invalid exact decimal string"))
+                }
+            }
+        }
+        deserializer.deserialize_str(ExactDecimalVisitor)
+    }
+}
 
 fn decimal_text<S: Serializer, T: std::fmt::Display>(
     value: &T,

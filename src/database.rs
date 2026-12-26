@@ -236,6 +236,7 @@ impl Database {
                           AND attname = 'active_since' AND NOT attisdropped
                     )
                     AND to_regclass('blog.posts') IS NOT NULL
+                    AND to_regclass('app.subaccount_execution_audit') IS NOT NULL
                     AND (
                         SELECT count(*) FROM pg_catalog.pg_attribute
                         WHERE attrelid = to_regclass('app.notification_outbox')

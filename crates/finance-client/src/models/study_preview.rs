@@ -17,12 +17,40 @@ pub struct StudyPreview {
     pub canonical: String,
     #[serde(rename = "digest")]
     pub digest: String,
+    #[serde(
+        rename = "lifecycle_stage",
+        default,
+        with = "::serde_with::rust::double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub lifecycle_stage: Option<Option<String>>,
     #[serde(rename = "max_attempts")]
     pub max_attempts: u32,
+    #[serde(
+        rename = "request_id",
+        default,
+        with = "::serde_with::rust::double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub request_id: Option<Option<String>>,
     #[serde(rename = "research_id")]
     pub research_id: String,
     #[serde(rename = "rounds")]
     pub rounds: u32,
+    #[serde(
+        rename = "schema_version",
+        default,
+        with = "::serde_with::rust::double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub schema_version: Option<Option<String>>,
+    #[serde(
+        rename = "task_type",
+        default,
+        with = "::serde_with::rust::double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub task_type: Option<Option<String>>,
     #[serde(rename = "version")]
     pub version: u32,
 }
@@ -39,9 +67,13 @@ impl StudyPreview {
         StudyPreview {
             canonical,
             digest,
+            lifecycle_stage: None,
             max_attempts,
+            request_id: None,
             research_id,
             rounds,
+            schema_version: None,
+            task_type: None,
             version,
         }
     }

@@ -166,6 +166,182 @@ impl Fault {
         }
         self
     }
+
+    pub(crate) fn code(&self) -> &str {
+        &self.detail.code
+    }
+
+    fn subaccount_upstream<E>(err: Error<E>) -> Self {
+        match err {
+            Error::Reqwest(e) if e.is_timeout() => Self::timeout(),
+            Error::Reqwest(e) if e.is_connect() => Self::unavailable(),
+            Error::ResponseError(r) => match r.status {
+                StatusCode::SERVICE_UNAVAILABLE => {
+                    let code = serde_json::from_str::<models::ErrorBody>(&r.content)
+                        .ok()
+                        .map(|b| b.error.code);
+                    if code.as_deref() == Some("subaccounts_disabled") {
+                        Self::new(
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            "subaccounts_disabled",
+                            "Private sub-accounts API is disabled on finance",
+                            false,
+                        )
+                    } else {
+                        Self::unavailable()
+                    }
+                }
+                StatusCode::GATEWAY_TIMEOUT => Self::timeout(),
+                status @ (StatusCode::BAD_REQUEST
+                | StatusCode::FORBIDDEN
+                | StatusCode::NOT_FOUND
+                | StatusCode::CONFLICT) => {
+                    let upstream_code = serde_json::from_str::<models::ErrorBody>(&r.content)
+                        .ok()
+                        .map(|b| b.error.code);
+                    let (code, message) =
+                        sanitized_subaccount_client_error(status, upstream_code.as_deref());
+                    Self::new(status, code, message, false)
+                }
+                _ => Self::invalid_response(),
+            },
+            Error::Serde(_) => Self::invalid_response(),
+            _ => Self::new(
+                StatusCode::BAD_GATEWAY,
+                "finance_upstream_error",
+                "Finance request failed",
+                true,
+            ),
+        }
+    }
+}
+
+fn sanitized_subaccount_client_error(
+    status: StatusCode,
+    upstream_code: Option<&str>,
+) -> (&'static str, &'static str) {
+    match upstream_code {
+        Some("over_allocation") => (
+            "over_allocation",
+            "Sum of virtual sub-account allocations exceeds verified capital",
+        ),
+        Some("allocation_below_committed") => (
+            "allocation_below_committed",
+            "Proposed allocation is below reserved cash and locked position cost",
+        ),
+        Some("parent_child_dominance_violation") => (
+            "parent_child_dominance_violation",
+            "Child risk profile or allocation violates parent risk dominance constraints",
+        ),
+        Some("immutable_risk_profile_conflict") => (
+            "immutable_risk_profile_conflict",
+            "Risk profile version already registered with a different digest",
+        ),
+        Some("profile_digest_mismatch") => (
+            "profile_digest_mismatch",
+            "Provided risk profile digest does not match canonical SHA-256",
+        ),
+        Some("strategy_switch_required") => (
+            "strategy_switch_required",
+            "Sub-account already has an active strategy binding; use strategy-switch",
+        ),
+        Some("strategy_switch_in_progress") => (
+            "strategy_switch_in_progress",
+            "Cannot change execution mode while a strategy switch is in progress",
+        ),
+        Some("in_flight_orders_pending") => (
+            "in_flight_orders_pending",
+            "Cannot complete strategy switch while open in-flight orders remain",
+        ),
+        Some("no_active_strategy_switch") => (
+            "no_active_strategy_switch",
+            "Sub-account does not have an active strategy switch in progress",
+        ),
+        Some("missing_pending_strategy") => (
+            "missing_pending_strategy",
+            "Pending target strategy is missing for switch completion",
+        ),
+        Some("missing_handoff_mode") => (
+            "missing_handoff_mode",
+            "handoff_mode (retain_legacy or transfer_to_new_binding) is required",
+        ),
+        Some("invalid_handoff_mode") => (
+            "invalid_handoff_mode",
+            "handoff_mode must be retain_legacy or transfer_to_new_binding",
+        ),
+        Some("stop_new_orders_active") => (
+            "stop_new_orders_active",
+            "An active stop_new_orders fence blocks enabling automated execution",
+        ),
+        Some("reconciliation_or_quarantine_block") => (
+            "reconciliation_or_quarantine_block",
+            "Cannot enable execution while reconciliation conflict or external quarantine is active",
+        ),
+        Some("missing_parent_risk_profile") => (
+            "missing_parent_risk_profile",
+            "Entity parent risk profile must be bound before this operation",
+        ),
+        Some("missing_child_risk_profile") => (
+            "missing_child_risk_profile",
+            "Sub-account child risk profile must be bound before enabling execution",
+        ),
+        Some("missing_strategy_binding") => (
+            "missing_strategy_binding",
+            "A strategy version must be bound before setting signal_only or execution_enabled",
+        ),
+        Some("live_authorization_missing") => (
+            "live_authorization_missing",
+            "Explicit non-expired temporary Live authorization grant is required",
+        ),
+        Some("live_preflight_required") => (
+            "live_preflight_required",
+            "Live preflight verification must pass before arming execution",
+        ),
+        Some("read_only_market_gateway_required") => (
+            "read_only_market_gateway_required",
+            "Live market gateway must maintain ReadOnlyApi=yes",
+        ),
+        Some("live_authorization_stale_issuance") => (
+            "live_authorization_stale_issuance",
+            "Live authorization issuance timestamp is stale or in the future",
+        ),
+        Some("live_environment_required") => (
+            "live_environment_required",
+            "live_grant is only valid for live environment accounts",
+        ),
+        Some("unknown_entity_account") => ("unknown_entity_account", "Entity account not found"),
+        Some("unknown_sub_account") => ("unknown_sub_account", "Virtual sub-account not found"),
+        Some("invalid_ratio_sum") => (
+            "invalid_ratio_sum",
+            "Sum of allocation ratios must not exceed 1",
+        ),
+        Some("missing_symbol_limit") => (
+            "missing_symbol_limit",
+            "At least one of max_symbol_notional or max_symbol_weight is required",
+        ),
+        Some("invalid_max_symbol_weight") => (
+            "invalid_max_symbol_weight",
+            "max_symbol_weight must be in (0, 1]",
+        ),
+        Some("invalid_max_drawdown_bps") => (
+            "invalid_max_drawdown_bps",
+            "max_drawdown_bps must be in (0, 10000]",
+        ),
+        Some("non_positive_limit") => ("non_positive_limit", "Risk limit must be positive"),
+        Some("negative_limit") => ("negative_limit", "Risk limit must be non-negative"),
+        Some("invalid_ttl_ns") => ("invalid_ttl_ns", "Live grant ttl_ns must be in 1..=8h"),
+        _ => match status {
+            StatusCode::BAD_REQUEST => {
+                ("invalid_subaccount_request", "Invalid sub-account request")
+            }
+            StatusCode::FORBIDDEN => (
+                "subaccount_action_forbidden",
+                "Sub-account action forbidden",
+            ),
+            StatusCode::NOT_FOUND => ("account_unavailable", "Account unavailable"),
+            _ => ("subaccount_state_conflict", "Sub-account state conflict"),
+        },
+    }
 }
 
 impl IntoResponse for Fault {
@@ -369,6 +545,27 @@ impl Finance {
                 Error::Reqwest(e) if e.is_connect() => Fault::unavailable(),
                 _ => Fault::invalid_response(),
             },
+        )
+        .await
+    }
+
+    /// Single-attempt loopback call for sub-account projections and controlled
+    /// mutations on the isolated accounts circuit. Never retries and only emits
+    /// whitelisted, sanitized domain error codes without raw upstream payloads.
+    pub(crate) async fn call_subaccounts<T, E, F, Fut>(&self, call: F) -> Result<T, Fault>
+    where
+        F: Fn(Arc<Configuration>) -> Fut,
+        Fut: Future<Output = Result<T, Error<E>>>,
+    {
+        if self.probe_client.is_none() {
+            return Err(Fault::unavailable());
+        }
+        self.execute(
+            &self.accounts_circuit,
+            call,
+            0,
+            self.policy.request_timeout_ms,
+            Fault::subaccount_upstream,
         )
         .await
     }

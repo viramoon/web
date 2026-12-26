@@ -63,6 +63,19 @@ GET /api/v1/backtests/sample 使用锁定版本的 finance 客户端转发回测
 
 `state: available` 的快照契约包含已估值时刻、账户交易日、净权益、现金及保证金、当日及累计的已实现和未实现盈亏，以及按时间升序的净权益历史。持仓含带符号数量、成本、价格、市值、权重和盈亏，并按资产类别和行业提供敞口。账户金额、金额敞口和盈亏使用账户本位币；单价使用标的报价币。权重以账户权益百分比表示，方向由符号区分。不可用值以 `null` 表示，零保留为十进制零。期权 Greeks 属于可选数据，只有授权上游提供单合约值时才可附带。所有交易数值使用精确十进制字符串。
 
+### 多账户虚拟子账户、父子双层风控与三级停发新单围栏
+
+以下接口与只读账户组合共用 `FERTILE_ENABLE_ACCOUNTS=1` 双端开关、回环 `FINANCE_BASE_URL` 约束、独立账户组熔断器（零自动重试）、管理员鉴权（`adminBearer` 或 `__Host-web_admin_session`）与 `Cache-Control: no-store`。普通或匿名请求统一拒绝（`401` / `403`），所有写接口对浏览器会话强制校验同源 `Origin` 与 `X-CSRF-Token`（携带显式 `Origin` 的 Bearer 写请求同样校验 `Origin`）。全部金额、资金分配、比例、数量、价格、手续费、盈亏与风控限额均采用精确十进制字符串（`PortfolioDecimal` / `MoneyText`）或精确整数，拒绝 JSON 浮点或数值型金额，并拒绝原始 IBKR `DU`/`U` 账户号。
+
+- `GET /api/v1/accounts/subaccounts`（可选 `account`、`environment=simulate|paper|live`）与 `GET /api/v1/accounts/subaccounts/{account_id}`：并排返回 Paper 与 Live 实体账户视图（脱敏别名、连接与预检状态、已核验本金 `verified_capital`、已分配/未分配/预留/可用现金、策略与父子风控配置版本摘要、最新信号、父子双层事前风控占用 `risk_utilization` 与阻断原因、执行状态 `disabled | signal_only | execution_enabled`、协调母单与在途预留单、最近分摊成交、`external_unassigned` 手工交易隔离项及 Paper+Live 对账状态 `reconciliation`）。详情额外返回 `signal_hypothetical`、`backtest`、`simulation`、`paper`、`live` 五桶归因：`signal_hypothetical` 恒定 `counts_toward_realized_pnl: false` 且 `net_realized_pnl: null`，绝不把未成交信号计入已实现收益；手续费、行情或对账未完备时标记 `completeness_status: "unknown"`、`net_realized_pnl: null` 并列出 `unknown_reasons`。未启用账户功能时总览返回 `200` 与 `state: "disconnected"`，详情返回 `404`。
+- `POST /api/v1/accounts/subaccounts/{account_id}/allocations`（必填 `Idempotency-Key`）：创建或更新虚拟子账户的定额（`fixed`）或比例（`ratios`，可选 `quantum`）资金分配。新建虚拟子账户默认 `execution_mode: "disabled"`、`execution_enabled: false`。超额分配或低于在途预留加锁仓成本时分别返回 `409 over_allocation`、`409 allocation_below_committed`。
+- `POST /api/v1/accounts/subaccounts/{account_id}/bindings`（必填 `Idempotency-Key`）：为实体账户绑定父级版本化风控配置，或为虚拟子账户绑定子级风控配置与策略版本（支持 `dry_run: true` 预检）。强制核验父子风控支配约束（子限额放松父限额或超出分配资金返回 `409 parent_child_dominance_violation`）；首次绑定策略自动进入 `signal_only`（`execution_enabled: false`），已有活动策略时要求走策略切换状态机（`409 strategy_switch_required`）。
+- `POST /api/v1/execution/subaccounts/{account_id}/mode`（必填 `Idempotency-Key`）：在 `disabled`、`signal_only`、`execution_enabled` 间切换。降级至 `disabled` 或 `signal_only` 无需确认载荷；启用 `execution_enabled` 必须在 `confirmation` 中显式提交与当前上游预检状态逐项一致的确认摘要（`environment`、`masked_account_id`、可选 `sub_account_id` 与 `strategy_version_ref`、精确十进制 `capital`、当前绑定风控 `risk_limits_digest` 及 `max_order_notional`/`max_gross_exposure`/`max_daily_loss`/`max_drawdown_bps`），不一致返回 `409 confirmation_mismatch` 且不向上游转发。`live` 环境额外要求预授权短期临时授权引用 `live_grant_ref` 与精确匹配的 `expires_ns`（最长 8 小时）；Web 绝不接收或保存原始 IBKR 密码，重启绝不自动开启 Live。
+- `POST /api/v1/execution/subaccounts/{account_id}/strategy-switch`（必填 `Idempotency-Key`）：执行安全策略切换状态机（`begin`、`complete`、`abort`）。`begin` 立即暂停旧绑定新单并返回 `in_flight_orders`、`residual_positions` 及保留中的当日风控占用；在途单未结清前 `complete` 返回 `409 in_flight_orders_pending`；结清后按显式 `handoff_mode`（`retain_legacy` 隔离保留旧仓或 `transfer_to_new_binding` 移交新绑定）递增 `binding_revision` 并落入 `signal_only`（`execution_enabled: false`），不静默平仓、不重复开仓、不重放旧信号、不重置当日风控配额。
+- `POST /api/v1/execution/stop-new-orders`（`Idempotency-Key` 可选，紧急一键触发省略时由网关自动生成）：随时可用的三级 `stop_new_orders` 停发新单围栏（`sub_account`、`entity`、`global`，支持 `trigger` / `clear` 与 `allow_close_only`），响应同时返回生效围栏、当前仍在途未结订单 `in_flight_open_orders` 与残余持仓 `remaining_positions`（明确区分停发新单与撤单/平仓）。
+
+每次受控写请求先在 PostgreSQL `app.subaccount_execution_audit` 追加 `intent`，结算后追加最终状态、版本与确认元数据。相同 `Idempotency-Key` 与相同载荷在已成功结算后重放原结果而不重复调用上游；不同目标或载荷复用同一幂等键返回 `409 idempotency_key_conflict`。若上游写超时，网关记录 `timeout_unknown` 并返回 `504 finance_timeout` 与明确回读路径；调用方应先读取 `GET /api/v1/accounts/subaccounts/{account_id}`（或总览）核实状态，且同键重试时网关也会先回读上游实际状态，若上游已落账则追加 `reconciled` 直接返回 `200`，绝不盲目二次提交。
+
 ### finance 路由组熔断
 
 期权、行情 REST（含状态、WAL 与指标）、行情 WS、期权流的建立与恢复快照，以及订阅需求转发共享行情组熔断器。回测、策略、因子、作业事件源和就绪探测共享研究组熔断器。打开的熔断器只拒绝同组的 finance 请求，错误为 `503 finance_unavailable`。

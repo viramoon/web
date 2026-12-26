@@ -22,6 +22,13 @@ pub struct CoverageDay {
         skip_serializing_if = "Option::is_none"
     )]
     pub reason: Option<Option<String>>,
+    #[serde(
+        rename = "receipt",
+        default,
+        with = "::serde_with::rust::double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub receipt: Option<Option<Box<models::DayPartitionReceipt>>>,
     #[serde(rename = "session_date")]
     pub session_date: String,
     #[serde(rename = "start_minute")]
@@ -40,6 +47,7 @@ impl CoverageDay {
         CoverageDay {
             minutes,
             reason: None,
+            receipt: None,
             session_date,
             start_minute,
             state,

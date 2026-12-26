@@ -46,6 +46,13 @@ pub struct StudyProgress {
         skip_serializing_if = "Option::is_none"
     )]
     pub finding: Option<Option<Box<models::StudyFinding>>>,
+    #[serde(
+        rename = "matrix_finding",
+        default,
+        with = "::serde_with::rust::double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub matrix_finding: Option<Option<Box<models::MatrixFinding>>>,
     #[serde(rename = "paper")]
     pub paper: String,
     #[serde(rename = "pending")]
@@ -100,6 +107,7 @@ impl StudyProgress {
             event_gaps: None,
             failures,
             finding: None,
+            matrix_finding: None,
             paper,
             pending,
             permission,
