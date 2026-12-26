@@ -33,6 +33,7 @@ Web service 的 data-guard 作业在完整检出后执行[共享检查入口](..
 | 字段 | 规则 |
 | --- | --- |
 | max_blob_bytes | 1 到 16,777,216 的整数，按 Git blob 字节数计。web 使用 262,144。 |
+| max_contract_blob_bytes | 可选，不小于 `max_blob_bytes` 且不超过 16,777,216 的整数，缺省时回退为 `max_blob_bytes`。仅适用于生成式契约与客户端路径（`openapi/finance.openapi.json`、`openapi/web.openapi.json`、`crates/finance-client/src/*.rs`），凭据、魔数、非文本、日志报告、行情表和示例检查继续执行。web 与总仓策略对齐使用 1,048,576（1 MiB）。 |
 | blocked_path_components | 匹配任一目录段，如 logs、reports、secrets。 |
 | blocked_suffixes | 匹配路径结尾。后缀用点起始，使用小写 ASCII 字母、数字、点、下划线或连字符。 |
 | blocked_magic | 每项含从零起计的字节 offset 和小写 hex 签名。签名必须在大小上限内。 |

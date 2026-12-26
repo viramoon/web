@@ -901,9 +901,16 @@ mod tests {
             }
         }
         assert_eq!(exported, original);
+        let rules: Value = serde_json::from_str(include_str!("../.data-guard/rules.json")).unwrap();
+        assert_eq!(rules["max_blob_bytes"].as_u64(), Some(256 * 1024));
+        let max_contract_bytes = rules["max_contract_blob_bytes"]
+            .as_u64()
+            .and_then(|limit| usize::try_from(limit).ok())
+            .unwrap();
+        assert_eq!(max_contract_bytes, 1024 * 1024);
         let bytes = serde_json::to_vec(&browser_contract()).unwrap().len() + 1;
         assert!(
-            bytes <= 256 * 1024,
+            bytes <= max_contract_bytes,
             "browser contract occupies {bytes} bytes"
         );
     }
