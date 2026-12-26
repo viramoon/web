@@ -37,9 +37,9 @@ python3 -B scripts/research_library.py "$EXPORT_DIR/manifest.json" "$PRIVATE_DIR
 ## 研究计划与证据
 
 1. 按[离线验证](docs/studies.md#离线验证)检查 Web 可执行文件、单文件发布工具和匹配的 Finance。整包的阅读工具位于 `web/scripts/research_library.py`，用同包 `runtime/venv/bin/python -I -B` 启动。私人阅读根和临时导出必须在静态根、候选与仓库之外。
-2. 管理员从 `/research-library` 核对同版卡片和原表，再从 `/strategies?library=studies` 预览、确认。未配置、撤权、资料变更或刷新失败时停止新建，核对私有许可，重新发布并回读，禁止用改卡摘要或重命名文件的方式绕过。真实输入还要按 [Finance 流程](https://github.com/viramoon/finance/blob/main/docs/study-evidence.md)审核数据投影、工作包、独立角色授权与切分。
-3. 如登记或控制出现 409、502、504 或连接中断，先回读 `GET /api/v1/research/plans`。按计划摘要、版本、动作和原先的修订定位。未经确认不得自动重发。读取副本不可用时仍可暂停、降低预算和取消。撤权还要停止相应的研究任务和数据发布，核验控制已送达。缺少 Finance 服务时仅恢复相同版本并核实账本，离线节点不会立即停止。
-4. `blocked/no_score` 按[缺口说明](docs/studies.md#结果与退化)复查可见时点、来源、重叠和分区。无有效留出结果不得标记已完成。旧报告留在原评价角色私有目录，Web 不读取该目录。停机回退先核对未完成修订、控制传播和独立揭示历史，不让旧网关向新协议收件箱写入。没有新增 SQL 迁移。
+2. 新任务由获授权的投递方放入 Google Drive 的 `research-in`。管理员经 `GET /api/v1/research/plans` 核对任务名、`manifest_sha256`、补数阶段、云端计数与回执摘要。Web 不接受计划提交、预览和控制，旧版页面写请求返回 404 或 405 时请更新整包，禁止重试写入。
+3. 502 检查 Finance 与 Web 版本、规范摘要和字段范围。503 或 504 先核对 Finance 可达性，再查询列表。用 `GET /api/v1/system/production` 交叉核对生产快照时间和研究服务状态。等待补数、云端核验、冲突或会话释放时，在上游核对同一任务回执，避免重复投递或手动拉起第二个会话。
+4. 历史记录从 `/research-library` 核对同版卡与原表。阅读撤权后应按上游授权流程停止相关任务和数据发布，独立状态查询继续可用。`blocked/no_score` 按[缺口说明](docs/studies.md#结果与退化)复查可见时点、来源、重叠和分区。旧报告留在原评价角色私有目录。回退时保持写入口关闭，核实上游账本和未完成会话。没有新增 SQL 迁移。
 
 ## 构建、迁移与启动
 

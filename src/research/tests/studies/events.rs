@@ -52,19 +52,7 @@ fn blocked() -> Value {
 }
 
 async fn check(item: &Value, expected: StatusCode) {
-    let body = json!({"items":[item]});
-    let source = body.clone();
-    let web =
-        Gateway::new(Router::new().route(STUDIES, get(move || async move { Json(source) }))).await;
-    let response = web
-        .json(web.admin(Request::get(STUDIES)), Value::Null, expected)
-        .await;
-    if expected.is_success() {
-        assert_eq!(response, body);
-    } else {
-        assert!(!response.to_string().contains("private-"));
-        assert!(!response.to_string().contains("canonical"));
-    }
+    check_index(json!([item]), expected).await;
 }
 
 #[tokio::test]
@@ -461,35 +449,14 @@ async fn cancelled_journal_suppresses_relabelled_evidence_but_pause_keeps_verifi
 #[tokio::test]
 async fn a_bad_projection_cannot_hide_the_cancel_acknowledgement_or_replace_the_journal() {
     let bad = after_controls(report(), &["pause", "cancel"]);
-    let mut expected = bad.clone();
-    expected.as_object_mut().unwrap().remove("progress");
     let send =
         json!({"digest":bad["plan"]["digest"],"action":"cancel","expected_revision":1,"value":0});
-    let web =
-        Gateway::new(Router::new().route(STUDY_CONTROL, post(move || async move { Json(bad) })))
-            .await;
-    assert_eq!(
-        web.json(
-            web.admin(Request::post(STUDY_CONTROL)),
-            send.clone(),
-            StatusCode::OK
-        )
-        .await,
-        expected
-    );
-
-    let mut invalid = expected;
+    let web = Gateway::new(Router::new()).await;
+    removed(&web, STUDY_CONTROL, send).await;
+    omitted(bad.clone()).await;
+    let mut invalid = bad;
     invalid["actions"][1]["action"] = json!("resume");
-    let web = Gateway::new(
-        Router::new().route(STUDY_CONTROL, post(move || async move { Json(invalid) })),
-    )
-    .await;
-    web.json(
-        web.admin(Request::post(STUDY_CONTROL)),
-        send,
-        StatusCode::BAD_GATEWAY,
-    )
-    .await;
+    check(&invalid, StatusCode::BAD_GATEWAY).await;
 }
 
 #[tokio::test]
@@ -502,23 +469,10 @@ async fn zero_budget_hides_retagged_work_but_keeps_results_and_stop_acknowledgem
         let item = diagnostic(report(), status, reason);
         check(&item, StatusCode::OK).await;
         let limited = after_controls(item, &["lower_budget"]);
-        omitted(limited.clone()).await;
-        let mut expected = limited.clone();
-        expected.as_object_mut().unwrap().remove("progress");
         let body = json!({"digest":limited["plan"]["digest"],"action":"lower_budget","expected_revision":0,"value":0});
-        let web = Gateway::new(
-            Router::new().route(STUDY_CONTROL, post(move || async move { Json(limited) })),
-        )
-        .await;
-        assert_eq!(
-            web.json(
-                web.admin(Request::post(STUDY_CONTROL)),
-                body,
-                StatusCode::OK
-            )
-            .await,
-            expected
-        );
+        let web = Gateway::new(Router::new()).await;
+        removed(&web, STUDY_CONTROL, body).await;
+        omitted(limited).await;
     }
     let controls = ["lower_budget", "pause", "resume"];
     for original in [report(), completed(), blocked()] {

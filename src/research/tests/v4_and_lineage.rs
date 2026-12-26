@@ -2,6 +2,7 @@
 //! `ObjectRef` catalog and forward/reverse lineage, lightweight library summary,
 //! and read-only Colab/24h node compute capacity.
 
+use super::studies::{STUDY_CONTROL, STUDY_PREVIEW, check_index, removed};
 use super::*;
 use crate::research::{
     FACTOR_SCREENER,
@@ -57,7 +58,7 @@ fn obj_ref(kind: &str, id: &str, version: &str, hex_char: char) -> Value {
     })
 }
 
-fn sample_v4_spec(task_type: &str) -> Value {
+pub(super) fn sample_v4_spec(task_type: &str) -> Value {
     let dataset_ref = obj_ref("dataset_bars", "synthetic/equities_1d", "1.0.0", '1');
     let factor_a = obj_ref("factor_panel", "synthetic/mom_20d", "1.0.0", '2');
     let factor_b = obj_ref("factor_panel", "synthetic/rev_5d", "1.0.0", '3');
@@ -214,7 +215,7 @@ fn build_v4_preview(spec: &Value) -> Value {
     })
 }
 
-fn build_v4_completed_entry(spec: &Value) -> Value {
+pub(super) fn build_v4_completed_entry(spec: &Value) -> Value {
     let mut plan = build_v4_preview(spec);
     plan["lifecycle_stage"] = json!("registered");
     let digest = plan["digest"].as_str().unwrap().to_owned();
@@ -281,7 +282,7 @@ fn build_v4_completed_entry(spec: &Value) -> Value {
 }
 
 #[tokio::test]
-async fn research_v4_plans_preserve_verbatim_content_support_all_task_types_and_fail_closed() {
+async fn research_v4_retains_verified_history_for_all_task_types_and_rejects_writes() {
     for task_type in [
         "factor_mining",
         "factor_correlation",
@@ -289,17 +290,6 @@ async fn research_v4_plans_preserve_verbatim_content_support_all_task_types_and_
         "factor_combination_search",
     ] {
         let canonical_spec = sample_v4_spec(task_type);
-        let mut wire_spec = canonical_spec.clone();
-        // Send URI shorthand in the raw content to verify verbatim transport + URI canonicalization!
-        wire_spec["universe_ref"] = json!(format!(
-            "fertile://dataset_bars/synthetic/us_core@1.0.0#sha256:{}",
-            "a".repeat(64)
-        ));
-        let verbatim_content = format!(
-            "\n  {}\n",
-            serde_json::to_string_pretty(&wire_spec).unwrap()
-        );
-        let expected_preview = build_v4_preview(&canonical_spec);
         let expected_entry = build_v4_completed_entry(&canonical_spec);
 
         let lowered_entry = {
@@ -317,96 +307,28 @@ async fn research_v4_plans_preserve_verbatim_content_support_all_task_types_and_
             e
         };
 
-        let expected_verbatim = verbatim_content.clone();
-        let preview_resp = expected_preview.clone();
-        let register_resp = expected_entry.clone();
-        let list_resp = expected_entry.clone();
-        let control_resp = lowered_entry.clone();
+        check_index(json!([expected_entry]), StatusCode::OK).await;
+        // The v4 journal can lower 32 attempts to 20, above the old v3 cap.
+        check_index(json!([lowered_entry]), StatusCode::OK).await;
 
-        let stub = Router::new()
-            .route(
-                STUDY_PREVIEW,
-                post(move |h: HeaderMap, Json(v): Json<Value>| {
-                    let expected_verbatim = expected_verbatim.clone();
-                    let preview_resp = preview_resp.clone();
-                    async move {
-                        assert_finance_headers(&h);
-                        assert_eq!(v["content"].as_str().unwrap(), expected_verbatim);
-                        Json(preview_resp)
-                    }
-                }),
-            )
-            .route(
-                STUDIES,
-                get(move |h: HeaderMap| {
-                    let list_resp = list_resp.clone();
-                    async move {
-                        assert_finance_headers(&h);
-                        Json(json!({"items": [list_resp]}))
-                    }
-                })
-                .post({
-                    let expected_verbatim = verbatim_content.clone();
-                    move |h: HeaderMap, Json(v): Json<Value>| {
-                        let expected_verbatim = expected_verbatim.clone();
-                        let register_resp = register_resp.clone();
-                        async move {
-                            assert_finance_headers(&h);
-                            assert_eq!(v["content"].as_str().unwrap(), expected_verbatim);
-                            Json(register_resp)
-                        }
-                    }
-                }),
-            )
-            .route(
-                STUDY_CONTROL,
-                post(move |h: HeaderMap, Json(v): Json<Value>| {
-                    let control_resp = control_resp.clone();
-                    async move {
-                        assert_finance_headers(&h);
-                        assert_eq!(v["action"], "lower_budget");
-                        assert_eq!(v["value"], 20);
-                        Json(control_resp)
-                    }
-                }),
-            );
-
-        let web = Gateway::new(stub).await;
-        let doc = json!({"content": verbatim_content});
-        assert_eq!(
-            web.json(
-                web.admin(Request::post(STUDY_PREVIEW)),
-                doc.clone(),
-                StatusCode::OK
-            )
-            .await,
-            expected_preview
-        );
-        assert_eq!(
-            web.json(web.admin(Request::post(STUDIES)), doc, StatusCode::OK)
-                .await,
-            expected_entry
-        );
-        assert_eq!(web.get(STUDIES).await, json!({"items": [expected_entry]}));
-        // Verify lower_budget with value = 20 (> 17, valid for v4 max_attempts = 32)!
-        let ctrl = json!({
-            "digest": expected_preview["digest"],
-            "expected_revision": 0,
-            "action": "lower_budget",
-            "value": 20
-        });
-        assert_eq!(
-            web.json(
-                web.admin(Request::post(STUDY_CONTROL)),
-                ctrl,
-                StatusCode::OK
-            )
-            .await,
-            lowered_entry
-        );
+        let web = Gateway::new(Router::new()).await;
+        let doc = json!({"content": canonical_str(&canonical_spec)});
+        removed(&web, STUDY_PREVIEW, doc.clone()).await;
+        removed(&web, STUDIES, doc).await;
+        removed(
+            &web,
+            STUDY_CONTROL,
+            json!({
+                "digest": expected_entry["plan"]["digest"],
+                "expected_revision": 0,
+                "action": "lower_budget",
+                "value": 20
+            }),
+        )
+        .await;
     }
 
-    // Large (>16 KiB, <=64 KiB) research.v4 document passes body limit cleanly.
+    // Large (>16 KiB, <=64 KiB) historical v4 canonical plans remain readable.
     let mut big_v4 = sample_v4_spec("factor_mining");
     let padded_grid: Vec<String> = (1..=60)
         .map(|i| format!("window_cfg_{i:02}_{}", "x".repeat(60)))
@@ -414,32 +336,24 @@ async fn research_v4_plans_preserve_verbatim_content_support_all_task_types_and_
     for g in 0..5 {
         big_v4["search_space"]["param_grid"][format!("grid_axis_{g}")] = json!(padded_grid);
     }
-    let big_raw = serde_json::to_string_pretty(&big_v4).unwrap();
-    assert!(big_raw.len() > 18_000 && big_raw.len() < 60_000);
-    let big_preview = build_v4_preview(&big_v4);
-    let expected_big_preview = big_preview.clone();
-    let web_big = Gateway::new(Router::new().route(
-        STUDY_PREVIEW,
-        post(move || {
-            let p = big_preview.clone();
-            async move { Json(p) }
-        }),
-    ))
+    let big_entry = build_v4_completed_entry(&big_v4);
+    let len = big_entry["plan"]["canonical"].as_str().unwrap().len();
+    assert!(len > 16 * 1024 && len <= 64 * 1024);
+    check_index(json!([big_entry]), StatusCode::OK).await;
+    big_v4["search_space"]["param_grid"]["oversized"] = json!(["x".repeat(65536)]);
+    check_index(
+        json!([build_v4_completed_entry(&big_v4)]),
+        StatusCode::BAD_GATEWAY,
+    )
     .await;
-    assert_eq!(
-        web_big
-            .json(
-                web_big.admin(Request::post(STUDY_PREVIEW)),
-                json!({"content": big_raw}),
-                StatusCode::OK,
-            )
-            .await,
-        expected_big_preview
-    );
 
-    // Fail-closed receipt tampering on research.v4 MatrixFinding -> 502!
     let base_entry = build_v4_completed_entry(&sample_v4_spec("factor_mining"));
     for (ptr, bad_val) in [
+        ("/plan/schema_version", json!("research.v3")),
+        ("/plan/task_type", json!("factor_correlation")),
+        ("/plan/request_id", json!("private-id")),
+        ("/plan/lifecycle_stage", json!("private-path")),
+        ("/lifecycle_stage", json!("draft")),
         ("/progress/matrix_finding/completed_shards", json!(3)),
         ("/progress/matrix_finding/max_abs_error", json!("0.0500")),
         ("/progress/matrix_finding/allocated_tier", json!("H200")),
@@ -457,25 +371,10 @@ async fn research_v4_plans_preserve_verbatim_content_support_all_task_types_and_
     ] {
         let mut tampered = base_entry.clone();
         *tampered.pointer_mut(ptr).unwrap() = bad_val;
-        let web_bad = Gateway::new(Router::new().route(
-            STUDIES,
-            get(move || {
-                let tampered = tampered.clone();
-                async move { Json(json!({"items": [tampered]})) }
-            }),
-        ))
-        .await;
-        web_bad
-            .json(
-                web_bad.admin(Request::get(STUDIES)),
-                Value::Null,
-                StatusCode::BAD_GATEWAY,
-            )
-            .await;
+        check_index(json!([tampered]), StatusCode::BAD_GATEWAY).await;
     }
 
-    // Fail-closed registration before upstream on float numbers, 'latest', label leakage, or .pkl!
-    let web_reject = Gateway::new(Router::new()).await;
+    // A matching SHA-256 cannot excuse floats, moving versions, leakage or pickle data.
     let mut leaked_window = sample_v4_spec("factor_mining");
     leaked_window["windows"]["purge_bars"] = json!(2); // < label_horizon_bars (5)!
     let mut mutable_ver = sample_v4_spec("factor_mining");
@@ -486,18 +385,16 @@ async fn research_v4_plans_preserve_verbatim_content_support_all_task_types_and_
         .replace(r#""commission_bps":"1.5000""#, r#""commission_bps":1.5"#);
 
     for bad_content in [
-        leaked_window.to_string(),
-        mutable_ver.to_string(),
-        unsafe_pkl.to_string(),
+        canonical_str(&leaked_window),
+        canonical_str(&mutable_ver),
+        canonical_str(&unsafe_pkl),
         float_raw,
     ] {
-        web_reject
-            .json(
-                web_reject.admin(Request::post(STUDIES)),
-                json!({"content": bad_content}),
-                StatusCode::UNPROCESSABLE_ENTITY,
-            )
-            .await;
+        let mut tampered = base_entry.clone();
+        tampered.as_object_mut().unwrap().remove("progress");
+        tampered["plan"]["digest"] = json!(format!("{:x}", Sha256::digest(bad_content.as_bytes())));
+        tampered["plan"]["canonical"] = json!(bad_content);
+        check_index(json!([tampered]), StatusCode::BAD_GATEWAY).await;
     }
 }
 

@@ -1,5 +1,5 @@
 //! Gateway validation and canonical verification for `research.v4` matrix and GPU study plans.
-//! Preserves verbatim `content` transport while failing closed on floats, duplicate keys,
+//! Validates the canonical read projection and rejects floats, duplicate keys,
 //! mutable versions, cross-window label leakage, or inconsistent shard/tier receipts.
 
 use finance_client::models;
@@ -13,7 +13,6 @@ use std::{
 pub(super) const SCHEMA_V4: &str = "research.v4";
 const RESULT_SCHEMA_V4: &str = "research-v4-result.v1";
 pub(super) const MAX_V4_BYTES: usize = 65_536;
-pub(super) const MAX_DOC_BYTES: usize = MAX_V4_BYTES + 4096;
 
 const TASK_TYPES: &[&str] = &[
     "factor_mining",
@@ -193,20 +192,6 @@ impl<'de> Deserialize<'de> for StrictJson {
 
         deserializer.deserialize_any(StrictVisitor)
     }
-}
-
-pub(super) fn is_v4_candidate(s: &str) -> bool {
-    if s.len() > MAX_V4_BYTES || !s.trim_start().starts_with('{') {
-        return false;
-    }
-    #[derive(Deserialize)]
-    struct SchemaPeek {
-        schema: Option<String>,
-    }
-    serde_json::from_str::<SchemaPeek>(s)
-        .ok()
-        .and_then(|p| p.schema)
-        .is_some_and(|schema| schema == SCHEMA_V4)
 }
 
 fn parse_strict_object(s: &str, limit: usize) -> Option<serde_json::Value> {

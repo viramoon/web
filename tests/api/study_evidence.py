@@ -2,6 +2,7 @@
 """Offline Web process, managed reading and optional paired Finance process."""
 from contextlib import contextmanager, ExitStack
 from hashlib import sha256
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import argparse
 import json
 import os
@@ -12,6 +13,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from threading import Thread
 from urllib.error import HTTPError, URLError
 from urllib.request import Request
 
@@ -29,6 +31,57 @@ SESSION = "/api/v1/admin/session"
 
 def encode(value):
     return json.dumps(value, separators=(",", ":"), sort_keys=True).encode()
+
+
+@contextmanager
+def drive_status(port):
+    """Serve an isolated Finance status projection and record every study request."""
+    canonical = encode({
+        "allow_partial_symbols": False, "end_date": "2025-11-28", "expires_at": 1900000000,
+        "frequency": "1m", "hardware": "CPU", "manifest_sha256": "a" * 64, "option_count": 2,
+        "schema": "colab-task.v1", "start_date": "2025-11-26", "symbol_count": 3,
+        "task_id": "demo-abc", "timeout_seconds": 600,
+    })
+    assert sha256(canonical).hexdigest() == "d53fe41ff29beddd46364c2f6ba7b521d735b751e9b24bfc77c1cf5fae5defbc"
+    state = "PULLING_THETADATA"
+    index = {"items": [{
+        "plan": {"research_id": "demo-abc", "version": 1, "digest": sha256(canonical).hexdigest(),
+                 "canonical": canonical.decode(), "rounds": 1, "max_attempts": 1},
+        "actions": [], "revision": 0, "priority": 1, "attempt_limit": 1, "state": state,
+        "progress": {"accepted": [], "pending": [], "sessions": [], "attempts": 0,
+                     "failures": 0, "conflicts": 0, "duplicates": 0, "synced_at": 1700000000,
+                     "reason": "none", "revision": 0, "status": state, "coverage": "2/5/0",
+                     "permission": "unknown", "paper": "unknown", "verdict": "unknown",
+                     "resource_trend": "unknown", "report": ""},
+    }]}
+    calls = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_GET(self):
+            if not self.path.startswith(PLANS):
+                self.send_error(404)
+                return
+            calls.append((self.command, self.path))
+            assert not any(self.headers.get(name) for name in
+                           ("Cookie", "Authorization", "Origin", "X-CSRF-Token"))
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(encode(index))
+
+        do_POST = do_GET
+
+    with ThreadingHTTPServer(("127.0.0.1", port), Handler) as server:
+        thread = Thread(target=server.serve_forever)
+        thread.start()
+        try:
+            yield index, calls
+        finally:
+            server.shutdown()
+            thread.join()
 
 
 @contextmanager
@@ -155,6 +208,8 @@ def run(root, stack, finance, finance_python):
         log = root / "finance.log"
         stack.enter_context(serve([finance, "serve-isolated", data, registry, str(upstream)], {}, log,
                                   lambda: f"127.0.0.1:{upstream}".encode() in log.read_bytes().splitlines()))
+    else:
+        projected, calls = stack.enter_context(drive_status(upstream))
     port = reserve_port()
     origin = f"http://127.0.0.1:{port}"
     token = secrets.token_urlsafe(32)
@@ -182,7 +237,7 @@ def run(root, stack, finance, finance_python):
             response = error
         with response:
             assert response.status == status, (path, response.status)
-            if path != SESSION:
+            if path in (PLANS, LIBRARY):
                 assert response.headers["Cache-Control"] == "no-store"
             payload = response.read()
             if method == "HEAD":
@@ -199,33 +254,47 @@ def run(root, stack, finance, finance_python):
     library = call(LIBRARY, headers=cookie)[0]
     cards = {card["research_id"]: card for card in library["cards"]}
     doc = example(cards["news-window-v1"])
-    call(PLANS, 403, body=doc, headers=cookie)
+    control = {"digest": "a" * 64, "expected_revision": 0, "action": "cancel", "value": 0}
     denied = json.loads(example(cards["partial"])["content"])
     denied.update(snapshot="e" * 64, expires_at=4000000000)
-    error, _ = call(PLANS, 403, body={"content": encode(denied).decode()},
-                    headers={**cookie, "X-CSRF-Token": session["csrf_token"]})
-    assert error["error"]["code"] == "study_not_permitted"
+    for auth in ({}, admin, cookie, {**cookie, "X-CSRF-Token": session["csrf_token"]}):
+        assert call(PLANS, 405, body=doc, headers=auth)[0] is None
+        call(PLANS, 405, body={"content": encode(denied).decode()}, headers=auth)
+        for suffix, body in (("/preview", doc), ("/control", control)):
+            error, _ = call(PLANS + suffix, 404, body=body, headers=auth)
+            assert error["error"]["code"] == "not_found"
     if finance:
-        def readback():
-            listed = subprocess.run([finance, "research", "list", registry], env={}, capture_output=True,
+        def fixture(action, body=None):
+            # Seed the isolated historical registry via the pinned offline CLI.
+            # Web only exercises GET against this registry.
+            result = subprocess.run([finance, "research", action, registry], env={},
+                                    input=encode(body) if body else b"", capture_output=True,
                                     timeout=10, check=True)
+            return json.loads(result.stdout)
+
+        def readback():
             items = call(PLANS, headers=admin)[0]
-            assert json.loads(listed.stdout) == items
+            assert fixture("list") == items
             return items
 
+        assert readback() == {"items": []}
         for name in [*TEMPLATES, "earnings"]:
             body = example(cards[name])
-            plan, _ = call(PLANS + "/preview", body=body, headers=admin)
+            plan = fixture("register", body)["plan"]
             canonical = encode(json.loads(body["content"]))
             assert plan["canonical"] == canonical.decode()
             assert plan["digest"] == sha256(canonical).hexdigest()
-            assert call(PLANS, body=body, headers=admin)[0]["plan"] == plan
+            assert any(item["plan"] == plan for item in readback()["items"])
             if finance_python:
                 workspace = root / name
                 workspace.mkdir(mode=0o700)
                 evaluate(workspace, registry, finance_python, plan, readback)
         before_withdrawal = readback()["items"]
         assert len(before_withdrawal) == 8
+    else:
+        assert not calls
+        assert call(PLANS, headers=cookie)[0] == projected
+        assert calls == [("GET", PLANS)]
     deadline = time.monotonic() + 5
     while time.monotonic() < deadline:
         try:
@@ -241,16 +310,21 @@ def run(root, stack, finance, finance_python):
     call(PLANS, 401, method="HEAD", headers=cookie)
     assert manage("--revoke", destination) == "revoked"
     call(LIBRARY, 503, headers=admin)
-    call(PLANS, 503, body=doc, headers=admin)
+    call(PLANS, 405, body=doc, headers=admin)
     if finance:
         assert readback()["items"] == before_withdrawal
         entry, = (item for item in before_withdrawal
                   if item["plan"]["research_id"] == "intraday-direction-v1")
         control = {"digest": entry["plan"]["digest"], "expected_revision": 0, "action": "cancel", "value": 0}
-        stopped = call(PLANS + "/control", body=control, headers=admin)[0]
+        call(PLANS + "/control", 404, body=control, headers=admin)
+        assert readback()["items"] == before_withdrawal
+        stopped = fixture("control", control)
         assert stopped["plan"] == entry["plan"] and stopped["revision"] == 1
         assert stopped["state"] == "cancelled" and "progress" not in stopped
         assert readback()["items"] == [stopped if item == entry else item for item in before_withdrawal]
+    else:
+        assert call(PLANS, headers=admin)[0] == projected
+        assert calls == [("GET", PLANS)] * 2
 
 
 if __name__ == "__main__":
@@ -266,5 +340,5 @@ if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as directory, ExitStack() as processes:
         run(Path(directory), processes, args.finance, args.finance_python)
     print("PASS Web reading, session expiry, and withdrawal" +
-          (" with Finance registration and control" if args.finance else " without Finance") +
+          (" with the historical Finance registry" if args.finance else " with Drive status") +
           (" and eight verified reports" if args.finance_python else ""))

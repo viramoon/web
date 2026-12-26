@@ -38,12 +38,12 @@
 | 状态和入口 | 调用、存储、权限与最小检查 | 失败与恢复 | 过滤词 |
 | --- | --- | --- | --- |
 | 需配置 · `scripts/research_library.py`、`research/library.rs::research_library`、`research/library/evidence.rs` | [合成导入](library.md) 产出 v1 或 v2 私有文件。`WEB_RESEARCH_LIBRARY_FILE` 默认未设。管理员页面 `/research-library` 经 `GET /research/library` 读显示值。v2 研究卡和标签定位须等新版客户端与页面验证后启用 | 检查许可时效、完整性和固定状态。核对后重发或显式回滚。撤权先关闭读取 | `research::tests::library` |
-| 需配置 · `research/studies.rs::{preview,register,control,index}` | `/strategies?library=studies` 管理员经 `/research/plans` 和预览、控制端点读取 Finance 研究收件箱。Web 校验请求与响应，计划修订、实验、私有输入、报告在 Finance | 先预览和核对差异，再提交。冲突重读当前版本，超时按身份回查，未知模板不可执行 | `studies` |
+| 需配置 · `research/studies.rs::index`、`research/studies/{drive,v4}.rs` | Google Drive 唯一下发研究任务。管理员经 `GET /research/plans` 查看补数、云端同步、Colab 和报告摘要。Web 不接受计划提交、预览或控制 | 按任务原始摘要核对同名冲突。旧写入口返回 404 或 405。状态异常时查上游和[生产快照](api.md#生产机状态) | `studies::drive` |
 | 需配置 · `research.rs::{validate,register,validate_paper,register_paper}` | 策略和 Paper 页面由管理员发送受限 JSON/YAML 文档。上游编译、登记和按版本读取。单独的 Paper 策略不授予账户执行权限 | 先用合成文档验证，按错误位置修改。登记超时核对版本与内容摘要 | `research` |
 | 需配置 · `research.rs::{factors,evaluations,evaluation}` | 因子页 `/factors?view=screener` 经 `GET /factors` 及评估接口读 Finance 许可快照。公式、时点、显著性、审批归上游 | 缺分区或未发布则查上游状态和证据。事件报告不生成伪截面指标 | `factor` |
 | 需配置 · `backtests.rs::{submit,by_key,datasets,list,detail}`、`backtests/` | 回测与复盘读取 Finance 作业和 `backtest-review/v1`。原有可公开作业按可见性读取，策略包及按键查询限管理员。`POST /backtests` 带幂等键 | 超时先按原键查作业。复盘不可用查数据范围、可见性及旧作业字段 | `backtest` |
-| 需配置 · `research/study_scope.rs`、`research/library/evidence.rs::{bind_permissions,permits}` | [七种模板](studies.md)按代号、卡版本、摘要、截止纳秒和费用定位。真实入口还需当前映射和逐表派生权。发布工具在密封索引内维护 `derivable` | 403 核对卡、授权、快照和版本，503 核对发布与读取凭据。无卡仍可查独立计划、暂停和撤回 | `studies::evidence` |
-| 可用 · `research/studies.rs::safe_entry`、`research/studies/events.rs`、`research/factors.rs` | 生成客户端读取同修订摘要。分开日线、配对事件与无评分诊断。已出版的日线报告按 `study:<摘要>` 关联因子审核史 | 502 核对上游版本、许可、流水和计数。无评分时按阶段补证，不能推断审核或晋级 | `factor_evidence`、`studies` |
+| 需配置 · `research/study_scope.rs`、`research/library/evidence.rs::bind_permissions` | [历史模板](studies.md)按代号、卡版本、摘要、截止纳秒和费用定位。发布工具在密封索引内维护 `derivable` | 资料不可用时核对发布与读取凭据。无卡仍可查独立任务摘要 | `studies::evidence` |
+| 可用 · `research/studies.rs::checked_key`、`research/studies/events.rs`、`research/factors.rs` | 生成客户端读取同修订摘要。分开日线、配对事件与无评分诊断。已出版的日线报告按 `study:<摘要>` 关联因子审核史 | 502 核对上游版本、许可、流水和计数。无评分时按阶段补证，不能推断审核或晋级 | `factor_evidence`、`studies` |
 
 ~~~mermaid
 sequenceDiagram
@@ -51,26 +51,24 @@ sequenceDiagram
     participant W as Web 与本机发布工具
     participant B as 管理员浏览器
     participant F as Finance
-    participant R as 研究机
+    participant D as Google Drive
+    participant R as 研究执行端
     S->>W: 结构化导出与独立许可
     W->>W: 对账、增量发布、回读
     B->>W: 按已支持的版本读取资料
-    B->>W: 预览已支持的受限计划
-    W->>F: 校验和预览
-    F-->>W: 返回预览
-    W-->>B: 展示差异
-    B->>W: 确认指定修订
-    W->>W: 重新核对当前阅读凭据、原表许可和映射
-    W->>F: 单次提交
-    F->>R: 由研究交换层提供获准输入
-    R-->>F: 实验、报告与缺口
-    B->>W: 回读计划和已发布因子
-    W->>F: 读取当前版本与证据
-    F-->>W: 返回同修订摘要、报告引用或明确不可用
-    W-->>B: 按版本与摘要回链或标明资料失效
+    D-->>F: 读取 research-in 任务
+    F->>F: 核对分区与 IBKR、ThetaData 补数需求
+    F->>D: 上传并读回验证 research-data
+    F->>R: 满足放行条件后启动 Colab
+    R-->>D: 回写 research-out
+    D-->>F: 核对回执
+    B->>W: 只读查询任务与历史研究
+    W->>F: list_studies
+    F-->>W: 返回阶段、覆盖计数和报告摘要
+    W-->>B: 返回经校验的受限摘要
 ~~~
 
-宏观入库、历史校订、双机分发、审核晋级和 Paper 回放由上游提供。Web 没有直连研究机、写行情分区、生成审批或向券商下单的接口。端到端部署与回退时序见[总仓地图](https://github.com/viramoon/fertile/blob/main/docs/agent-map.md)。
+宏观数据由 Google Drive 单独维护。研究历史补数按 IBKR 正股、指数与 ThetaData 期权分工。Web 没有直连研究机、写行情分区、生成审批或向券商下单的接口。端到端部署与回退时序见[总仓地图](https://github.com/viramoon/fertile/blob/main/docs/agent-map.md)。
 
 ## 集成、告警与恢复
 

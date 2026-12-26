@@ -1,7 +1,6 @@
 //! Validate the private v2 catalog without consulting remote services or executing source material.
 use super::*;
 use crate::research::study_scope::{self, StudyScope};
-use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{collections::HashMap, io::ErrorKind, os::unix::fs::MetadataExt, path::Path};
 
@@ -450,40 +449,6 @@ impl ResearchLibrary {
                 );
             }
         }
-    }
-
-    pub(in crate::research) fn permits(&self, doc: &Value) -> bool {
-        if self.stale_reason.is_some() {
-            return false;
-        }
-        let Some(card) = self
-            .cards
-            .as_ref()
-            .and_then(|cards| cards.iter().find(|c| doc["research_id"] == c.research_id))
-        else {
-            return false;
-        };
-        card.version == doc["version"]
-            && doc["card_digest"] == card.card_digest
-            && doc["template"] == card.template
-            && doc["as_of_ns"] == card.as_of_ns
-            && doc["cost_bps"] == card.cost_bps
-            && doc["baseline"]
-                .as_str()
-                .is_some_and(|b| study_scope::baseline_matches(&card.baseline, b))
-            && card
-                .study_scope
-                .as_ref()
-                .is_none_or(|scope| StudyScope::from_request(doc).as_ref() == Some(scope))
-            && (doc["snapshot"] == "synthetic"
-                || (card.study_ready == Some(true)
-                    && doc["snapshot"]
-                        .as_str()
-                        .is_some_and(|v| v.bytes().any(|b| b != b'0'))
-                    && doc["expires_at"].as_i64().is_some_and(|expiry| {
-                        self.valid_until
-                            .is_some_and(|until| expiry <= until.timestamp())
-                    })))
     }
 
     pub(super) fn valid_evidence(&self) -> bool {

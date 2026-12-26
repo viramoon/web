@@ -149,17 +149,17 @@ finance 返回 `state: unavailable` 和原因时，旧作业、尚无成功结�
 
 版本 1 的 `as_of` 是资料截止日，`published_at` 是生成快照的 UTC 时刻。`documents` 和 `tables` 各最多 100 项，跨两组共用唯一的 `id`。分类 `kind` 取 `strategy` 或 `kol`。`sections` 按阅读顺序保留标题、纯文本及带表头的二维表。`columns` 与 `rows` 保存原表的列名及显示字符串，`date_column` 和 `category_column` 为可选筛选列名。金额、小数位和长编号保留原文。客户端只能按文本呈现正文及单元格。资料来源只允许固定 Google Docs 或 Sheets 编辑路径，工作表可带数字 gid。
 
-版本 2 保留相同的文档、表格与容量约束。文档链接要求显式标签，表格链接要求数字 gid。新增 `sources` 按 `entry_id` 指向文档或阅读区，带修订、摘要、UTC 纳秒截止、角色、列规则和 `locator`。正文定位为 `sections:起序-止序`，表格为 `A1区域@表头行号`。`cards` 按 `research_id`、`version` 和 `card_digest` 绑定假设、出处和历史复核状态。研究计划须另走受限预览与确认流程。`valid_until` 到期即拒绝。若刷新失败但旧副本仍获准，响应可能含 `stale_reason`，应显示旧版本和原因。受管 v2 同时核对 `DEST.readable`、完整快照、当前索引和归档。撤权、凭据缺失、不可识别状态、发布独占锁、待恢复事务、位置权限或摘要错误统一为 503 `library_unavailable`。
+版本 2 保留相同的文档、表格与容量约束。文档链接要求显式标签，表格链接要求数字 gid。新增 `sources` 按 `entry_id` 指向文档或阅读区，带修订、摘要、UTC 纳秒截止、角色、列规则和 `locator`。正文定位为 `sections:起序-止序`，表格为 `A1区域@表头行号`。`cards` 按 `research_id`、`version` 和 `card_digest` 绑定假设、出处和历史复核状态。研究任务只经 Google Drive 下发。`valid_until` 到期即拒绝。若刷新失败但旧副本仍获准，响应可能含 `stale_reason`，应显示旧版本和原因。受管 v2 同时核对 `DEST.readable`、完整快照、当前索引和归档。撤权、凭据缺失、不可识别状态、发布独占锁、待恢复事务、位置权限或摘要错误统一为 503 `library_unavailable`。
 
 [版本化来源规范](library.md)提供独立工具、多批次合并发布（`--merge-batch`）、批次就绪诊断（`--inspect-batches`）、合成样例、回滚和撤权步骤。v1 的兼容导入保留如下。
 
-可选的 `LibraryCard.study_scope` 按[受控映射](studies.md#为真实数据确认映射)绑定匿名来源、标的、可见性、窗口、比较基准和日期切分。费用另由卡片的 `cost_bps` 绑定。带映射的卡在 HTTP 响应中另有 `study_ready`，标记当前发布的资料与原表派生条件是否满足真实声明的前置要求；未声明 `study_scope` 的卡在响应中不附带 `study_ready`（离线 `--inspect-batches` 会显式诊断缺失原因与阻塞条件，且磁盘文件不得自行声明 `study_ready`）。缺省或为假时禁用真实请求，独立计算授权仍由 Finance 复核。未绑定的文字说明继续只读。
+可选的 `LibraryCard.study_scope` 按[受控映射](studies.md#为真实数据确认映射)绑定匿名来源、标的、可见性、窗口、比较基准和日期切分。费用另由卡片的 `cost_bps` 绑定。带映射的卡在 HTTP 响应中另有 `study_ready`，标记当前发布的资料与原表派生条件是否满足要求。未声明 `study_scope` 的卡在响应中不附带 `study_ready`（离线 `--inspect-batches` 会显式诊断缺失原因与阻塞条件，且磁盘文件不得自行声明 `study_ready`）。此值只用于核对阅读资料，不授予计算权限。未绑定的文字说明继续只读。
 
 使用[离线导入说明](../RUNBOOK.md#私有研究资料库)生成快照。文件总量上限为 6 MiB，单表最多 48 列、20,000 条记录，全库最多 240,000 个数据单元格。入口不连接外部文档服务，不接收文件名、网址或凭据。
 
 管理员或自动化 Agent 只需检索文档/表格目录、来源及研究卡元数据时，可调用轻量筛选接口 `GET /api/v1/research/library/summary`（可选查询 `kind`、`research_id`、`template`、`status`、`study_ready`、`entry_id`、`q` 与 `limit=1..100`），返回全库计数、文档章节计数、表格列定义与行数以及筛选后的 `sources` 和 `cards`（含实时核验的 `study_ready`），无需传输最高 6 MiB 的章节长正文和二维表 `rows`。原有的 `GET /api/v1/research/library` 保持零查询参数契约完全不变。
 
-下表路径使用 `/api/v1` 前缀。所有请求使用 W1 管理员身份，响应带 `Cache-Control: no-store`。会话 POST 需要同源 Origin 和 CSRF token，脚本可使用 Bearer。POST 共用 W1 写入限额，写操作至多向 finance 发送一次。研究声明先核对当前权限和约束，再按原文交给 finance 编译或注册。
+下表路径使用 `/api/v1` 前缀。所有请求使用 W1 管理员身份，响应带 `Cache-Control: no-store`。会话 POST 需要同源 Origin 和 CSRF token，脚本可使用 Bearer。POST 共用 W1 写入限额，写操作至多向 finance 发送一次。策略文档按原文交给 finance 编译或注册。
 
 | 方法与路径 | 请求及响应 |
 | --- | --- |
@@ -183,26 +183,23 @@ finance 返回 `state: unavailable` 和原因时，旧作业、尚无成功结�
 
 ### 研究计划
 
-沿用上表的前缀、管理员权限和同源校验。`research.v2` 与 `research.v3` 请求整体上限保持 16 KiB，`research.v4` 矩阵/GPU 声明允许最高 64 KiB `content`（控制接口保持 16 KiB 上限）。只接受下面的操作，没有任意脚本、凭据、上传目的地或交易入口。协议由 [Finance 编译器](https://github.com/viramoon/finance/blob/main/docs/distributed-research.md) 定义。
+研究任务唯一投递入口是 Google Drive 的 `research-in`。Web 只提供 `GET /api/v1/research/plans`。GET 和 HEAD 均要求管理员 Bearer 或同源会话，成功和错误响应都带 `Cache-Control: no-store`。未登录返回 401，来源不符返回 403。计划提交返回 405，已移除的预览、控制路径返回 404。网关不会向 Finance 发送这些写请求。
 
-| 方法与路径 | 输入与回执 |
+`StudyIndex.items` 最多 64 条。读取不触发补数、同步或启动会话，也不访问任务载荷、云盘凭据、行情库或私有报告。网关核验每条 `plan.canonical` 的规范 JSON 和 SHA-256 小写十六进制摘要 `plan.digest`。每条上限为 16 KiB，历史矩阵任务 `research.v4` 上限为 64 KiB。嵌套的 `StudyPreview` 仅描述只读计划。
+
+| 记录类型 | 身份与状态 |
 | --- | --- |
-| `POST /research/plans/preview` | `StudyDocument` 只有一个字符串 `content`。传原始 JSON 文本，保留顺序和重复键供编译器校验。返回 `StudyPreview`，含研究代号、版本、规范文本、内容摘要、总尝试上限和轮数（`v4` 另含 `schema_version`、`task_type`、`request_id` 与 `lifecycle_stage`）。没有登记副作用 |
-| `POST /research/plans` | 用同一份文档登记。相同代号及版本只能绑定同一内容。登记成功返回 `StudyEntry`，表明本地已接受请求。以同步时间、参数进度及验收状态区分等待、执行与完成 |
-| `GET /research/plans` | 读取 `StudyIndex.items` 内的版本、修订、状态、动作历史及可选进度。没有同修订进度时显示未确认。读取不触发同步或运行 |
-| `POST /research/plans/control` | `StudyControl` 绑定 `digest`、`expected_revision`、`action`、`value`。状态动作 `pause`、`resume`、`cancel` 带零值，`priority` 改顺序，`lower_budget` 仅下调该计划总尝试数。最后一条动作保留给取消。取消后不得恢复 |
+| `colab-task.v1` | `plan.research_id` 为任务名。用规范文本内的 `manifest_sha256` 唯一定位原始任务，同名冲突可同时显示。进度必填，`state` 与 `progress.status` 一致。按[阶段与计数](studies.md#核对-drive-任务)核对 IBKR、ThetaData、云端和 Colab 状态。可选回执仅含摘要 |
+| `research.v2` 和 `research.v3` | 按研究代号和版本定位。保留日线 19 字段以及[七种历史事件模板](studies.md#为真实数据确认映射)的 30 字段。费用、UTC 纳秒和统计小数保留原始十进制文本 |
+| `research.v4` | 四类矩阵或 GPU 研究保留固定版本的 `ObjectRef`，核对可选的 `schema_version`、`task_type`、`request_id`、`lifecycle_stage`。费用、容差和算力额度保留原始十进制文本 |
 
-`research.v2` 仍限 19 字段与日线模板。`research.v3` 限 30 字段、[七种事件模板](studies.md#为真实数据确认映射)与 CPU 执行。`research.v4` 支持 `factor_mining`、`factor_correlation`、`deep_learning_factor`、`factor_combination_search` 四类矩阵与 GPU 研究任务（`matrix_mode`、`gpu_policy`、固定版本 `ObjectRef` 引用、防跨窗标签泄漏 `purge_bars >= label_horizon_bars`，禁止 JSON 浮点数、`latest` 可变版本与 `.pkl` / `torch.load` 等不安全序列化标识）。费用、容差与算力额度用原始十进制字符串，UTC 纳秒按十进制字符串传输，绝不先转浮点。新 v3 须与当前同版可读卡相符，预览后的登记再次核对。恢复、调整优先级先回读摘要对应的声明再核验。列表、暂停、降低预算和撤回无须读取资料。资料缺失、损坏或关闭使用资料库的 503 响应，未匹配卡片、无派生许可或刷新告警为 403 `study_not_permitted`。
-
-每次修改使用刚回读的修订。若发生超时、断线或无效回执，先读列表。登记按摘要、代号及版本核对，控制按摘要及原修订的下一条动作和值核对。仅在确认未落账且仍有需要时由用户重试同一内容。并发写入产生的其他修订需要重新确认。不要把新修订代入旧请求自动重发。暂停和取消经独立同步送达，离线尝试可能在安全点或租约截止才停止。
-
-先重放动作核对控制状态和当前修订。进度与控制状态冲突时省略该条的 `progress`，保留已核对的声明和控制流水。暂停后可以保留重新核验的已有报告。活动计划的尝试上限已降到零时，不接受排队或运行中的进度，已有终评与缺口仍可核对。取消后只保留不带报告、绩效或候选的取消、冲突和许可诊断。声明或控制流水不一致仍报 502。
+以下规则仅适用于历史研究。先重放动作核对控制状态和当前修订。进度与控制状态冲突时省略该条的 `progress`，保留已核对的声明和控制流水。暂停后可以保留重新核验的已有报告。活动计划的尝试上限已降到零时，不接受排队或运行中的进度，已有终评与缺口仍可核对。取消后只保留不带报告、绩效或候选的取消、冲突和许可诊断。声明或控制流水不一致仍报 502。
 
 进度显示同步时刻、已验收及待验的参数、失败与冲突、许可状态和匿名会话贡献。会话计数不提供设备身份。只有可核对的完成记录才显示报告引用和结论。指标保留十进制原文，缺失的 Rank IC 显示未知，模拟与真实输入分开。证据缺口和冲突需要另行复核。报告不能授予任何执行权限。
 
-日线完成时只接受 `finding`。事件完成时只接受至少一条有效观察的 `event_finding`，连同来源、代码、开发和留出分区摘要及适用的事件检查点。若有效数不足滚动窗，`score` 为空。事件 `blocked/no_score` 只接受 `event_gaps` 的验证或留出阶段、数量和闭集排除计数，无绩效、报告或结论。`research.v4` 完成时只接受 `matrix_finding`，网关严格复核分片完成数（`completed_shards == total_shards`）、误差不超容差（`max_abs_error <= abs_tol`、`max_rel_error <= rel_tol`）、GPU/CPU 分配档位与显存、单资产禁止输出截面 `rank_ic` 以及产出的固定版本 `emitted_refs`。见[匹配、回链与退化](studies.md#结果与退化)。
+日线完成时只接受 `finding`。事件完成时只接受至少一条有效观察的 `event_finding`，连同来源、代码、开发和留出分区摘要及适用的事件检查点。若有效数不足滚动窗，`score` 为空。事件 `blocked/no_score` 只接受 `event_gaps` 的验证或留出阶段、数量和闭集排除计数，无绩效、报告或结论。矩阵任务完成时只接受 `matrix_finding`。核对分片数、绝对与相对误差上限、分配档位、显存和固定版本产出 `emitted_refs`。单资产不返回截面 `rank_ic`。见[匹配、回链与退化](studies.md#结果与退化)。
 
-无效声明返回 422，过大请求返回 413，未知控制目标返回 404，内容、修订或预算冲突返回 409。未接入该版本的列表或登记返回 503。回执摘要、审计序列或报告字段不一致返回 502。网关仅返回固定错误，不回显请求、上游诊断或文件位置。写入 504 要先回读。参见[接口决策](adr/ADR-0003-research-inbox.md)。
+Finance 缺少列表接口或暂时不可用返回 503，读取超时返回 504。重复身份、摘要不符或不可信结果返回 502。网关仅返回固定错误，不回显上游诊断或文件位置。参见[只读接口决策](adr/ADR-0006-drive-study-status.md)。
 
 ### Paper 分钟策略库
 

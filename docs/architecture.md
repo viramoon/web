@@ -58,7 +58,7 @@ W2a 使用从 [finance 来源提交](../openapi/finance.commit) 生成的客户�
 - F1 行情协议 `1.0`。标的、事件与能力的 JSON Schema 及样本 `examples.json` 来自 [`protocol/v1/`](https://github.com/viramoon/finance/tree/b21f24150dae968a147b57eefbe4ffde0f3b4809/protocol/v1)。
 - F10a 的市场 WS 数据帧使用 finance 导出的 [1.0 schema](../openapi/finance.market-ws.schema.json)。浏览器订阅命令和 web 控制帧由网关契约定义。
 - F2 StrategyBundle v1，`apiVersion` 为 `fertile.finance/strategy/v1`。F6 在 Bundle schema 与组件注册表中补充了指标类型及参数规则。[锁定版本的策略 schema 和注册表](https://github.com/viramoon/finance/tree/fc5e153e9727181f5748659c0610b2fbc2b49769/strategies/schema)
-- [研究计划](api.md#研究计划)复用研究组熔断和 `strategy_research` 权限。客户端的正文由 Finance 原样校验。Web 核对摘要、修订流水、参数范围和结论类型，不持有计算租约、数据授权或同步凭据。结果来自已验收的脱敏投影。[设计及回退](adr/ADR-0003-research-inbox.md)
+- [研究计划](api.md#研究计划)复用研究组熔断和 `strategy_research` 管理员权限。Web 仅调用生成客户端的 `list_studies`，核对 Drive 摘要及历史版本的修订流水、参数范围和结论类型。[设计及回退](adr/ADR-0006-drive-study-status.md)
 - PaperStrategy 固定计划使用 `fertile.finance/paper-strategy/v1`，角色模板使用 `fertile.finance/paper-strategy/v2`。模板的开发标的与逐次回测分配仅供核对，运行绑定和审批留在部署机。网关复用 `strategy_research` 管理员权限，经生成客户端把文档交给 finance 编译器。仅 finance 持有私有缓存。云盘同步独立运行，登记不会启动同步、决策或下单。[接口与写入核对](api.md#paper-分钟策略库)
 
 `web export-openapi` 在根级声明常用的管理员 Bearer 或会话认证，逐操作保留例外。原先没有凭据要求的操作显式输出 `security: []`。具备匿名与管理员分支、单一凭据或不同顺序的操作保留各自声明。导出时共享完全相同的响应对象和标量约束，保留不同的说明、响应头和媒体类型。OpenAPI 3.1 的非空纯字符串枚举已限定类型，仅在定义与分支中省略这类重复的字符串类型。混合枚举、空集合、可空类型和示例保持原状。生成式契约快照大小上限与总仓策略对齐为 1 MiB（普通文件仍为 256 KiB）。导出测试还原共享引用、枚举及继承关系，逐操作核对有效权限和完整响应。运行时鉴权仍由每条路由独立执行。
@@ -77,9 +77,9 @@ W16 经生成客户端建立 finance 的 F16 WebSocket 和 SSE，恢复快照使
 
 ## 受权阅读与研究计划
 
-[研究计划](studies.md)沿用生成的 Finance 客户端和同一收件箱。新事件声明先按当前受管快照校验卡片、原表和许可。读锁覆盖单次上游提交。授权与数据可能在预览后变更，重新登记和恢复均须复查。查询、暂停、降低预算和撤回独立于阅读文件。Web 不保存私有数据分区、同步凭据或揭示账本。
+[研究任务](studies.md)仅通过 Google Drive 的 `research-in` 下发。上游负责校验、按需补数、云端回读和 Colab 执行。Web 只读获取 Finance 的受限摘要，不提供提交、预览或控制入口。状态查询独立于阅读副本。网关不接收任务载荷，不读取行情分区、同步凭据或私有报告。生产机状态仍由独立快照提供。
 
-发布工具将来源、列类型和单位绑定到卡片，动态派生许可绑定到索引与读取凭据。任务计划、切分、计算代码、冻结回执和独立报告归 Finance。网关逐修订核对动作、尝试数、闭集缺口和精确数值。从事件报告不能推导因子晋级或交易授权。见[ADR-0005](adr/ADR-0005-study-evidence.md)。
+发布工具将来源、列类型和单位绑定到卡片，动态派生许可绑定到索引与读取凭据。锁仅覆盖阅读副本的一致性检查。历史日线、事件和矩阵报告仍逐修订核对动作和尝试数，按版本复核缺口、分片和精确数值。从报告不能推导因子晋级或交易授权。见[历史证据规则](adr/ADR-0005-study-evidence.md)。
 
 ## 集成控制面
 

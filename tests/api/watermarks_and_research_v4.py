@@ -534,6 +534,28 @@ def run_two_process_finance_verification(web_bin, finance_bin):
         scr_path.write_text(json.dumps(screener_doc), encoding="utf-8")
         scr_path.chmod(0o600)
 
+        # Preload a v4 history on the isolated, pinned Finance CLI before Web starts.
+        def fixture(action, body):
+            result = subprocess.run(
+                [finance_bin, "research", action, research_root],
+                input=json.dumps(body).encode(), env={}, capture_output=True, timeout=10, check=True,
+            )
+            return json.loads(result.stdout)
+
+        v4 = synthetic_v4_plan("factor_combination_search")
+        raw_doc = {"content": json.dumps(v4)}
+        registered = fixture("register", raw_doc)
+        assert registered["plan"]["schema_version"] == "research.v4"
+        assert registered["lifecycle_stage"] == "registered"
+        control = {
+            "digest": registered["plan"]["digest"],
+            "expected_revision": 0,
+            "action": "lower_budget",
+            "value": 20,
+        }
+        lowered = fixture("control", control)
+        assert lowered["attempt_limit"] == 20
+
         finance_port = free_port()
         fin_proc = subprocess.Popen(
             [finance_bin, "serve-isolated", str(data_root), str(research_root), str(finance_port)],
@@ -591,40 +613,16 @@ def run_two_process_finance_verification(web_bin, finance_bin):
                 code, _, _ = http_call(f"{base}/api/v1/research/library?limit=5", headers=admin)
                 assert code == 422, code
 
-                # 5. research.v4 preview, register, list, lower_budget (>17), and cancel across real processes!
-                v4 = synthetic_v4_plan("factor_combination_search")
-                raw_doc = {"content": "\n" + json.dumps(v4, indent=2) + "\n"}
-                code, _, preview = http_call(
-                    f"{base}/api/v1/research/plans/preview",
-                    method="POST",
-                    body=raw_doc,
-                    headers=admin,
-                )
-                assert code == 200 and preview["schema_version"] == "research.v4", (code, preview)
-
-                code, _, entry = http_call(
-                    f"{base}/api/v1/research/plans",
-                    method="POST",
-                    body=raw_doc,
-                    headers=admin,
-                )
-                assert code == 200 and entry["lifecycle_stage"] == "registered", (code, entry)
-
-                code, _, lowered = http_call(
-                    f"{base}/api/v1/research/plans/control",
-                    method="POST",
-                    body={
-                        "digest": preview["digest"],
-                        "expected_revision": 0,
-                        "action": "lower_budget",
-                        "value": 20,
-                    },
-                    headers=admin,
-                )
-                assert code == 200 and lowered["attempt_limit"] == 20, (code, lowered)
-
-                code, _, listed = http_call(f"{base}/api/v1/research/plans", headers=admin)
-                assert code == 200 and len(listed["items"]) == 1, (code, listed)
+                # 5. Historical v4 and its lower_budget journal survive the removed writes.
+                plans = f"{base}/api/v1/research/plans"
+                for suffix, body, expected in (
+                    ("/preview", raw_doc, 404), ("", raw_doc, 405), ("/control", control, 404)
+                ):
+                    code, _, _ = http_call(plans + suffix, method="POST", body=body, headers=admin)
+                    assert code == expected, (suffix, code)
+                code, headers, listed = http_call(plans, headers=admin)
+                assert code == 200 and headers["cache-control"] == "no-store", code
+                assert listed == {"items": [lowered]}, listed
             finally:
                 web_proc.terminate()
                 web_proc.wait(timeout=5)

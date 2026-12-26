@@ -114,36 +114,15 @@ async fn gateway(stub: Router, path: &Path) -> Gateway {
     web
 }
 
-fn compiler(body: &Value) -> Value {
-    let doc: Value = serde_json::from_str(body["content"].as_str().unwrap()).unwrap();
-    assert_eq!(*body, raw(&doc), "must forward original text");
-    doc
-}
-
 #[tokio::test]
-async fn publisher_and_gateway_bind_seven_templates_and_keep_read_only_inputs_separate() {
+async fn publisher_and_gateway_keep_all_seven_templates_read_only() {
     let tmp = tempfile::tempdir().unwrap();
     let path = publication(tmp.path());
-    let directory = path.parent().unwrap().to_owned();
-    let stub = Router::new()
-        .route(
-            STUDY_PREVIEW,
-            post(|h: HeaderMap, Json(body): Json<Value>| async move {
-                assert_finance_headers(&h);
-                Json(mapped_plan(&compiler(&body)))
-            }),
-        )
-        .route(
-            STUDIES,
-            post(move |h: HeaderMap, Json(body): Json<Value>| async move {
-                assert_finance_headers(&h);
-                assert!(fs::File::open(directory).unwrap().try_lock().is_err());
-                Json(mapped_entry(&compiler(&body)))
-            }),
-        );
-    let web = gateway(stub, &path).await;
+    let web = gateway(Router::new(), &path).await;
     let data = web.get(LIBRARY).await;
     assert_eq!(data["cards"].as_array().unwrap().len(), 13);
+    let mut synthetic_items = vec![];
+    let mut historical_items = vec![];
     for id in [
         "prediction-audit-v1",
         "drawdown-audit-v1",
@@ -157,49 +136,30 @@ async fn publisher_and_gateway_bind_seven_templates_and_keep_read_only_inputs_se
         let c = card(&data, id);
         assert_eq!(c["study_ready"], true, "{id}");
         assert_eq!(c["baseline"], "基准口径由研究者核对");
-        for synthetic in [true, false] {
+        for (synthetic, items) in [(true, &mut synthetic_items), (false, &mut historical_items)] {
             let doc = declaration(c, synthetic);
-            let actual = web
-                .json(
-                    web.admin(Request::post(STUDY_PREVIEW)),
-                    raw(&doc),
-                    StatusCode::OK,
-                )
-                .await;
-            assert_eq!(actual, mapped_plan(&doc));
-            let registered = web
-                .json(web.admin(Request::post(STUDIES)), raw(&doc), StatusCode::OK)
-                .await;
-            assert_eq!(registered, mapped_entry(&doc));
+            for path in [STUDY_PREVIEW, STUDIES] {
+                removed(&web, path, raw(&doc)).await;
+            }
+            items.push(mapped_entry(&doc));
         }
     }
     for id in ["legacy", "gaps", "partial", "guide", "refuted"] {
         let c = card(&data, id);
         if id == "legacy" {
             assert!(c.get("study_ready").is_none());
-            assert_eq!(
-                web.json(
-                    web.admin(Request::post(STUDIES)),
-                    raw(&declaration(c, true)),
-                    StatusCode::OK
-                )
-                .await,
-                mapped_entry(&declaration(c, true))
-            );
+            let doc = declaration(c, true);
+            removed(&web, STUDIES, raw(&doc)).await;
+            synthetic_items.push(mapped_entry(&doc));
         } else {
             assert_eq!(c["study_ready"], false);
         }
         for path in [STUDY_PREVIEW, STUDIES] {
-            let denied = web
-                .json(
-                    web.admin(Request::post(path)),
-                    raw(&declaration(c, false)),
-                    StatusCode::FORBIDDEN,
-                )
-                .await;
-            assert_eq!(denied["error"]["code"], "study_not_permitted");
+            removed(&web, path, raw(&declaration(c, false))).await;
         }
     }
+    check_index(json!(synthetic_items), StatusCode::OK).await;
+    check_index(json!(historical_items), StatusCode::OK).await;
     fs::File::open(path.parent().unwrap())
         .unwrap()
         .try_lock()
@@ -245,12 +205,7 @@ async fn reject_drift_unsafe_declarations_and_disguised_real_writes_before_forwa
     ] {
         let mut changed = doc.clone();
         changed[key] = value;
-        web.json(
-            web.admin(Request::post(STUDIES)),
-            raw(&changed),
-            StatusCode::FORBIDDEN,
-        )
-        .await;
+        removed(&web, STUDIES, raw(&changed)).await;
     }
     for (key, value) in [
         ("card_digest", json!("A".repeat(64))),
@@ -277,12 +232,8 @@ async fn reject_drift_unsafe_declarations_and_disguised_real_writes_before_forwa
     ] {
         let mut changed = doc.clone();
         changed[key] = value;
-        web.json(
-            web.admin(Request::post(STUDIES)),
-            raw(&changed),
-            StatusCode::UNPROCESSABLE_ENTITY,
-        )
-        .await;
+        removed(&web, STUDIES, raw(&changed)).await;
+        check_index(json!([mapped_entry(&changed)]), StatusCode::BAD_GATEWAY).await;
     }
     let content = doc.to_string();
     for duplicate in [
@@ -291,18 +242,17 @@ async fn reject_drift_unsafe_declarations_and_disguised_real_writes_before_forwa
         r#""seed":1"#,
     ] {
         let altered = format!("{},{}{}", &content[..content.len() - 1], duplicate, "}");
-        web.json(
-            web.admin(Request::post(STUDIES)),
-            json!({"content":altered}),
-            StatusCode::UNPROCESSABLE_ENTITY,
-        )
-        .await;
+        removed(&web, STUDIES, json!({"content":altered})).await;
+        let mut item = mapped_entry(&doc);
+        item["plan"]["digest"] = json!(format!("{:x}", Sha256::digest(altered.as_bytes())));
+        item["plan"]["canonical"] = json!(altered);
+        check_index(json!([item]), StatusCode::BAD_GATEWAY).await;
     }
     assert_eq!(writes.load(Ordering::SeqCst), 0);
 }
 
 #[tokio::test]
-async fn losing_the_card_after_preview_closes_submission_but_never_blocks_stops() {
+async fn card_withdrawal_preserves_the_independent_index_and_cannot_enable_writes() {
     use std::os::unix::fs::OpenOptionsExt;
     let tmp = tempfile::tempdir().unwrap();
     let path = publication(tmp.path());
@@ -311,61 +261,15 @@ async fn losing_the_card_after_preview_closes_submission_but_never_blocks_stops(
     let old = mapped_entry(&spec);
     let index = json!({"items":[old]});
     let response = index.clone();
-    let sent = Arc::new(AtomicUsize::new(0));
-    let seen = sent.clone();
-    let controlled = old.clone();
-    let stub = Router::new()
-        .route(
-            STUDIES,
-            get(move || async move { Json(response) }).post(move || async move {
-                seen.fetch_add(1, Ordering::SeqCst);
-                Json(entry())
-            }),
-        )
-        .route(
-            STUDY_PREVIEW,
-            post(|Json(body): Json<Value>| async move { Json(mapped_plan(&compiler(&body))) }),
-        )
-        .route(
-            STUDY_CONTROL,
-            post(move |Json(c): Json<Value>| async move {
-                let mut next = controlled;
-                next["revision"] = json!(1);
-                next["actions"] = json!([{"revision":1,"created":1704067201,
-                "action":c["action"], "value":c["value"]}]);
-                match c["action"].as_str().unwrap() {
-                    "pause" => next["state"] = json!("paused"),
-                    "cancel" => next["state"] = json!("cancelled"),
-                    "lower_budget" => next["attempt_limit"] = c["value"].clone(),
-                    "priority" => next["priority"] = c["value"].clone(),
-                    _ => panic!("unexpected control"),
-                }
-                Json(next)
-            }),
-        );
+    let stub = Router::new().route(STUDIES, get(move || async move { Json(response) }));
     let web = gateway(stub, &path).await;
     let update = |action: &str| {
         json!({"digest":old["plan"]["digest"],"action":action,
         "expected_revision":0, "value": if action=="priority" {8} else {0}})
     };
-    assert_eq!(
-        web.json(
-            web.admin(Request::post(STUDY_PREVIEW)),
-            raw(&spec),
-            StatusCode::OK
-        )
-        .await,
-        old["plan"]
-    );
-    assert_eq!(
-        web.json(
-            web.admin(Request::post(STUDY_CONTROL)),
-            update("priority"),
-            StatusCode::OK
-        )
-        .await["priority"],
-        8
-    );
+    assert_eq!(web.get(STUDIES).await, index);
+    removed(&web, STUDY_PREVIEW, raw(&spec)).await;
+    removed(&web, STUDY_CONTROL, update("priority")).await;
     let marker = path.with_added_extension("status");
     fs::File::options()
         .write(true)
@@ -378,12 +282,8 @@ async fn losing_the_card_after_preview_closes_submission_but_never_blocks_stops(
     let stale = web.get(LIBRARY).await;
     assert_eq!(stale["stale_reason"], "source_changed");
     assert_eq!(card(&stale, "news-window-v1")["study_ready"], false);
-    web.json(
-        web.admin(Request::post(STUDIES)),
-        raw(&spec),
-        StatusCode::FORBIDDEN,
-    )
-    .await;
+    removed(&web, STUDIES, raw(&spec)).await;
+    assert_eq!(web.get(STUDIES).await, index);
     let result = Command::new("python3")
         .args(["-I", "-B", "scripts/research_library.py", "--revoke"])
         .arg(&path)
@@ -391,45 +291,26 @@ async fn losing_the_card_after_preview_closes_submission_but_never_blocks_stops(
         .unwrap();
     assert!(result.status.success());
     assert!(!path.exists());
-    for input in [
-        spec.clone(),
-        declaration(card(&contents, "news-window-v1"), true),
-    ] {
-        for path in [STUDIES, STUDY_PREVIEW] {
-            let error = web
-                .json(
-                    web.admin(Request::post(path)),
-                    raw(&input),
-                    StatusCode::SERVICE_UNAVAILABLE,
-                )
-                .await;
-            assert_eq!(error["error"]["code"], "library_unavailable");
-            assert!(
-                !error
-                    .to_string()
-                    .contains(spec["card_digest"].as_str().unwrap())
-            );
-        }
-    }
-    assert_eq!(sent.load(Ordering::SeqCst), 0);
-    for action in ["priority", "resume"] {
-        web.json(
-            web.admin(Request::post(STUDY_CONTROL)),
-            update(action),
+    let error = web
+        .json(
+            web.admin(Request::get(LIBRARY)),
+            Value::Null,
             StatusCode::SERVICE_UNAVAILABLE,
         )
         .await;
+    assert_eq!(error["error"]["code"], "library_unavailable");
+    assert!(
+        !error
+            .to_string()
+            .contains(spec["card_digest"].as_str().unwrap())
+    );
+    for input in [spec, declaration(card(&contents, "news-window-v1"), true)] {
+        for path in [STUDIES, STUDY_PREVIEW] {
+            removed(&web, path, raw(&input)).await;
+        }
+    }
+    for action in ["priority", "resume", "pause", "lower_budget", "cancel"] {
+        removed(&web, STUDY_CONTROL, update(action)).await;
     }
     assert_eq!(web.get(STUDIES).await, index);
-    for action in ["pause", "lower_budget", "cancel"] {
-        let ack = web
-            .json(
-                web.admin(Request::post(STUDY_CONTROL)),
-                update(action),
-                StatusCode::OK,
-            )
-            .await;
-        assert_eq!(ack["actions"][0]["action"], action);
-        assert_eq!(ack["plan"], old["plan"]);
-    }
 }

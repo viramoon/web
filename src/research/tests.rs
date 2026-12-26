@@ -534,15 +534,7 @@ async fn research_requires_administrator_and_session_csrf_before_proxying() {
             assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
         }
     }
-    for path in [
-        STRATEGIES,
-        VALIDATE,
-        PAPER,
-        PAPER_VALIDATE,
-        STUDIES,
-        STUDY_PREVIEW,
-        STUDY_CONTROL,
-    ] {
+    for path in [STRATEGIES, VALIDATE, PAPER, PAPER_VALIDATE] {
         web.json(Request::post(path), Value::Null, StatusCode::UNAUTHORIZED)
             .await;
     }
@@ -564,7 +556,7 @@ async fn research_requires_administrator_and_session_csrf_before_proxying() {
     let csrf =
         serde_json::from_slice::<Value>(&to_bytes(login.into_body(), 4096).await.unwrap()).unwrap();
     let csrf = csrf["csrf_token"].as_str().unwrap();
-    for path in [PAPER, PAPER_VALIDATE, STUDIES, STUDY_PREVIEW, STUDY_CONTROL] {
+    for path in [PAPER, PAPER_VALIDATE] {
         let without_token = Request::post(path)
             .header(header::COOKIE, &cookie)
             .header(header::ORIGIN, ORIGIN);

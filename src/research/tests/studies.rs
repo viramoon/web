@@ -43,58 +43,87 @@ fn pause() -> Value {
     json!({"digest":plan()["digest"],"action":"pause","expected_revision":0,"value":0})
 }
 
-fn paused() -> Value {
-    let mut item = entry();
-    item["state"] = json!("paused");
-    item["revision"] = json!(1);
-    item["actions"] = json!([{"revision":1,"action":"pause","value":0,"created":1700000000}]);
-    item
+pub(super) const STUDY_PREVIEW: &str = "/api/v1/research/plans/preview";
+pub(super) const STUDY_CONTROL: &str = "/api/v1/research/plans/control";
+
+fn removed_status(path: &str) -> StatusCode {
+    if path == STUDIES {
+        StatusCode::METHOD_NOT_ALLOWED
+    } else {
+        StatusCode::NOT_FOUND
+    }
+}
+
+pub(super) async fn removed(web: &Gateway, path: &str, body: Value) {
+    let resp = web
+        .send(
+            web.admin(Request::post(path))
+                .header(header::CONTENT_TYPE, "application/json"),
+            body.to_string(),
+        )
+        .await;
+    assert_eq!(resp.status(), removed_status(path), "{path}");
+    let bytes = to_bytes(resp.into_body(), 1024).await.unwrap();
+    if path == STUDIES {
+        assert!(bytes.is_empty());
+    } else {
+        assert_eq!(
+            serde_json::from_slice::<Value>(&bytes).unwrap()["error"]["code"],
+            "not_found"
+        );
+    }
+}
+
+pub(super) async fn check_index(items: Value, expected: StatusCode) {
+    let body = json!({"items":items});
+    let source = body.clone();
+    let web = Gateway::new(Router::new().route(
+        STUDIES,
+        get(move |headers: HeaderMap| async move {
+            assert_finance_headers(&headers);
+            Json(source)
+        }),
+    ))
+    .await;
+    let response = web
+        .json(web.admin(Request::get(STUDIES)), Value::Null, expected)
+        .await;
+    if expected.is_success() {
+        assert_eq!(response, body);
+    } else {
+        assert_eq!(response["error"]["code"], "finance_invalid_response");
+        assert!(!response.to_string().contains("private-"));
+        assert!(!response.to_string().contains("canonical"));
+    }
 }
 
 #[tokio::test]
-async fn same_text_reaches_compiler_and_private_responses_retain_exact_evidence() {
-    let stub = Router::new()
-        .route(
-            STUDY_PREVIEW,
-            post(|h: HeaderMap, Json(v): Json<Value>| async move {
-                assert_finance_headers(&h);
-                assert_eq!(v, document());
-                Json(plan())
-            }),
-        )
-        .route(
-            STUDIES,
-            get(|h: HeaderMap| async move {
-                assert_finance_headers(&h);
-                Json(json!({"items":[completed()]}))
-            })
-            .post(|h: HeaderMap, Json(v): Json<Value>| async move {
-                assert_finance_headers(&h);
-                assert_eq!(v, document());
-                Json(entry())
-            }),
-        )
-        .route(
-            STUDY_CONTROL,
-            post(|h: HeaderMap, Json(v): Json<Value>| async move {
-                assert_finance_headers(&h);
-                assert_eq!(v, pause());
-                Json(paused())
-            }),
-        );
+async fn retired_routes_cannot_reach_finance_and_private_reads_retain_exact_evidence() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let seen = calls.clone();
+    let stub = Router::new().fallback(move |method: Method, uri: Uri, h: HeaderMap| async move {
+        seen.fetch_add(1, Ordering::SeqCst);
+        assert_eq!(method, Method::GET);
+        assert_eq!(uri, STUDIES);
+        assert_finance_headers(&h);
+        Json(json!({"items":[completed()]}))
+    });
     let web = Gateway::new(stub).await;
-    for (path, body, expected) in [
-        (STUDY_PREVIEW, document(), plan()),
-        (STUDIES, document(), entry()),
-        (STUDY_CONTROL, pause(), paused()),
-        (STUDY_CONTROL, pause(), paused()),
+    for (path, body) in [
+        (STUDY_PREVIEW, document()),
+        (STUDIES, document()),
+        (STUDY_CONTROL, pause()),
+        (STUDY_CONTROL, pause()),
     ] {
-        let actual = web
-            .json(web.admin(Request::post(path)), body, StatusCode::OK)
-            .await;
-        assert_eq!(actual, expected);
+        removed(&web, path, body).await;
+        assert_eq!(
+            web.send(Request::post(path), Body::empty()).await.status(),
+            removed_status(path)
+        );
     }
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
     assert_eq!(web.get(STUDIES).await, json!({"items":[completed()]}));
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
 }
 
 #[tokio::test]
@@ -117,7 +146,7 @@ async fn reject_envelope_ambiguity_and_unsafe_controls_before_upstream() {
                 body,
             )
             .await;
-        assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(resp.status(), removed_status(path));
     }
     for (key, v) in [
         ("action", json!("raise_budget")),
@@ -129,91 +158,60 @@ async fn reject_envelope_ambiguity_and_unsafe_controls_before_upstream() {
     ] {
         let mut body = pause();
         body[key] = v;
-        web.json(
-            web.admin(Request::post(STUDY_CONTROL)),
-            body,
-            StatusCode::UNPROCESSABLE_ENTITY,
-        )
-        .await;
+        removed(&web, STUDY_CONTROL, body).await;
     }
     for path in [STUDIES, STUDY_PREVIEW, STUDY_CONTROL] {
-        web.json(
-            web.admin(Request::post(path)),
-            json!({"content":" ".repeat(16384)}),
-            StatusCode::PAYLOAD_TOO_LARGE,
-        )
-        .await;
+        removed(&web, path, json!({"content":" ".repeat(16384)})).await;
     }
 }
 
 #[tokio::test]
-async fn duplicate_plan_keys_are_not_normalized_by_gateway_and_errors_are_private() {
-    let stub=Router::new()
-        .route(STUDY_PREVIEW,post(|Json(body):Json<Value>|async move {
-            assert_eq!(body["content"],r#"{"seed":1,"seed":2}"#);
-            (StatusCode::UNPROCESSABLE_ENTITY,Json(json!({"error":{"code":"private-source","message":"private-detail"}})))
-        }))
-        .route(STUDY_CONTROL,post(||async{
-            (StatusCode::CONFLICT,Json(json!({"error":{"code":"private-source","message":"private-detail","path":"private-path"}})))
-        }));
-    let web = Gateway::new(stub).await;
-    for (path, body, status, code) in [
+async fn unsupported_finance_versions_and_read_errors_are_private() {
+    for (status, expected, code) in [
         (
-            STUDY_PREVIEW,
-            json!({"content":r#"{"seed":1,"seed":2}"#}),
-            StatusCode::UNPROCESSABLE_ENTITY,
-            "invalid_study",
-        ),
-        (
-            STUDY_CONTROL,
-            pause(),
-            StatusCode::CONFLICT,
-            "study_conflict",
-        ),
-        (
-            STUDIES,
-            document(),
+            StatusCode::NOT_FOUND,
             StatusCode::SERVICE_UNAVAILABLE,
             "study_unavailable",
         ),
+        (
+            StatusCode::METHOD_NOT_ALLOWED,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "study_unavailable",
+        ),
+        (
+            StatusCode::CONFLICT,
+            StatusCode::BAD_GATEWAY,
+            "finance_invalid_response",
+        ),
+        (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            StatusCode::BAD_GATEWAY,
+            "finance_invalid_response",
+        ),
     ] {
-        let result = web.json(web.admin(Request::post(path)), body, status).await;
+        let stub = Router::new().route(STUDIES, get(move || async move {
+            (status, Json(json!({"error":{"code":"private-source","message":"private-detail","path":"private-path"}})))
+        }));
+        let web = Gateway::new(stub).await;
+        let result = web
+            .json(web.admin(Request::get(STUDIES)), Value::Null, expected)
+            .await;
         assert_eq!(result["error"]["code"], code);
         assert!(!result.to_string().contains("private-"));
     }
-    let old = web
-        .json(
-            web.admin(Request::get(STUDIES)),
-            Value::Null,
-            StatusCode::SERVICE_UNAVAILABLE,
-        )
-        .await;
-    assert_eq!(old["error"]["code"], "study_unavailable");
 }
 
 #[tokio::test]
-async fn uncertain_registration_and_control_are_never_retried() {
-    for (path, body) in [(STUDIES, document()), (STUDY_CONTROL, pause())] {
-        let calls = Arc::new(AtomicUsize::new(0));
-        let seen = calls.clone();
-        let web = Gateway::new(Router::new().route(
-            path,
-            post(move || async move {
-                seen.fetch_add(1, Ordering::SeqCst);
-                future::pending::<StatusCode>().await
-            }),
-        ))
+async fn read_timeout_does_not_suggest_retrying_writes() {
+    let web = Gateway::new(Router::new().route(STUDIES, get(future::pending::<StatusCode>))).await;
+    let timeout = web
+        .json(
+            web.admin(Request::get(STUDIES)),
+            Value::Null,
+            StatusCode::GATEWAY_TIMEOUT,
+        )
         .await;
-        let timeout = web
-            .json(
-                web.admin(Request::post(path)),
-                body,
-                StatusCode::GATEWAY_TIMEOUT,
-            )
-            .await;
-        assert_eq!(calls.load(Ordering::SeqCst), 1);
-        assert_eq!(timeout["error"]["message"], STUDY_TIMEOUT);
-    }
+    assert_eq!(timeout["error"]["message"], "Research read timed out");
 }
 
 #[tokio::test]
@@ -241,7 +239,7 @@ async fn exact_unit_bounds_and_signed_zero_survive_the_gateway() {
 }
 
 #[tokio::test]
-async fn self_consistent_digest_does_not_authorize_invalid_preview_fields() {
+async fn self_consistent_digest_does_not_authorize_invalid_plan_fields() {
     for (name, value) in [
         ("train", json!(0)),
         ("train", json!(12)),
@@ -260,20 +258,9 @@ async fn self_consistent_digest_does_not_authorize_invalid_preview_fields() {
     ] {
         let mut spec = canonical();
         spec[name] = value;
-        let content = spec.to_string();
-        let mut preview = plan();
-        preview["digest"] = json!(format!("{:x}", Sha256::digest(content.as_bytes())));
-        preview["canonical"] = json!(content);
-        let web = Gateway::new(
-            Router::new().route(STUDY_PREVIEW, post(move || async move { Json(preview) })),
-        )
-        .await;
-        web.json(
-            web.admin(Request::post(STUDY_PREVIEW)),
-            json!({"content":content}),
-            StatusCode::BAD_GATEWAY,
-        )
-        .await;
+        let mut item = entry();
+        item["plan"] = evidence::mapped_plan(&spec);
+        check_index(json!([item]), StatusCode::BAD_GATEWAY).await;
     }
 }
 
@@ -313,65 +300,36 @@ async fn mismatched_receipts_and_untrusted_projection_fields_fail_closed() {
     ] {
         let mut invalid = completed();
         *invalid.pointer_mut(pointer).unwrap() = value;
-        let web = Gateway::new(Router::new().route(
-            STUDIES,
-            get(move || async move { Json(json!({"items":[invalid]})) }),
-        ))
-        .await;
-        let failed = web
-            .json(
-                web.admin(Request::get(STUDIES)),
-                Value::Null,
-                StatusCode::BAD_GATEWAY,
-            )
-            .await;
-        assert!(!failed.to_string().contains("private-"));
+        check_index(json!([invalid]), StatusCode::BAD_GATEWAY).await;
     }
-    let stub = Router::new()
-        .route(STUDY_CONTROL, post(|| async { Json(entry()) }))
-        .route(STUDY_PREVIEW, post(|| async { Json(plan()) }))
-        .route(STUDIES, post(|| async { Json(entry()) }));
-    let web = Gateway::new(stub).await;
     let mut other = canonical();
     other["version"] = json!(2);
-    for (path, body) in [
-        (STUDY_CONTROL, pause()),
-        (STUDIES, json!({"content":other.to_string()})),
-        (STUDY_PREVIEW, json!({"content":other.to_string()})),
-    ] {
-        web.json(
-            web.admin(Request::post(path)),
-            body,
-            StatusCode::BAD_GATEWAY,
-        )
-        .await;
-    }
+    let mut item = entry();
+    item["plan"] = evidence::mapped_plan(&other);
+    item["plan"]["version"] = json!(1);
+    check_index(json!([item]), StatusCode::BAD_GATEWAY).await;
+    check_index(json!([entry(), completed()]), StatusCode::BAD_GATEWAY).await;
 }
 
 #[test]
-fn exported_study_operations_document_auth_errors_and_exact_result_types() {
+fn exported_study_operations_document_only_authenticated_reads_and_exact_result_types() {
     let spec = crate::openapi();
-    for (path, method, id) in [
-        (STUDIES, "get", "list_studies"),
-        (STUDIES, "post", "register_study"),
-        (STUDY_PREVIEW, "post", "preview_study"),
-        (STUDY_CONTROL, "post", "control_study"),
-    ] {
-        let op = &spec["paths"][path][method];
-        assert_eq!(op["operationId"], id);
-        assert_eq!(
-            op["security"],
-            json!([{"adminBearer":[]},{"adminSession":[]}])
-        );
-        for code in ["401", "403", "502", "503", "504"] {
-            assert!(!op["responses"][code].is_null());
-        }
-        if method == "post" {
-            assert_eq!(op["parameters"][1]["name"], "X-CSRF-Token");
-            for code in ["413", "422", "429"] {
-                assert!(!op["responses"][code].is_null());
-            }
-        }
+    let methods = &spec["paths"][STUDIES];
+    assert_eq!(methods.as_object().unwrap().len(), 1);
+    let op = &methods["get"];
+    assert_eq!(op["operationId"], "list_studies");
+    assert_eq!(
+        op["security"],
+        json!([{"adminBearer":[]},{"adminSession":[]}])
+    );
+    for code in ["401", "403", "502", "503", "504"] {
+        assert!(!op["responses"][code].is_null());
+    }
+    for path in [STUDY_PREVIEW, STUDY_CONTROL] {
+        assert!(spec["paths"].get(path).is_none());
+    }
+    for name in ["StudyControl", "StudyDocument"] {
+        assert!(spec["components"]["schemas"].get(name).is_none());
     }
     assert_eq!(
         spec["components"]["schemas"]["StudyFinding"]["properties"]["net_return"]["type"],
@@ -379,6 +337,6 @@ fn exported_study_operations_document_auth_errors_and_exact_result_types() {
     );
 }
 
-mod evidence;
-
+mod drive;
 mod events;
+mod evidence;

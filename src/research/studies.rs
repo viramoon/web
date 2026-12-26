@@ -1,97 +1,30 @@
-//! Private transport for the research inbox. Finance owns plan compilation.
-//! Never forward opaque upstream errors, local credentials or arbitrary metadata.
+//! Read-only Finance projections. Never forward opaque upstream errors,
+//! local credentials, task payloads or arbitrary metadata.
+mod drive;
 mod events;
 mod v4;
 
 use super::*;
 use crate::finance::Fault;
-use axum::extract::DefaultBodyLimit;
 use finance_client::apis::research_plans_api as upstream;
-use serde::de::DeserializeOwned;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 
-pub(crate) const STUDIES: &str = "/api/v1/research/plans";
-pub(crate) const STUDY_PREVIEW: &str = "/api/v1/research/plans/preview";
-pub(crate) const STUDY_CONTROL: &str = "/api/v1/research/plans/control";
-pub(crate) const STUDY_TIMEOUT: &str =
-    "Study update outcome unknown. Read the registered digest and revision before retrying";
+pub(super) const STUDIES: &str = "/api/v1/research/plans";
 const LIMIT: usize = 16 * 1024;
 
 pub(super) fn routes() -> Router<AppState> {
-    let documents = Router::new()
-        .route(STUDIES, get(index).post(register))
-        .route(STUDY_PREVIEW, post(preview))
-        .layer(DefaultBodyLimit::max(v4::MAX_DOC_BYTES));
-    Router::new().merge(documents).route(
-        STUDY_CONTROL,
-        post(control).layer(DefaultBodyLimit::max(LIMIT)),
-    )
+    Router::new().route(STUDIES, get(index))
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Document {
-    content: String,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Control {
-    digest: String,
-    expected_revision: u32,
-    action: String,
-    value: u32,
-}
-
-type Body = Result<Json<Box<RawValue>>, JsonRejection>;
-
-fn invalid() -> Response {
-    api_error(
-        StatusCode::UNPROCESSABLE_ENTITY,
-        "invalid_study",
-        "Invalid research request",
-    )
-}
-
-fn parse<T: DeserializeOwned>(body: Body) -> Result<T, StatusCode> {
-    let Json(raw) = body.map_err(|e| e.status())?;
-    // Decoding through Value first would collapse duplicate envelope fields.
-    if !raw.get().trim_start().starts_with('{') {
-        return Err(StatusCode::UNPROCESSABLE_ENTITY);
-    }
-    serde_json::from_str(raw.get()).map_err(|_| StatusCode::UNPROCESSABLE_ENTITY)
-}
-
-fn rejected(status: StatusCode) -> Response {
-    if status == StatusCode::PAYLOAD_TOO_LARGE {
-        api_error(status, "body_too_large", "Research request too large")
-    } else {
-        invalid()
-    }
-}
-
-fn failed(fault: Fault, write: bool, control: bool) -> Response {
+fn failed(fault: Fault) -> Response {
     use StatusCode as S;
     match fault.status {
-        S::NOT_FOUND if control => api_error(
-            S::NOT_FOUND,
-            "study_missing",
-            "Study unavailable. Read the current index",
-        ),
         S::NOT_FOUND | S::METHOD_NOT_ALLOWED => api_error(
             S::SERVICE_UNAVAILABLE,
             "study_unavailable",
             "Research plans are unavailable with this Finance version",
         ),
-        S::CONFLICT => api_error(
-            S::CONFLICT,
-            "study_conflict",
-            "Version or revision conflict. Read the current index",
-        ),
-        S::BAD_REQUEST | S::UNPROCESSABLE_ENTITY => invalid(),
-        S::PAYLOAD_TOO_LARGE => rejected(fault.status),
-        S::GATEWAY_TIMEOUT if write => api_error(fault.status, "finance_timeout", STUDY_TIMEOUT),
         S::GATEWAY_TIMEOUT => api_error(fault.status, "finance_timeout", "Research read timed out"),
         S::SERVICE_UNAVAILABLE => api_error(
             fault.status,
@@ -118,38 +51,6 @@ fn action(name: &str, value: u32) -> bool {
     }
 }
 
-// The outer document remains byte-for-byte unchanged. For permission checks
-// and comparisons, reject duplicate names (including escaped variants) before
-// looking up schema, snapshot or any identity. No legal value is a nested map.
-struct Fields(BTreeMap<String, Value>);
-
-impl<'de> Deserialize<'de> for Fields {
-    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        struct Unique;
-        impl<'de> serde::de::Visitor<'de> for Unique {
-            type Value = Fields;
-
-            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                f.write_str("a study declaration")
-            }
-
-            fn visit_map<M: serde::de::MapAccess<'de>>(
-                self,
-                mut map: M,
-            ) -> Result<Fields, M::Error> {
-                let mut fields = BTreeMap::new();
-                while let Some((key, value)) = map.next_entry()? {
-                    if fields.insert(key, value).is_some() {
-                        return Err(serde::de::Error::custom("duplicate study field"));
-                    }
-                }
-                Ok(Fields(fields))
-            }
-        }
-        d.deserialize_map(Unique)
-    }
-}
-
 fn opt_field<T>(v: &Option<Option<T>>) -> Option<&T> {
     v.as_ref().and_then(Option::as_ref)
 }
@@ -161,62 +62,36 @@ fn valid_lifecycle_stage(stage: &str) -> bool {
     )
 }
 
-fn matches_request(doc: &models::StudyDocument, plan: &models::StudyPreview) -> bool {
-    if v4::is_v4_candidate(&doc.content) {
-        return v4::compile_canonical(&doc.content)
-            .is_some_and(|(_, canonical)| canonical == plan.canonical);
-    }
-    serde_json::from_str::<Fields>(&doc.content)
-        .ok()
-        .and_then(|fields| serde_json::to_string(&fields.0).ok())
-        .is_some_and(|canonical| canonical == plan.canonical)
+fn matrix_request(entry: &models::StudyEntry) -> Option<v4::V4Request> {
+    let plan = &entry.plan;
+    let (req, canonical) = v4::compile_canonical(&plan.canonical)?;
+    (canonical == plan.canonical
+        && req.research_id == plan.research_id
+        && req.version == plan.version
+        && plan.rounds
+            == req
+                .search_space
+                .trials
+                .div_ceil(req.search_space.batch_size)
+        && plan.max_attempts == req.budget.max_attempts
+        && opt_field(&plan.schema_version).is_none_or(|s| s == v4::SCHEMA_V4)
+        && opt_field(&plan.task_type).is_none_or(|t| t == &req.task_type)
+        && opt_field(&plan.request_id).is_none_or(|id| id == &req.request_id)
+        && opt_field(&plan.lifecycle_stage).is_none_or(|stage| valid_lifecycle_stage(stage))
+        && opt_field(&entry.lifecycle_stage)
+            .is_none_or(|stage| valid_lifecycle_stage(stage) && stage != "draft"))
+    .then_some(req)
 }
 
-fn safe_preview(preview: &models::StudyPreview) -> bool {
-    let raw = &preview.canonical;
-    if format!("{:x}", Sha256::digest(raw.as_bytes())) != preview.digest {
-        return false;
-    }
-    if v4::is_v4_candidate(raw) {
-        let Some((req, canonical)) = v4::compile_canonical(raw) else {
-            return false;
-        };
-        return canonical == *raw
-            && req.research_id == preview.research_id
-            && req.version == preview.version
-            && preview.rounds
-                == req
-                    .search_space
-                    .trials
-                    .div_ceil(req.search_space.batch_size)
-            && preview.max_attempts == req.budget.max_attempts
-            && opt_field(&preview.schema_version).is_none_or(|s| s == v4::SCHEMA_V4)
-            && opt_field(&preview.task_type).is_none_or(|t| t == &req.task_type)
-            && opt_field(&preview.request_id).is_none_or(|id| id == &req.request_id)
-            && opt_field(&preview.lifecycle_stage)
-                .is_none_or(|stage| valid_lifecycle_stage(stage));
-    }
-    if raw.len() > LIMIT
-        || opt_field(&preview.schema_version).is_some()
-        || opt_field(&preview.task_type).is_some()
-        || opt_field(&preview.request_id).is_some()
-        || opt_field(&preview.lifecycle_stage).is_some()
-    {
-        return false;
-    }
-    let Ok(doc @ Value::Object(_)) = serde_json::from_str::<Value>(raw) else {
-        return false;
-    };
-    if !safe_declaration(&doc) {
+fn safe_plan(plan: &models::StudyPreview, doc: &Value) -> bool {
+    if !safe_declaration(doc) {
         return false;
     }
     let trials = doc["trials"].as_u64().unwrap();
-    doc["research_id"] == preview.research_id
-        && doc["version"] == preview.version
-        && u64::from(preview.rounds) == trials.div_ceil(doc["batch_size"].as_u64().unwrap())
-        && u64::from(preview.max_attempts) == trials + 1 + doc["retries"].as_u64().unwrap()
-        && serde_json::to_string(&doc.as_object().unwrap().iter().collect::<BTreeMap<_, _>>())
-            .is_ok_and(|s| s == *raw)
+    doc["research_id"] == plan.research_id
+        && doc["version"] == plan.version
+        && u64::from(plan.rounds) == trials.div_ceil(doc["batch_size"].as_u64().unwrap())
+        && u64::from(plan.max_attempts) == trials + 1 + doc["retries"].as_u64().unwrap()
 }
 
 fn safe_declaration(doc: &Value) -> bool {
@@ -441,40 +316,67 @@ fn matches_control(entry: &models::StudyEntry, p: &models::StudyProgress) -> boo
     }
 }
 
-fn safe_entry(entry: &mut models::StudyEntry) -> bool {
-    let Ok(doc) = serde_json::from_str::<Value>(&entry.plan.canonical) else {
-        return false;
-    };
-    if !safe_preview(&entry.plan) || !matches_journal(entry, &doc) {
-        return false;
+// Conflicting Drive manifests can share a task ID. Neither should
+// shadow a historical plan that happens to have the same name.
+#[derive(Eq, PartialEq, Ord, PartialOrd)]
+enum StudyKey {
+    Historical(String, u32),
+    Manifest(String),
+}
+
+fn checked_key(entry: &mut models::StudyEntry) -> Option<StudyKey> {
+    let plan = &entry.plan;
+    let raw = &plan.canonical;
+    if raw.len() > v4::MAX_V4_BYTES
+        || format!("{:x}", Sha256::digest(raw.as_bytes())) != plan.digest
+    {
+        return None;
     }
-    let is_v4 = doc["schema"] == v4::SCHEMA_V4;
-    if is_v4 {
-        if opt_field(&entry.lifecycle_stage)
-            .is_some_and(|stage| !valid_lifecycle_stage(stage) || stage == "draft")
-        {
-            return false;
-        }
-    } else if opt_field(&entry.lifecycle_stage).is_some() {
-        return false;
-    }
-    let Some(p) = entry.progress.as_ref().and_then(|v| v.as_deref()) else {
-        return true;
-    };
-    let valid = if is_v4 {
-        p.revision == entry.revision
-            && v4::compile_canonical(&entry.plan.canonical)
-                .is_some_and(|(req, _)| v4::valid_summary(p, &req, &entry.plan.digest))
+    let doc: Value = serde_json::from_str(raw).ok()?;
+    let matrix = if doc["schema"] == v4::SCHEMA_V4 {
+        Some(matrix_request(entry)?)
     } else {
-        safe_progress(p, &doc, entry.revision)
+        if raw.len() > LIMIT
+            || opt_field(&plan.schema_version).is_some()
+            || opt_field(&plan.task_type).is_some()
+            || opt_field(&plan.request_id).is_some()
+            || opt_field(&plan.lifecycle_stage).is_some()
+            || opt_field(&entry.lifecycle_stage).is_some()
+        {
+            return None;
+        }
+        // Byte equality also rejects duplicate keys, escaped aliases and whitespace.
+        let sorted = doc.as_object()?.iter().collect::<BTreeMap<_, _>>();
+        if serde_json::to_string(&sorted).ok()? != *raw {
+            return None;
+        }
+        if doc["schema"] == "colab-task.v1" {
+            return drive::manifest(entry, &doc).map(StudyKey::Manifest);
+        }
+        if !safe_plan(plan, &doc) {
+            return None;
+        }
+        None
+    };
+    if !matches_journal(entry, &doc) {
+        return None;
+    }
+    let key = StudyKey::Historical(plan.research_id.clone(), plan.version);
+    let Some(p) = entry.progress.as_ref().and_then(|v| v.as_deref()) else {
+        return Some(key);
+    };
+    let valid = if let Some(req) = matrix {
+        p.revision == entry.revision && v4::valid_summary(p, &req, &plan.digest)
+    } else {
+        opt_field(&p.matrix_finding).is_none() && safe_progress(p, &doc, entry.revision)
     };
     // A contradictory projection must neither override a verified stop nor
     // hide the journal, the current revision or the rest of the inbox.
     if !matches_control(entry, p) || (entry.state == "cancelled" && !valid) {
         entry.progress = None;
-        return true;
+        return Some(key);
     }
-    valid
+    valid.then_some(key)
 }
 
 fn safe_progress(p: &models::StudyProgress, doc: &Value, revision: u32) -> bool {
@@ -568,198 +470,20 @@ fn safe_progress(p: &models::StudyProgress, doc: &Value, revision: u32) -> bool 
         }
 }
 
-async fn read_index(s: &AppState) -> Result<models::StudyIndex, Response> {
+async fn index(State(s): State<AppState>) -> Result<Json<models::StudyIndex>, Response> {
     let mut items = s
         .finance
         .read(|cfg| async move { upstream::list_studies(&cfg).await })
         .await
-        .map_err(|fault| failed(fault, false, false))?;
+        .map_err(failed)?;
     let mut keys = BTreeSet::new();
     if items.items.len() > 64
         || !items
             .items
             .iter_mut()
-            .all(|e| safe_entry(e) && keys.insert((&e.plan.research_id, e.plan.version)))
+            .all(|e| checked_key(e).is_some_and(|key| keys.insert(key)))
     {
         return Err(Fault::invalid_response().into_response());
     }
-    Ok(items)
-}
-
-async fn index(State(s): State<AppState>) -> Response {
-    read_index(&s).await.map(Json).into_response()
-}
-
-// Never acquire a library lock to list, pause, cut a budget or cancel.
-// Re-read the current grant on each new submission, even after a preview.
-async fn authorize(
-    s: &AppState,
-    raw: &str,
-    preview: bool,
-) -> Result<Option<std::fs::File>, Response> {
-    if v4::is_v4_candidate(raw) {
-        return if preview || v4::compile_canonical(raw).is_some() {
-            Ok(None)
-        } else {
-            Err(invalid())
-        };
-    }
-    let doc = match serde_json::from_str::<Fields>(raw) {
-        Ok(fields) => Value::Object(fields.0.into_iter().collect()),
-        // Preview is side-effect free. Send malformed text unchanged to the
-        // compiler, but never accept a successful response to ambiguous input.
-        Err(_) if preview => return Ok(None),
-        Err(_) => return Err(invalid()),
-    };
-    if doc["schema"] != "research.v3" {
-        return if preview || safe_declaration(&doc) {
-            Ok(None)
-        } else {
-            Err(invalid())
-        };
-    }
-    if !safe_declaration(&doc)
-        || doc["expires_at"]
-            .as_i64()
-            .is_none_or(|v| v <= chrono::Utc::now().timestamp())
-    {
-        return Err(invalid());
-    }
-    let (lock, library) = library::read_locked(s).await?;
-    if !library.permits(&doc) {
-        return Err(api_error(
-            StatusCode::FORBIDDEN,
-            "study_not_permitted",
-            "Verify the current research card and data permissions",
-        ));
-    }
-    Ok(Some(lock))
-}
-
-async fn authorize_control(s: &AppState, c: &Control) -> Result<Option<std::fs::File>, Response> {
-    if !matches!(c.action.as_str(), "resume" | "priority") {
-        return Ok(None);
-    }
-    let index = read_index(s).await?;
-    let Some(item) = index.items.iter().find(|e| e.plan.digest == c.digest) else {
-        return Err(api_error(
-            StatusCode::NOT_FOUND,
-            "study_missing",
-            "Study unavailable. Read the current index",
-        ));
-    };
-    authorize(s, &item.plan.canonical, false).await
-}
-
-fn request(body: Body) -> Result<models::StudyDocument, StatusCode> {
-    let Json(raw) = body.map_err(|e| e.status())?;
-    let text = raw.get();
-    if !text.trim_start().starts_with('{') {
-        return Err(if text.len() > LIMIT {
-            StatusCode::PAYLOAD_TOO_LARGE
-        } else {
-            StatusCode::UNPROCESSABLE_ENTITY
-        });
-    }
-    if text.len() > LIMIT {
-        let doc: Document =
-            serde_json::from_str(text).map_err(|_| StatusCode::PAYLOAD_TOO_LARGE)?;
-        if !v4::is_v4_candidate(&doc.content) {
-            return Err(StatusCode::PAYLOAD_TOO_LARGE);
-        }
-        return Ok(models::StudyDocument::new(doc.content));
-    }
-    let doc: Document = serde_json::from_str(text).map_err(|_| StatusCode::UNPROCESSABLE_ENTITY)?;
-    if !doc.content.trim_start().starts_with('{') {
-        return Err(StatusCode::UNPROCESSABLE_ENTITY);
-    }
-    Ok(models::StudyDocument::new(doc.content))
-}
-
-async fn preview(State(s): State<AppState>, body: Body) -> Response {
-    let input = match request(body) {
-        Ok(v) => v,
-        Err(status) => return rejected(status),
-    };
-    let _lock = match authorize(&s, &input.content, true).await {
-        Ok(lock) => lock,
-        Err(response) => return response,
-    };
-    match s
-        .finance
-        .post_once(|cfg| {
-            let input = input.clone();
-            async move { upstream::preview_study(&cfg, input).await }
-        })
-        .await
-    {
-        Ok(v) if safe_preview(&v) && matches_request(&input, &v) => Json(v).into_response(),
-        Ok(_) => Fault::invalid_response().into_response(),
-        Err(fault) => failed(fault, false, false),
-    }
-}
-
-fn checked_entry(mut entry: models::StudyEntry) -> Result<models::StudyEntry, Fault> {
-    safe_entry(&mut entry)
-        .then_some(entry)
-        .ok_or_else(Fault::invalid_response)
-}
-
-async fn register(State(s): State<AppState>, body: Body) -> Response {
-    let input = match request(body) {
-        Ok(v) => v,
-        Err(status) => return rejected(status),
-    };
-    let _lock = match authorize(&s, &input.content, false).await {
-        Ok(lock) => lock,
-        Err(response) => return response,
-    };
-    match s
-        .finance
-        .post_once(|cfg| {
-            let input = input.clone();
-            async move { upstream::register_study(&cfg, input).await }
-        })
-        .await
-        .and_then(checked_entry)
-    {
-        Ok(v) if matches_request(&input, &v.plan) => Json(v).into_response(),
-        Ok(_) => Fault::invalid_response().into_response(),
-        Err(fault) => failed(fault, true, false),
-    }
-}
-
-async fn control(State(s): State<AppState>, body: Body) -> Response {
-    let c: Control = match parse(body) {
-        Ok(v) => v,
-        Err(status) => return rejected(status),
-    };
-    if !hex(&c.digest, 64) || c.expected_revision >= 128 || !action(&c.action, c.value) {
-        return invalid();
-    }
-    let _lock = match authorize_control(&s, &c).await {
-        Ok(lock) => lock,
-        Err(response) => return response,
-    };
-    let input = models::StudyControl::new(c.action, c.digest, c.expected_revision, c.value);
-    match s
-        .finance
-        .post_once(|cfg| {
-            let input = input.clone();
-            async move { upstream::control_study(&cfg, input).await }
-        })
-        .await
-        .and_then(checked_entry)
-    {
-        Ok(v)
-            if v.plan.digest == input.digest
-                && v.actions
-                    .get(input.expected_revision as usize)
-                    .is_some_and(|a| a.action == input.action && a.value == input.value) =>
-        {
-            Json(v).into_response()
-        }
-        Ok(_) => Fault::invalid_response().into_response(),
-        Err(fault) => failed(fault, true, true),
-    }
+    Ok(Json(items))
 }
