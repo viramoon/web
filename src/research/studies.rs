@@ -1,6 +1,7 @@
 //! Private transport for the research inbox. Finance owns plan compilation.
 //! Never forward opaque upstream errors, local credentials or arbitrary metadata.
 mod events;
+mod v4;
 
 use super::*;
 use crate::finance::Fault;
@@ -18,11 +19,14 @@ pub(crate) const STUDY_TIMEOUT: &str =
 const LIMIT: usize = 16 * 1024;
 
 pub(super) fn routes() -> Router<AppState> {
-    Router::new()
+    let documents = Router::new()
         .route(STUDIES, get(index).post(register))
         .route(STUDY_PREVIEW, post(preview))
-        .route(STUDY_CONTROL, post(control))
-        .layer(DefaultBodyLimit::max(LIMIT))
+        .layer(DefaultBodyLimit::max(v4::MAX_DOC_BYTES));
+    Router::new().merge(documents).route(
+        STUDY_CONTROL,
+        post(control).layer(DefaultBodyLimit::max(LIMIT)),
+    )
 }
 
 #[derive(Deserialize)]
@@ -109,7 +113,7 @@ fn action(name: &str, value: u32) -> bool {
     match name {
         "pause" | "resume" | "cancel" => value == 0,
         "priority" => value <= 9,
-        "lower_budget" => value < 17,
+        "lower_budget" => value < 128,
         _ => false,
     }
 }
@@ -146,7 +150,22 @@ impl<'de> Deserialize<'de> for Fields {
     }
 }
 
+fn opt_field<T>(v: &Option<Option<T>>) -> Option<&T> {
+    v.as_ref().and_then(Option::as_ref)
+}
+
+fn valid_lifecycle_stage(stage: &str) -> bool {
+    matches!(
+        stage,
+        "draft" | "registered" | "published" | "claimed" | "verified_complete"
+    )
+}
+
 fn matches_request(doc: &models::StudyDocument, plan: &models::StudyPreview) -> bool {
+    if v4::is_v4_candidate(&doc.content) {
+        return v4::compile_canonical(&doc.content)
+            .is_some_and(|(_, canonical)| canonical == plan.canonical);
+    }
     serde_json::from_str::<Fields>(&doc.content)
         .ok()
         .and_then(|fields| serde_json::to_string(&fields.0).ok())
@@ -155,7 +174,34 @@ fn matches_request(doc: &models::StudyDocument, plan: &models::StudyPreview) -> 
 
 fn safe_preview(preview: &models::StudyPreview) -> bool {
     let raw = &preview.canonical;
-    if raw.len() > LIMIT || format!("{:x}", Sha256::digest(raw.as_bytes())) != preview.digest {
+    if format!("{:x}", Sha256::digest(raw.as_bytes())) != preview.digest {
+        return false;
+    }
+    if v4::is_v4_candidate(raw) {
+        let Some((req, canonical)) = v4::compile_canonical(raw) else {
+            return false;
+        };
+        return canonical == *raw
+            && req.research_id == preview.research_id
+            && req.version == preview.version
+            && preview.rounds
+                == req
+                    .search_space
+                    .trials
+                    .div_ceil(req.search_space.batch_size)
+            && preview.max_attempts == req.budget.max_attempts
+            && opt_field(&preview.schema_version).is_none_or(|s| s == v4::SCHEMA_V4)
+            && opt_field(&preview.task_type).is_none_or(|t| t == &req.task_type)
+            && opt_field(&preview.request_id).is_none_or(|id| id == &req.request_id)
+            && opt_field(&preview.lifecycle_stage)
+                .is_none_or(|stage| valid_lifecycle_stage(stage));
+    }
+    if raw.len() > LIMIT
+        || opt_field(&preview.schema_version).is_some()
+        || opt_field(&preview.task_type).is_some()
+        || opt_field(&preview.request_id).is_some()
+        || opt_field(&preview.lifecycle_stage).is_some()
+    {
         return false;
     }
     let Ok(doc @ Value::Object(_)) = serde_json::from_str::<Value>(raw) else {
@@ -323,7 +369,12 @@ fn valid_metrics(f: &models::StudyFinding) -> bool {
 fn matches_journal(entry: &models::StudyEntry, doc: &Value) -> bool {
     let mut state = "active";
     let mut limit = entry.plan.max_attempts;
-    let mut priority = doc["priority"].as_u64().unwrap_or(u64::MAX);
+    let initial_priority = if doc["schema"] == v4::SCHEMA_V4 {
+        doc["budget"]["priority"].as_u64()
+    } else {
+        doc["priority"].as_u64()
+    };
+    let mut priority = initial_priority.unwrap_or(u64::MAX);
     let mut previous = 0;
     if priority > 9 || entry.actions.len() > 128 || entry.actions.len() != entry.revision as usize {
         return false;
@@ -397,10 +448,26 @@ fn safe_entry(entry: &mut models::StudyEntry) -> bool {
     if !safe_preview(&entry.plan) || !matches_journal(entry, &doc) {
         return false;
     }
+    let is_v4 = doc["schema"] == v4::SCHEMA_V4;
+    if is_v4 {
+        if opt_field(&entry.lifecycle_stage)
+            .is_some_and(|stage| !valid_lifecycle_stage(stage) || stage == "draft")
+        {
+            return false;
+        }
+    } else if opt_field(&entry.lifecycle_stage).is_some() {
+        return false;
+    }
     let Some(p) = entry.progress.as_ref().and_then(|v| v.as_deref()) else {
         return true;
     };
-    let valid = safe_progress(p, &doc, entry.revision);
+    let valid = if is_v4 {
+        p.revision == entry.revision
+            && v4::compile_canonical(&entry.plan.canonical)
+                .is_some_and(|(req, _)| v4::valid_summary(p, &req, &entry.plan.digest))
+    } else {
+        safe_progress(p, &doc, entry.revision)
+    };
     // A contradictory projection must neither override a verified stop nor
     // hide the journal, the current revision or the rest of the inbox.
     if !matches_control(entry, p) || (entry.state == "cancelled" && !valid) {
@@ -530,6 +597,13 @@ async fn authorize(
     raw: &str,
     preview: bool,
 ) -> Result<Option<std::fs::File>, Response> {
+    if v4::is_v4_candidate(raw) {
+        return if preview || v4::compile_canonical(raw).is_some() {
+            Ok(None)
+        } else {
+            Err(invalid())
+        };
+    }
     let doc = match serde_json::from_str::<Fields>(raw) {
         Ok(fields) => Value::Object(fields.0.into_iter().collect()),
         // Preview is side-effect free. Send malformed text unchanged to the
@@ -578,7 +652,24 @@ async fn authorize_control(s: &AppState, c: &Control) -> Result<Option<std::fs::
 }
 
 fn request(body: Body) -> Result<models::StudyDocument, StatusCode> {
-    let doc: Document = parse(body)?;
+    let Json(raw) = body.map_err(|e| e.status())?;
+    let text = raw.get();
+    if !text.trim_start().starts_with('{') {
+        return Err(if text.len() > LIMIT {
+            StatusCode::PAYLOAD_TOO_LARGE
+        } else {
+            StatusCode::UNPROCESSABLE_ENTITY
+        });
+    }
+    if text.len() > LIMIT {
+        let doc: Document =
+            serde_json::from_str(text).map_err(|_| StatusCode::PAYLOAD_TOO_LARGE)?;
+        if !v4::is_v4_candidate(&doc.content) {
+            return Err(StatusCode::PAYLOAD_TOO_LARGE);
+        }
+        return Ok(models::StudyDocument::new(doc.content));
+    }
+    let doc: Document = serde_json::from_str(text).map_err(|_| StatusCode::UNPROCESSABLE_ENTITY)?;
     if !doc.content.trim_start().starts_with('{') {
         return Err(StatusCode::UNPROCESSABLE_ENTITY);
     }

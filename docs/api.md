@@ -157,6 +157,8 @@ finance 返回 `state: unavailable` 和原因时，旧作业、尚无成功结�
 
 使用[离线导入说明](../RUNBOOK.md#私有研究资料库)生成快照。文件总量上限为 6 MiB，单表最多 48 列、20,000 条记录，全库最多 240,000 个数据单元格。入口不连接外部文档服务，不接收文件名、网址或凭据。
 
+管理员或自动化 Agent 只需检索文档/表格目录、来源及研究卡元数据时，可调用轻量筛选接口 `GET /api/v1/research/library/summary`（可选查询 `kind`、`research_id`、`template`、`status`、`study_ready`、`entry_id`、`q` 与 `limit=1..100`），返回全库计数、文档章节计数、表格列定义与行数以及筛选后的 `sources` 和 `cards`（含实时核验的 `study_ready`），无需传输最高 6 MiB 的章节长正文和二维表 `rows`。原有的 `GET /api/v1/research/library` 保持零查询参数契约完全不变。
+
 下表路径使用 `/api/v1` 前缀。所有请求使用 W1 管理员身份，响应带 `Cache-Control: no-store`。会话 POST 需要同源 Origin 和 CSRF token，脚本可使用 Bearer。POST 共用 W1 写入限额，写操作至多向 finance 发送一次。研究声明先核对当前权限和约束，再按原文交给 finance 编译或注册。
 
 | 方法与路径 | 请求及响应 |
@@ -166,8 +168,12 @@ finance 返回 `state: unavailable` 和原因时，旧作业、尚无成功结�
 | `GET /strategies` | 可按 `id` 筛选，`limit` 为 1 至 100，默认 20，`after` 使用上页的 `next_cursor`。返回 `StrategyVersionPage` |
 | `GET /strategies/{id}/versions/{version}` | 返回 `StrategyBundlePreview`，按该版本固定的输入元数据编译。未登记时返回 404 |
 | `GET /factors` | 读取 `FactorReadPage`。可按 `factor_id`、`version` 筛选，使用 `limit` 和 `after` 翻页 |
+| `GET /factors/screener` | 读取已发布截面因子排行榜 `FactorScreenerResponse`。支持按 `factor_id`、固定 `version`（拒绝 `latest` 等可变别名）、`review_state`、`universe`、`after`、`limit`（1 至 100）筛选。Rank IC、ICIR、净收益、换手率、覆盖率及各股票池成分分位均为精确十进制字符串，零浮点，且绝不标记为可直接交易 |
 | `GET /factors/{id}/evaluations` | 读取 `FactorEvaluationPage`。可按 `version` 筛选，使用 `limit` 和 `after` 翻页 |
 | `GET /factors/{id}/evaluations/{evaluation_id}` | 必填查询参数 `version`，返回 `FactorEvaluationDetail`。未发布该版本评价时返回 404 |
+| `GET /research/catalog` | 有界分页读取 `ObjectRef` 统一研究目录 `ResearchCatalogPage`（`limit` 1 至 200，支持按 `kind`、`category`、`id`、`instrument`、`topic`、`quality_status`、`review_state`、`visibility_partition`、时间窗及 `cursor` 筛选），附带结构化假设、公式 DAG、参数、出处、样本区间、数据缺口、相关性块、组合权重及验证/留出元数据 |
+| `GET /research/lineage` | 按固定版本 `ObjectRef`（`kind`、`id`、`version` 及可选 `digest`，拒绝 `latest` 等可变版本别名）查询 `ResearchLineageResponse`，同时返回正向输入依赖 `forward_dependencies`、反向复用消费方 `reverse_consumers`、有向边及无环/许可完整性核验结果 |
+| `GET /research/capacity` | 只读查询 Colab GPU 调度配额与 24 小时研究节点能力摘要 `ResearchCapacityResponse`（不接受查询参数）。兼容 `unconfigured`、`current` 与 `stale` 状态，剩余日算力额度 `remaining_daily_cu` 为精确十进制字符串，网关不读取研究机密钥或私有文件 |
 
 文件正文上限为解码后的 256 KiB，以 UTF-8 字节数计。整个 JSON 请求另受 `server.max_body_bytes` 限制，默认 1 MiB。超过任一上限返回 413 `body_too_large`。finance 编译器的 422 响应携带诊断码、消息、JSON Pointer `error.path` 和从 1 起算的 `error.location.line`、`error.location.column`。带定位的注册冲突也保留诊断。校验只生成预览，注册绑定版本，finance 按固定版本和输入元数据读取计划。同一文件的预览与已登记版本在相同输入下返回相同的计划和内容哈希。
 
@@ -177,16 +183,16 @@ finance 返回 `state: unavailable` 和原因时，旧作业、尚无成功结�
 
 ### 研究计划
 
-沿用上表的前缀、管理员权限和同源校验。正文上限为整个 JSON 请求 16 KiB。只接受下面的操作，没有任意脚本、凭据、上传目的地或交易入口。协议由 [Finance 编译器](https://github.com/viramoon/finance/blob/main/docs/distributed-research.md) 定义。
+沿用上表的前缀、管理员权限和同源校验。`research.v2` 与 `research.v3` 请求整体上限保持 16 KiB，`research.v4` 矩阵/GPU 声明允许最高 64 KiB `content`（控制接口保持 16 KiB 上限）。只接受下面的操作，没有任意脚本、凭据、上传目的地或交易入口。协议由 [Finance 编译器](https://github.com/viramoon/finance/blob/main/docs/distributed-research.md) 定义。
 
 | 方法与路径 | 输入与回执 |
 | --- | --- |
-| `POST /research/plans/preview` | `StudyDocument` 只有一个字符串 `content`。传原始 JSON 文本，保留顺序和重复键供编译器校验。返回 `StudyPreview`，含研究代号、版本、规范文本、内容摘要、总尝试上限和轮数。没有登记副作用 |
+| `POST /research/plans/preview` | `StudyDocument` 只有一个字符串 `content`。传原始 JSON 文本，保留顺序和重复键供编译器校验。返回 `StudyPreview`，含研究代号、版本、规范文本、内容摘要、总尝试上限和轮数（`v4` 另含 `schema_version`、`task_type`、`request_id` 与 `lifecycle_stage`）。没有登记副作用 |
 | `POST /research/plans` | 用同一份文档登记。相同代号及版本只能绑定同一内容。登记成功返回 `StudyEntry`，表明本地已接受请求。以同步时间、参数进度及验收状态区分等待、执行与完成 |
 | `GET /research/plans` | 读取 `StudyIndex.items` 内的版本、修订、状态、动作历史及可选进度。没有同修订进度时显示未确认。读取不触发同步或运行 |
 | `POST /research/plans/control` | `StudyControl` 绑定 `digest`、`expected_revision`、`action`、`value`。状态动作 `pause`、`resume`、`cancel` 带零值，`priority` 改顺序，`lower_budget` 仅下调该计划总尝试数。最后一条动作保留给取消。取消后不得恢复 |
 
-`research.v2` 仍限 19 字段与日线模板。`research.v3` 限 30 字段、[七种事件模板](studies.md#为真实数据确认映射)与 CPU 执行。费用用原始十进制基点字符串，UTC 纳秒按十进制字符串传输，绝不先转浮点。新 v3 须与当前同版可读卡相符，预览后的登记再次核对。恢复、调整优先级先回读摘要对应的声明再核验。列表、暂停、降低预算和撤回无须读取资料。资料缺失、损坏或关闭使用资料库的 503 响应，未匹配卡片、无派生许可或刷新告警为 403 `study_not_permitted`。
+`research.v2` 仍限 19 字段与日线模板。`research.v3` 限 30 字段、[七种事件模板](studies.md#为真实数据确认映射)与 CPU 执行。`research.v4` 支持 `factor_mining`、`factor_correlation`、`deep_learning_factor`、`factor_combination_search` 四类矩阵与 GPU 研究任务（`matrix_mode`、`gpu_policy`、固定版本 `ObjectRef` 引用、防跨窗标签泄漏 `purge_bars >= label_horizon_bars`，禁止 JSON 浮点数、`latest` 可变版本与 `.pkl` / `torch.load` 等不安全序列化标识）。费用、容差与算力额度用原始十进制字符串，UTC 纳秒按十进制字符串传输，绝不先转浮点。新 v3 须与当前同版可读卡相符，预览后的登记再次核对。恢复、调整优先级先回读摘要对应的声明再核验。列表、暂停、降低预算和撤回无须读取资料。资料缺失、损坏或关闭使用资料库的 503 响应，未匹配卡片、无派生许可或刷新告警为 403 `study_not_permitted`。
 
 每次修改使用刚回读的修订。若发生超时、断线或无效回执，先读列表。登记按摘要、代号及版本核对，控制按摘要及原修订的下一条动作和值核对。仅在确认未落账且仍有需要时由用户重试同一内容。并发写入产生的其他修订需要重新确认。不要把新修订代入旧请求自动重发。暂停和取消经独立同步送达，离线尝试可能在安全点或租约截止才停止。
 
@@ -194,7 +200,7 @@ finance 返回 `state: unavailable` 和原因时，旧作业、尚无成功结�
 
 进度显示同步时刻、已验收及待验的参数、失败与冲突、许可状态和匿名会话贡献。会话计数不提供设备身份。只有可核对的完成记录才显示报告引用和结论。指标保留十进制原文，缺失的 Rank IC 显示未知，模拟与真实输入分开。证据缺口和冲突需要另行复核。报告不能授予任何执行权限。
 
-日线完成时只接受 `finding`。事件完成时只接受至少一条有效观察的 `event_finding`，连同来源、代码、开发和留出分区摘要及适用的事件检查点。若有效数不足滚动窗，`score` 为空。事件 `blocked/no_score` 只接受 `event_gaps` 的验证或留出阶段、数量和闭集排除计数，无绩效、报告或结论。见[匹配、回链与退化](studies.md#结果与退化)。
+日线完成时只接受 `finding`。事件完成时只接受至少一条有效观察的 `event_finding`，连同来源、代码、开发和留出分区摘要及适用的事件检查点。若有效数不足滚动窗，`score` 为空。事件 `blocked/no_score` 只接受 `event_gaps` 的验证或留出阶段、数量和闭集排除计数，无绩效、报告或结论。`research.v4` 完成时只接受 `matrix_finding`，网关严格复核分片完成数（`completed_shards == total_shards`）、误差不超容差（`max_abs_error <= abs_tol`、`max_rel_error <= rel_tol`）、GPU/CPU 分配档位与显存、单资产禁止输出截面 `rank_ic` 以及产出的固定版本 `emitted_refs`。见[匹配、回链与退化](studies.md#结果与退化)。
 
 无效声明返回 422，过大请求返回 413，未知控制目标返回 404，内容、修订或预算冲突返回 409。未接入该版本的列表或登记返回 503。回执摘要、审计序列或报告字段不一致返回 502。网关仅返回固定错误，不回显请求、上游诊断或文件位置。写入 504 要先回读。参见[接口决策](adr/ADR-0003-research-inbox.md)。
 
@@ -348,9 +354,11 @@ finance 的 `200` 和合法的部分接纳正文共同确认转发结果。收�
 
 不合法的参数返回 400，访问或展示许可不足为 401 或 403，限流为 429。上游未启用时返回 503。上游标的、日期、状态和数量冲突时按无效响应处理。[部署与排查](../RUNBOOK.md#市场雷达)
 
-### 分钟历史覆盖
+### 分钟历史覆盖与三层水位回执下钻
 
-`GET /api/v1/market/radar/coverage` 对应客户端 `marketMinuteCoverage`。管理员同源只读，沿用受限产品鉴权、限流、超时、断路保护和 `no-store`。只查看 Finance 的私有账本，既不请求券商也不触发补采。授权拒绝为 403，未配置或账本不可用为 503。
+`GET /api/v1/market/radar/coverage`（对应 `marketMinuteCoverage`）与 `GET /api/v1/market/radar/watermarks`（对应 `marketRadarWatermarks`）均为管理员同源只读接口，沿用受限产品鉴权、限流、超时、断路保护和 `no-store`。只查看 Finance 的私有账本，既不请求券商也不触发补采。授权拒绝为 403，未配置或账本不可用为 503。
+
+- `GET /api/v1/market/radar/watermarks`：可选按 `source`（`ib`、`options`、`tape`、`events`，兼容查询别名 `ibkr`、`theta`、`flow`、`macro`）、`symbol`、`start`、`end`（不超过 93 个自然日）和 `limit`（默认 50，范围 1～200）读取三层水位汇总 `sources`（最新数据时刻 `latest_data_at`、已核验 `history-drive` 双副本归档水位 `verified_archive_at`、已发布研究快照水位 `research_snapshot_at`、下次重试时间、待回补窗口、按受控原因积压分布和抽样缺口标的）及按日分区回执明细 `partitions`（`partition_key`、`receipt_sha256`、`archive_replicas_verified`、`research_snapshot_published`、`attempt_count`、`due_ms`、`failure_cause`、`settled_sparse` 与多轮复核计数 `settled_sparse_detail`）。网关拒绝含宿主机绝对路径、`..`、IBKR 账户号或越界计数的上游响应。
 
 | 查询 | 约束 |
 | --- | --- |
@@ -359,22 +367,23 @@ finance 的 `200` 和合法的部分接纳正文共同确认转发结果。收�
 | `expiry,strike,right` | 期权必须同时提供，行权价精确至千分位，方向为 C 或 P。省略整组则查底层 |
 | `detail` | 可选区间内的一天，仅该日附带已返回的分钟 OHLCV。指数没有股票成交量 |
 
-底层需 IBKR underlying 授权，期权需 ThetaData options 授权。网关核对来源、合约回显、连续日期、状态串、未来分钟以及真实柱的顺序和精确价量。响应字段不符返回 502。每一天从 `start_minute` 这个纽约分钟起点开始，`minutes` 每个字符表示一分钟。休市或到期后为空串。状态与原因只接受白名单，不转发供应商报文。
+底层需 IBKR underlying 授权，期权需 ThetaData options 授权。网关核对来源、合约回显、连续日期、状态串、未来分钟、真实柱的顺序与精确价量，以及可选的 `watermarks` 和逐日 `receipt` 分区回执（含盘后多轮确认稀疏无成交 `settled_sparse` / `no_trade_confirmed` 与已归档释放 `'a'` 掩码）。响应字段不符返回 502。每一天从 `start_minute` 这个纽约分钟起点开始，`minutes` 每个字符表示一分钟。休市或到期后为空串。状态与原因只接受白名单，不转发供应商报文。
 
 | 编码 | 展示口径 |
 | --- | --- |
 | b / p | 有柱 / 盘中临时柱 |
 | z / q | 明确零量 / 盘中临时零量，不返回虚拟价格 |
-| n / l | 已查询没有给柱 / 盘中已查未给柱，均无法由此确认是否成交 |
+| n / l | 已查询没有给柱（在 `settled_sparse` 下表示盘后多轮确认无成交） / 盘中已查未给柱 |
 | u / w / r / x | 未排程 / 等待 / 重试 / 停止，结合当日状态和原因处理 |
 | a / s / f | 已归档释放 / 独立种子不可展示 / 分钟尚未闭合 |
 
-### 本地期权研究
+### 本地期权研究与时点一致（PIT）叠加
 
-以下 GET 接口共用上述管理员、同源、限流、禁缓存与可选行情断路保护。必须允许 ThetaData 期权本地记录、非展示计算和私有展示。没有云盘备份许可的本地账本不会通过这些接口传输到云盘。用户浏览仅查已保存数据，不发起上游采集或下单。与上面的实时榜单分开保存和分页。
+以下 GET 接口共用上述管理员、同源、限流、禁缓存与可选行情断路保护。必须允许 ThetaData 期权本地记录、非展示计算和私有展示（`/api/v1/market/radar/option-overlay` 同时核验 `ibkr/underlying` 与 `thetadata/options` 双产品展示许可）。没有云盘备份许可的本地账本不会通过这些接口传输到云盘。用户浏览仅查已保存数据，不发起上游采集或下单。与上面的实时榜单分开保存和分页。
 
 | 路径 | 必填条件 | 返回与限制 |
 | --- | --- | --- |
+| `/api/v1/market/radar/option-overlay` | `symbol`、`session_date`（可选 `minute=570..959`、`bar_close_ns`、`expiry`、`max_contracts=1..200`） | 按指定分钟收盘纳秒截止时刻同步返回底层分钟 K 线、看涨/看跌成交额与净主动量汇总、ATM 与 25D 代理隐波偏度摘要及期权链合约行；网关强制校验 `quote_ts_ns <= bar_close_ns` 且 `oi_available_ts_ns <= bar_close_ns`，排除 T+1 盘后公布 OI 或未来报价前视污染，全字段精确十进制字符串 |
 | `/api/v1/market/radar/heatmap` | `root`、`session_date` | 每页至多 21 档行权价和 8 个到期日的双边合约。用 `expiry_offset` 换到期组，`strike_offset` 和 `center` 二选一。切换到期组后重新定位行权价。`zero_dte=true` 按最后交易日筛选，日报和曲线仍覆盖全根 |
 | `/api/v1/market/radar/prints` | 上述根与交易日，再给完整的 `expiry`、`strike`、`right=C或P`，或单独设置 `unusual=true` | 按时间倒序每页最多 50 笔。完整合约也可以只看异常大单。将 `next_cursor` 原样作为同一查询的 `before`，不跨合约复用。合约首页带分钟、近 62 个自然日的公布记录和截至所选日的累积观测 |
 | `/api/v1/market/radar/reconciliation` | `root`、`start`、`end` | 最多 62 个自然日，含首尾，仅返回已发布的日报。观察期内有无整天漏采须另外使用采集端 audit 验证 |
@@ -453,7 +462,7 @@ WS 与 SSE 共享 16 条并发连接及每分钟 120 次建立请求的限额。
 - 在兼容既有 v1 `status.json`（缺省时不序列化扩展键）并保持 `deny_unknown_fields` 拒绝任意未知字段的前提下，`detail.coverage` 每项可选携带已校验水位与积压摘要：`latest_data_at`（最新观测数据时刻）、`verified_archive_at`（已核验 `history-drive` 双副本归档水位）、`research_snapshot_at`（已核验 Drive 研究快照发布水位）、`next_retry_at`（下次调度重试时刻）、`backlog_by_cause`（最多 32 项受控小写原因 slug 至 `< 2^53` 精确整数计数的映射）及 `sample_gap_symbols`（最多 32 个互不重复的大写标的或期权根代号，严格拒绝文件系统路径、`..`、IBKR `DU`/`U` 账户号与凭据样式字符串）。
 - `detail.research_dispatcher` 为可选的研究调度与孤儿回收摘要，含 `status`（复用服务状态闭集）、`active_colab_sessions`、`max_colab_sessions`（校验 `active <= max <= 1024`）、可选 `last_orphan_reap_at`、`reaped_orphans`（`< 2^53`）与 `online_research_nodes`（`<= 1024`）。任一字段越界、时间异常或含未声明键均按 `invalid` 拒绝且不返回明细。
 
-生产模式下，七个雷达读接口使用同一专用本机套接字（`radar.sock`）及独立熔断器。套接字断开时显示不可用，不回退到回放行情。原有的只读账户组合、成交与 Paper 委托核验（`accounts/activity`）、回测和就绪探测继续使用原回环 Finance 连接。接线说明见[部署配置](../config/README.md)。
+生产模式下，九个雷达读接口使用同一专用本机套接字（`radar.sock`）及独立熔断器。套接字断开时显示不可用，不回退到回放行情。原有的只读账户组合、成交与 Paper 委托核验（`accounts/activity`）、回测和就绪探测继续使用原回环 Finance 连接。接线说明见[部署配置](../config/README.md)。
 
 部署与交易通道边界：Web 仅部署在生产机或独立网关环境，不在 24 小时离线研究节点（`install.sh research`）运行，不直连研究机，不代理本机配置台（`:8091`），且绝不持有研究节点密钥、研究同步凭据、原始私有交易数据或实盘交易凭据，不暴露任何下单、撤单或交易执行控制接口。上游 IBKR 默认 `IB_ACCOUNT_MODE=paper`；受管行情与账户采集 Gateway（`4001` / `4002`）的 `live` 模式仅用于单账户（`IB_ALLOWED_ACCOUNT`）只读访问，并由 `fertile` 校验 `ReadOnlyApi=yes`；`finance-execute` 仅支持本地模拟和隔离 Paper（拒绝 Live 写入）；独立实盘委托通道 `finance-execute-live`（`127.0.0.1:4004`）默认关闭且禁止开机自启，须由主机管理员经本机私有管道显式授予短期临时授权（最长 8 小时），不自动启用、不复用采集连接，也不经 Finance HTTP API 或 Web 暴露（见 [Finance 目标仓位执行](https://github.com/viramoon/finance/blob/main/docs/target-execution.md#独立-live-执行)）。
 

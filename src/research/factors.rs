@@ -60,3 +60,194 @@ pub(super) fn valid_factor(item: &models::FactorReadItem) -> bool {
 pub(super) fn valid_report(report: &models::FactorEvaluationItem) -> bool {
     permitted(&report.access) && report.peer_factors.iter().all(|p| permitted(&p.access))
 }
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct FactorScreenerQuery {
+    factor_id: Option<String>,
+    version: Option<String>,
+    review_state: Option<models::ResearchReviewState>,
+    universe: Option<String>,
+    after: Option<String>,
+    limit: Option<u16>,
+}
+
+fn opt<T>(v: &Option<Option<T>>) -> Option<&T> {
+    v.as_ref().and_then(Option::as_ref)
+}
+
+impl FactorScreenerQuery {
+    fn valid(&self) -> bool {
+        let limit = self.limit.unwrap_or(50);
+        (1..=100).contains(&limit)
+            && self
+                .factor_id
+                .as_deref()
+                .is_none_or(super::lineage::valid_object_id)
+            && self
+                .version
+                .as_deref()
+                .is_none_or(super::lineage::valid_pinned_version)
+            && self.review_state != Some(models::ResearchReviewState::Revoked)
+            && self
+                .universe
+                .as_deref()
+                .is_none_or(super::lineage::valid_source_slug)
+            && self.after.as_deref().is_none_or(|cursor| {
+                cursor.strip_prefix("offset:").is_some_and(|d| {
+                    (1..=9).contains(&d.len()) && d.bytes().all(|b| b.is_ascii_digit())
+                }) || cursor.rsplit_once('@').is_some_and(|(id, ver)| {
+                    super::lineage::valid_object_id(id) && super::lineage::valid_pinned_version(ver)
+                })
+            })
+    }
+
+    fn matches(&self, page: &models::FactorScreenerResponse) -> bool {
+        use rust_decimal::Decimal;
+        let limit = usize::from(self.limit.unwrap_or(50));
+        if page.schema_version != 1 || page.items.len() > limit {
+            return false;
+        }
+        let mut seen_slots = std::collections::BTreeSet::new();
+        page.items.iter().all(|item| {
+            let oref = &item.object_ref;
+            let slot = (oref.kind.as_str(), oref.id.as_str(), oref.version.as_str());
+            if !seen_slots.insert(slot)
+                || item.rank == 0
+                || item.tradable
+                || item.review_state == models::ResearchReviewState::Revoked
+                || !super::lineage::valid_object_ref(oref)
+                || !matches!(oref.kind.as_str(), "factor_definition" | "factor_panel")
+                || self.factor_id.as_ref().is_some_and(|fid| &oref.id != fid)
+                || self
+                    .version
+                    .as_ref()
+                    .is_some_and(|ver| &oref.version != ver)
+                || self
+                    .review_state
+                    .is_some_and(|expected| item.review_state != expected)
+                || item.title.trim().is_empty()
+                || !super::lineage::valid_study_digest(&item.study_digest)
+                || !super::lineage::valid_license(&item.access)
+                || !item.access.display_allowed
+                || item.access.revoked.unwrap_or(false)
+                || [&item.rank_ic, &item.icir, &item.net_return, &item.turnover]
+                    .into_iter()
+                    .any(|v| super::lineage::exact_decimal(v).is_none())
+                || !super::lineage::exact_nonnegative(&item.turnover)
+                || opt(&item.gross_return)
+                    .is_some_and(|v| super::lineage::exact_decimal(v).is_none())
+                || opt(&item.max_pairwise_corr).is_some_and(|v| {
+                    super::lineage::exact_decimal(v).is_none_or(|d| d.abs() > Decimal::ONE)
+                })
+                || opt(&item.coverage_ratio).is_some_and(|v| !super::lineage::exact_nonnegative(v))
+                || item.dataset_window.start.trim().is_empty()
+                || item.dataset_window.end.trim().is_empty()
+                || item.dataset_window.start > item.dataset_window.end
+                || opt(&item.dataset_window.dataset_ref)
+                    .is_some_and(|dref| !super::lineage::valid_object_ref(dref))
+                || [
+                    &item.applicability_bounds.min_liquidity_notional,
+                    &item.applicability_bounds.max_capacity_notional,
+                ]
+                .into_iter()
+                .filter_map(opt)
+                .any(|v| !super::lineage::exact_nonnegative(v))
+            {
+                return false;
+            }
+            item.universes.as_ref().is_none_or(|universes| {
+                let mut seen_univ = std::collections::BTreeSet::new();
+                universes.len() <= 16
+                    && universes.iter().all(|u| {
+                        let mut seen_inst = std::collections::BTreeSet::new();
+                        seen_univ.insert(u.id.as_str())
+                            && super::lineage::valid_source_slug(&u.id)
+                            && self
+                                .universe
+                                .as_ref()
+                                .is_none_or(|expected| &u.id == expected)
+                            && !u.label.trim().is_empty()
+                            && u.rows.len() <= 512
+                            && u.rows.iter().all(|row| {
+                                seen_inst.insert(row.instrument.as_str())
+                                    && super::lineage::valid_public_instrument(&row.instrument)
+                                    && row.rank > 0
+                                    && opt(&row.value)
+                                        .is_none_or(|v| super::lineage::exact_decimal(v).is_some())
+                                    && opt(&row.percentile).is_none_or(|p| {
+                                        super::lineage::exact_decimal(p).is_some_and(|d| {
+                                            d >= Decimal::ZERO && d <= Decimal::ONE_HUNDRED
+                                        })
+                                    })
+                                    && [&row.return_5d_percent, &row.return_20d_percent]
+                                        .into_iter()
+                                        .filter_map(opt)
+                                        .all(|r| super::lineage::exact_decimal(r).is_some())
+                                    && opt(&row.traded_value)
+                                        .is_none_or(|tv| super::lineage::exact_nonnegative(tv))
+                            })
+                    })
+            })
+        })
+    }
+}
+
+pub(super) async fn screener(
+    axum::extract::State(s): axum::extract::State<crate::AppState>,
+    query: Result<
+        axum::extract::Query<FactorScreenerQuery>,
+        axum::extract::rejection::QueryRejection,
+    >,
+) -> axum::response::Response {
+    use axum::{Json, http::StatusCode, response::IntoResponse};
+    let invalid_query = || {
+        crate::api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_factor_screener_query",
+            "Invalid factor screener filter or pagination",
+        )
+    };
+    let axum::extract::Query(q) = match query {
+        Ok(q) => q,
+        Err(_) => return invalid_query(),
+    };
+    if q.version
+        .as_deref()
+        .is_some_and(super::lineage::is_mutable_version_alias)
+    {
+        return crate::api_error(
+            StatusCode::BAD_REQUEST,
+            "mutable_version_forbidden",
+            "Pinned factor version is required; mutable aliases such as 'latest' are forbidden",
+        );
+    }
+    if !q.valid() {
+        return invalid_query();
+    }
+    let req = &q;
+    let page = match s
+        .finance
+        .read(|cfg| async move {
+            finance_client::apis::research_index_api::factor_screener(
+                &cfg,
+                req.factor_id.as_deref(),
+                req.version.as_deref(),
+                req.review_state,
+                req.universe.as_deref(),
+                req.after.as_deref(),
+                req.limit.map(u32::from),
+            )
+            .await
+        })
+        .await
+    {
+        Ok(p) => p,
+        Err(fault) if fault.status == StatusCode::BAD_REQUEST => return invalid_query(),
+        Err(fault) => return fault.into_response(),
+    };
+    if !q.matches(&page) {
+        return crate::finance::Fault::invalid_response().into_response();
+    }
+    Json(page).into_response()
+}

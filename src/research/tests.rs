@@ -25,6 +25,7 @@ mod factor_evidence;
 mod library;
 mod paper;
 mod studies;
+mod v4_and_lineage;
 
 const JOBS: &str = "/api/v1/backtests";
 const KEY_LOOKUP: &str = "/api/v1/backtests/by-key";

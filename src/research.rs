@@ -18,7 +18,11 @@ use serde_json::{Value, json, value::RawValue};
 
 mod factors;
 mod library;
-pub(crate) use library::{__path_research_library, research_library};
+pub(crate) use library::{
+    __path_research_library, __path_research_library_summary, research_library,
+    research_library_summary,
+};
+mod lineage;
 mod studies;
 mod study_scope;
 pub(crate) use studies::{STUDIES, STUDY_CONTROL, STUDY_PREVIEW, STUDY_TIMEOUT};
@@ -31,6 +35,7 @@ pub(crate) const PAPER_VALIDATE: &str = "/api/v1/paper-strategies/validate";
 const PAPER_VERSION: &str = "/api/v1/paper-strategies/{id}/versions/{version}";
 const PAPER_MAX_BYTES: usize = 32 * 1024;
 const FACTORS: &str = "/api/v1/factors";
+const FACTOR_SCREENER: &str = "/api/v1/factors/screener";
 const EVALUATIONS: &str = "/api/v1/factors/{id}/evaluations";
 const EVALUATION: &str = "/api/v1/factors/{id}/evaluations/{evaluation_id}";
 pub(crate) const REGISTER_TIMEOUT_HINT: &str =
@@ -40,7 +45,11 @@ pub(crate) const MAX_DOCUMENT_BYTES: usize = 256 * 1024;
 pub(crate) fn routes() -> Router<AppState> {
     Router::new()
         .route(library::PATH, get(research_library))
+        .route(library::SUMMARY_PATH, get(research_library_summary))
         .merge(studies::routes())
+        .route(lineage::RESEARCH_CATALOG, get(lineage::catalog))
+        .route(lineage::RESEARCH_LINEAGE, get(lineage::lineage))
+        .route(lineage::RESEARCH_CAPACITY, get(lineage::capacity))
         .route(STRATEGIES, get(versions).post(register))
         .route(VALIDATE, post(validate))
         .route(VERSION, get(version))
@@ -48,6 +57,7 @@ pub(crate) fn routes() -> Router<AppState> {
         .route(PAPER_VALIDATE, post(validate_paper))
         .route(PAPER_VERSION, get(paper_version))
         .route(FACTORS, get(factors))
+        .route(FACTOR_SCREENER, get(factors::screener))
         .route(EVALUATIONS, get(evaluations))
         .route(EVALUATION, get(evaluation))
 }
@@ -56,6 +66,10 @@ pub(crate) fn is_private(path: &str) -> bool {
     matches!(
         path,
         library::PATH
+            | library::SUMMARY_PATH
+            | lineage::RESEARCH_CATALOG
+            | lineage::RESEARCH_LINEAGE
+            | lineage::RESEARCH_CAPACITY
             | STUDIES
             | STUDY_PREVIEW
             | STUDY_CONTROL
@@ -66,6 +80,7 @@ pub(crate) fn is_private(path: &str) -> bool {
             | PAPER_VALIDATE
             | PAPER_VERSION
             | FACTORS
+            | FACTOR_SCREENER
             | EVALUATIONS
             | EVALUATION
     )
@@ -469,10 +484,13 @@ async fn evaluation(
 }
 
 pub(crate) fn register_openapi(spec: &mut Value, upstream: &Value) {
-    for path in [
+    let research_paths = [
         STUDIES,
         STUDY_PREVIEW,
         STUDY_CONTROL,
+        lineage::RESEARCH_CATALOG,
+        lineage::RESEARCH_LINEAGE,
+        lineage::RESEARCH_CAPACITY,
         STRATEGIES,
         VALIDATE,
         VERSION,
@@ -480,9 +498,11 @@ pub(crate) fn register_openapi(spec: &mut Value, upstream: &Value) {
         PAPER_VALIDATE,
         PAPER_VERSION,
         FACTORS,
+        FACTOR_SCREENER,
         EVALUATIONS,
         EVALUATION,
-    ] {
+    ];
+    for path in research_paths {
         let mut item = upstream["paths"][path].clone();
         let operations = item.as_object_mut().expect("finance research path");
         for (method, operation) in operations {
@@ -526,80 +546,93 @@ pub(crate) fn register_openapi(spec: &mut Value, upstream: &Value) {
         assert_eq!(*reference, "#/components/schemas/StrategyPreview");
         *reference = json!("#/components/schemas/StrategyBundlePreview");
     }
-    let schemas = spec["components"]["schemas"]
-        .as_object_mut()
-        .expect("web schemas");
     let upstream_schemas = &upstream["components"]["schemas"];
-    for name in [
-        "Availability",
-        "Bars",
-        "BundleSubmission",
-        "CompiledComponent",
-        "CompiledPlan",
-        "CompiledSleeve",
-        "ConflictRules",
-        "EvaluationPhase",
-        "EventFinding",
-        "EventGaps",
-        "FactorDecimal",
-        "FactorDetails",
-        "FactorDistribution",
-        "FactorEvaluationDetail",
-        "FactorEvaluationItem",
-        "FactorEvaluationPage",
-        "FactorInteger",
-        "FactorPeer",
-        "FactorPortfolioSummary",
-        "FactorReadAccess",
-        "FactorReadItem",
-        "FactorReadPage",
-        "FactorState",
-        "FactorWindowBounds",
-        "FactorWindowSummary",
-        "HistoricalDecision",
-        "PaperStrategyIndex",
-        "PaperStrategyPreview",
-        "PaperStrategyVersion",
-        "Parameter",
-        "RegisteredStrategy",
-        "ResolvedInputs",
-        "SharpeComparison",
-        "StrategyDocument",
-        "StrategyFormat",
-        "StrategySource",
-        "StrategyVersionPage",
-        "StudyAction",
-        "StudyControl",
-        "StudyDocument",
-        "StudyEntry",
-        "StudyFinding",
-        "StudyIndex",
-        "StudyPreview",
-        "StudyProgress",
-        "StudySession",
-        "SubmitRequest",
-        "Transition",
-        "Universe",
-    ] {
-        let schema = &upstream_schemas[name];
-        assert!(schema.is_object(), "finance research schema {name}");
-        let previous = schemas.insert(name.to_owned(), schema.clone());
-        assert!(
-            previous.is_none(),
-            "web already defines research schema {name}"
-        );
-    }
-    schemas.insert(
-        "StrategyBundlePreview".into(),
-        upstream_schemas["StrategyPreview"].clone(),
-    );
-    for source in schemas
-        .get_mut("StrategySource")
-        .expect("copied strategy source schema")["oneOf"]
-        .as_array_mut()
-        .expect("strategy source variants")
     {
-        source["additionalProperties"] = json!(false);
+        let schemas = spec["components"]["schemas"]
+            .as_object_mut()
+            .expect("web schemas");
+        for name in [
+            "Availability",
+            "Bars",
+            "BundleSubmission",
+            "CanonicalObjectRef",
+            "CompiledComponent",
+            "CompiledPlan",
+            "CompiledSleeve",
+            "ConflictRules",
+            "EvaluationPhase",
+            "EventFinding",
+            "EventGaps",
+            "FactorDecimal",
+            "FactorDetails",
+            "FactorDistribution",
+            "FactorEvaluationDetail",
+            "FactorEvaluationItem",
+            "FactorEvaluationPage",
+            "FactorInteger",
+            "FactorPeer",
+            "FactorPortfolioSummary",
+            "FactorReadAccess",
+            "FactorReadItem",
+            "FactorReadPage",
+            "FactorState",
+            "FactorWindowBounds",
+            "FactorWindowSummary",
+            "HistoricalDecision",
+            "MatrixFinding",
+            "PaperStrategyIndex",
+            "PaperStrategyPreview",
+            "PaperStrategyVersion",
+            "Parameter",
+            "PinnedVersion",
+            "RegisteredStrategy",
+            "ResolvedInputs",
+            "SharpeComparison",
+            "StrategyDocument",
+            "StrategyFormat",
+            "StrategySource",
+            "StrategyVersionPage",
+            "StudyAction",
+            "StudyControl",
+            "StudyDocument",
+            "StudyEntry",
+            "StudyFinding",
+            "StudyIndex",
+            "StudyPreview",
+            "StudyProgress",
+            "StudySession",
+            "SubmitRequest",
+            "Transition",
+            "Universe",
+        ] {
+            let schema = &upstream_schemas[name];
+            assert!(schema.is_object(), "finance research schema {name}");
+            let previous = schemas.insert(name.to_owned(), schema.clone());
+            assert!(
+                previous.is_none(),
+                "web already defines research schema {name}"
+            );
+        }
+        schemas.insert(
+            "StrategyBundlePreview".into(),
+            upstream_schemas["StrategyPreview"].clone(),
+        );
+        for source in schemas
+            .get_mut("StrategySource")
+            .expect("copied strategy source schema")["oneOf"]
+            .as_array_mut()
+            .expect("strategy source variants")
+        {
+            source["additionalProperties"] = json!(false);
+        }
+    }
+    for path in research_paths {
+        let item = spec["paths"][path].clone();
+        crate::market_options::register_referenced_schemas(
+            &item,
+            &mut spec["components"]["schemas"],
+            upstream_schemas,
+        );
     }
 }
 
