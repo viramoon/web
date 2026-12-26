@@ -2,7 +2,7 @@
   "version": 1,
   "fixtures": {
     "src/market_reads/tests.rs": {
-      "sha256": "a79c1def46951312992d51da9a58ad2f86ad3c39d3e6b2d3504e41d36cbbe0b0",
+      "sha256": "ca636f5b894d762548abf48fcedb752a923827777a6a53bbb4d3defa1cb44238",
       "generator": "src/market_reads/tests/synthetic.rs",
       "seed": "fixed",
       "source": "运行 cargo test --locked --offline market_reads。在进程内用固定十进制、F1 信封和虚构标的生成 HTTP 响应，覆盖 WAL、投影、许可、缺口、focus 盘口和未知值。 W6 用相同固定值构造混合版本 WAL，包含资金费率、持仓量和控制帧。 使用同一组固定十进制与缺省交易所时间验证历史期权事件在旧展示边界的拒绝。 W15 的 focus 用固定槽位计数的 F15 替身接收，之后继续验证合成盘口。 补充分页只读查询的固定连续短页测试，并用相同替身验证按分区读取。"

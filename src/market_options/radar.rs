@@ -4,6 +4,7 @@ pub(super) mod alerts;
 pub(super) mod coverage;
 pub(super) mod options;
 mod scanner;
+pub(super) mod watermarks;
 use super::{AppState, MarketReadError, OptionReadError, parsed, valid_token};
 use axum::{
     Json,

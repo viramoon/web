@@ -82,6 +82,7 @@ impl Request {
         grant(&page.access)?;
         let option = self.expiry.is_some();
         let source = if option { "thetadata" } else { "ibkr" };
+        let now_utc = Utc::now();
         let now = DateTime::parse_from_rfc3339(&page.as_of)
             .map_err(|_| invalid())?
             .with_timezone(&New_York);
@@ -94,14 +95,25 @@ impl Request {
             || opt(&page.detail).cloned() != self.detail.map(|d| d.to_string())
             || page.days.len() as i64 != (self.end - self.start).num_days() + 1
             || now.date_naive() < self.end
-            || now > Utc::now() + chrono::Duration::seconds(5)
+            || now > now_utc + chrono::Duration::seconds(5)
         {
             return Err(invalid());
+        }
+        if let Some(wm) = opt(&page.watermarks) {
+            let expected_wm = if option {
+                finance_client::models::WatermarkSource::Options
+            } else {
+                finance_client::models::WatermarkSource::Ib
+            };
+            super::watermarks::valid_source_watermark(wm, Some(expected_wm), now_utc)?;
         }
         let closed = now.num_seconds_from_midnight().saturating_sub(2) / 60;
         let mut bars = page.bars.iter();
         for (d, row) in self.start.iter_days().zip(&page.days) {
-            if row.session_date != d.to_string() || !valid_day(row, option, self.outside(d)) {
+            if row.session_date != d.to_string()
+                || !valid_day(row, option, self.outside(d))
+                || opt(&row.receipt).is_some_and(|r| !super::watermarks::valid_day_receipt(r))
+            {
                 return Err(invalid());
             }
             for (i, code) in row.minutes.bytes().enumerate() {
@@ -148,6 +160,8 @@ fn valid_day(day: &CoverageDay, option: bool, outside: bool) -> bool {
                     | "collecting"
                     | "in_flight"
                     | "missing_minutes"
+                    | "settled_sparse"
+                    | "no_trade_confirmed"
                     | "other"
                     | "parameters"
                     | "oversized"
@@ -169,19 +183,20 @@ fn valid_day(day: &CoverageDay, option: bool, outside: bool) -> bool {
         "unlisted" if !option => b"uf",
         "unplanned" => b"uf",
         "seed" if !option => b"sf",
-        "archived" if !option => b"af",
+        "archived" => b"af",
+        "settled_sparse" if !option => b"banf",
         "complete" => {
             if option {
-                b"bzf"
+                b"abzf"
             } else {
-                b"bf"
+                b"abf"
             }
         }
         "partial" if !option => b"bnf",
         "pending" if !option => b"bnwf",
         "retry" if !option => b"bnrf",
         "blocked" if !option => b"bxf",
-        "checked" if option => b"bpzqnf",
+        "checked" if option => b"abpzqnf",
         "pending" if option => b"bpzqnlwf",
         "paused" if option => b"bpzqnlwxf",
         "retry" | "blocked" if option => b"bpzqnlwrxf",

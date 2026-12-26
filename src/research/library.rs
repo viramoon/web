@@ -3,7 +3,7 @@ use super::safe_segment;
 use crate::{AppState, ErrorBody, api_error, ops::read_snapshot_bytes};
 use axum::{
     Json,
-    extract::{RawQuery, State},
+    extract::{Query, RawQuery, State, rejection::QueryRejection},
     http::StatusCode,
     response::Response,
 };
@@ -11,18 +11,19 @@ use chrono::{DateTime, NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use tokio::sync::Semaphore;
-use utoipa::ToSchema;
+use utoipa::{IntoParams, ToSchema};
 
 mod evidence;
 use evidence::{LibraryCard, LibrarySource, RefreshFailure, read_failure};
 
 pub(super) const PATH: &str = "/api/v1/research/library";
+pub(super) const SUMMARY_PATH: &str = "/api/v1/research/library/summary";
 const LIMIT: u64 = 6 * 1024 * 1024;
 static READERS: Semaphore = Semaphore::const_new(3);
 
-#[derive(Serialize, Deserialize, ToSchema)]
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "snake_case")]
-enum LibraryKind {
+pub(crate) enum LibraryKind {
     Strategy,
     Kol,
 }
@@ -193,6 +194,192 @@ pub(crate) async fn research_library(
         ));
     }
     read_locked(&state).await.map(|(_, data)| Json(data))
+}
+
+#[derive(Deserialize, IntoParams)]
+#[serde(deny_unknown_fields)]
+#[into_params(parameter_in = Query)]
+pub(crate) struct ResearchLibrarySummaryQuery {
+    kind: Option<LibraryKind>,
+    research_id: Option<String>,
+    template: Option<String>,
+    status: Option<String>,
+    study_ready: Option<bool>,
+    entry_id: Option<String>,
+    q: Option<String>,
+    limit: Option<u16>,
+}
+
+#[derive(Serialize, ToSchema)]
+pub(crate) struct LibraryDocumentSummary {
+    id: String,
+    kind: LibraryKind,
+    title: String,
+    source_url: String,
+    section_count: usize,
+}
+
+#[derive(Serialize, ToSchema)]
+pub(crate) struct LibraryTableSummary {
+    id: String,
+    kind: LibraryKind,
+    title: String,
+    description: String,
+    source_url: String,
+    columns: Vec<String>,
+    date_column: Option<String>,
+    category_column: Option<String>,
+    row_count: usize,
+}
+
+#[derive(Serialize, ToSchema)]
+pub(crate) struct ResearchLibrarySummary {
+    version: u8,
+    as_of: NaiveDate,
+    published_at: DateTime<Utc>,
+    document_count: usize,
+    table_count: usize,
+    source_count: usize,
+    card_count: usize,
+    documents: Vec<LibraryDocumentSummary>,
+    tables: Vec<LibraryTableSummary>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sources: Option<Vec<LibrarySource>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cards: Option<Vec<LibraryCard>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    valid_until: Option<DateTime<Utc>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stale_reason: Option<RefreshFailure>,
+}
+
+#[utoipa::path(get, path = "/api/v1/research/library/summary",
+    operation_id = "research_library_summary",
+    params(ResearchLibrarySummaryQuery),
+    security(("adminBearer" = []), ("adminSession" = [])),
+    responses((status = 200, body = ResearchLibrarySummary), (status = 400, body = ErrorBody),
+        (status = 401, body = ErrorBody), (status = 403, body = ErrorBody),
+        (status = 503, body = ErrorBody), (status = 504, body = ErrorBody)))]
+pub(crate) async fn research_library_summary(
+    State(state): State<AppState>,
+    query: Result<Query<ResearchLibrarySummaryQuery>, QueryRejection>,
+) -> Result<Json<ResearchLibrarySummary>, Response> {
+    let invalid = || {
+        api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_library_summary_query",
+            "Invalid research library summary filter",
+        )
+    };
+    let Query(q) = query.map_err(|_| invalid())?;
+    let limit = usize::from(q.limit.unwrap_or(50));
+    if !(1..=100).contains(&limit)
+        || q.research_id.as_deref().is_some_and(|s| !valid_id(s))
+        || q.template.as_deref().is_some_and(|s| !valid_id(s))
+        || q.status.as_deref().is_some_and(|s| !valid_id(s))
+        || q.entry_id.as_deref().is_some_and(|s| !valid_id(s))
+        || q.q
+            .as_deref()
+            .is_some_and(|s| s.trim().is_empty() || !text(s, 128))
+    {
+        return Err(invalid());
+    }
+    let (_, data) = read_locked(&state).await?;
+    let q_lower = q.q.as_deref().map(|s| s.trim().to_ascii_lowercase());
+    let q_ref = q_lower.as_deref();
+
+    let document_count = data.documents.len();
+    let table_count = data.tables.len();
+    let source_count = data.sources.as_ref().map_or(0, Vec::len);
+    let card_count = data.cards.as_ref().map_or(0, Vec::len);
+
+    let documents = data
+        .documents
+        .into_iter()
+        .filter(|d| {
+            q.kind.is_none_or(|k| d.kind == k)
+                && q.entry_id.as_deref().is_none_or(|id| d.id == id)
+                && q_ref.is_none_or(|needle| {
+                    d.id.to_ascii_lowercase().contains(needle)
+                        || d.title.to_ascii_lowercase().contains(needle)
+                })
+        })
+        .take(limit)
+        .map(|d| LibraryDocumentSummary {
+            id: d.id,
+            kind: d.kind,
+            title: d.title,
+            source_url: d.source_url,
+            section_count: d.sections.len(),
+        })
+        .collect();
+
+    let tables = data
+        .tables
+        .into_iter()
+        .filter(|t| {
+            q.kind.is_none_or(|k| t.kind == k)
+                && q.entry_id.as_deref().is_none_or(|id| t.id == id)
+                && q_ref.is_none_or(|needle| {
+                    t.id.to_ascii_lowercase().contains(needle)
+                        || t.title.to_ascii_lowercase().contains(needle)
+                        || t.description.to_ascii_lowercase().contains(needle)
+                })
+        })
+        .take(limit)
+        .map(|t| LibraryTableSummary {
+            id: t.id,
+            kind: t.kind,
+            title: t.title,
+            description: t.description,
+            source_url: t.source_url,
+            columns: t.columns,
+            date_column: t.date_column,
+            category_column: t.category_column,
+            row_count: t.rows.len(),
+        })
+        .collect();
+
+    let sources = data.sources.map(|items| {
+        items
+            .into_iter()
+            .filter(|s| s.matches_filter(q.entry_id.as_deref(), q_ref))
+            .take(limit)
+            .collect()
+    });
+
+    let cards = data.cards.map(|items| {
+        items
+            .into_iter()
+            .filter(|c| {
+                c.matches_filter(
+                    q.research_id.as_deref(),
+                    q.template.as_deref(),
+                    q.status.as_deref(),
+                    q.study_ready,
+                    q.entry_id.as_deref(),
+                    q_ref,
+                )
+            })
+            .take(limit)
+            .collect()
+    });
+
+    Ok(Json(ResearchLibrarySummary {
+        version: data.version,
+        as_of: data.as_of,
+        published_at: data.published_at,
+        document_count,
+        table_count,
+        source_count,
+        card_count,
+        documents,
+        tables,
+        sources,
+        cards,
+        valid_until: data.valid_until,
+        stale_reason: data.stale_reason,
+    }))
 }
 
 /// A v3 write keeps the shared directory lock until the single upstream

@@ -214,6 +214,43 @@ pub(super) struct LibraryCard {
     card_digest: String,
 }
 
+impl LibrarySource {
+    pub(super) fn matches_filter(&self, entry_id: Option<&str>, q_lower: Option<&str>) -> bool {
+        entry_id.is_none_or(|id| self.entry_id == id)
+            && q_lower.is_none_or(|q| {
+                self.entry_id.to_ascii_lowercase().contains(q)
+                    || self.scope.to_ascii_lowercase().contains(q)
+                    || self.locator.to_ascii_lowercase().contains(q)
+            })
+    }
+}
+
+impl LibraryCard {
+    pub(super) fn matches_filter(
+        &self,
+        research_id: Option<&str>,
+        template: Option<&str>,
+        status: Option<&str>,
+        study_ready: Option<bool>,
+        entry_id: Option<&str>,
+        q_lower: Option<&str>,
+    ) -> bool {
+        research_id.is_none_or(|id| self.research_id == id)
+            && template.is_none_or(|t| self.template == t)
+            && status.is_none_or(|st| self.status == st)
+            && study_ready.is_none_or(|ready| self.study_ready.unwrap_or(false) == ready)
+            && entry_id.is_none_or(|eid| {
+                self.documents.iter().any(|d| d == eid) || self.tables.iter().any(|t| t == eid)
+            })
+            && q_lower.is_none_or(|q| {
+                self.research_id.to_ascii_lowercase().contains(q)
+                    || self.template.to_ascii_lowercase().contains(q)
+                    || self.hypothesis.to_ascii_lowercase().contains(q)
+                    || self.formula.to_ascii_lowercase().contains(q)
+            })
+    }
+}
+
 fn sha256(value: &str) -> bool {
     value.len() == 64
         && value

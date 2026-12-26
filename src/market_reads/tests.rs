@@ -34,6 +34,7 @@ mod option_history;
 mod options;
 mod radar;
 mod synthetic;
+mod watermarks_overlay;
 use synthetic::*;
 
 const ORIGIN: &str = "https://synthetic.example.test";
