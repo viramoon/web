@@ -19,6 +19,7 @@ from urllib.request import Request
 
 from core_http import reserve_port
 from http_fixture import local_http, web_env
+from study_history import HistoricalStudies
 
 TESTS = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(TESTS))
@@ -264,23 +265,18 @@ def run(root, stack, finance, finance_python):
             error, _ = call(PLANS + suffix, 404, body=body, headers=auth)
             assert error["error"]["code"] == "not_found"
     if finance:
-        def fixture(action, body=None):
-            # Seed the isolated historical registry via the pinned offline CLI.
-            # Web only exercises GET against this registry.
-            result = subprocess.run([finance, "research", action, registry], env={},
-                                    input=encode(body) if body else b"", capture_output=True,
-                                    timeout=10, check=True)
-            return json.loads(result.stdout)
+        history = HistoricalStudies(finance, registry)
+        history.assert_read_only(doc, control)
 
         def readback():
             items = call(PLANS, headers=admin)[0]
-            assert fixture("list") == items
+            assert history.read() == items
             return items
 
         assert readback() == {"items": []}
         for name in [*TEMPLATES, "earnings"]:
             body = example(cards[name])
-            plan = fixture("register", body)["plan"]
+            plan = history.seed(body)["plan"]
             canonical = encode(json.loads(body["content"]))
             assert plan["canonical"] == canonical.decode()
             assert plan["digest"] == sha256(canonical).hexdigest()
@@ -318,7 +314,7 @@ def run(root, stack, finance, finance_python):
         control = {"digest": entry["plan"]["digest"], "expected_revision": 0, "action": "cancel", "value": 0}
         call(PLANS + "/control", 404, body=control, headers=admin)
         assert readback()["items"] == before_withdrawal
-        stopped = fixture("control", control)
+        stopped = history.change(control)
         assert stopped["plan"] == entry["plan"] and stopped["revision"] == 1
         assert stopped["state"] == "cancelled" and "progress" not in stopped
         assert readback()["items"] == [stopped if item == entry else item for item in before_withdrawal]

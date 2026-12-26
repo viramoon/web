@@ -17,6 +17,7 @@ from urllib.error import HTTPError
 from urllib.request import Request
 
 from http_fixture import local_http, web_env
+from study_history import HistoricalStudies
 
 ORIGIN = "https://web.example.test"
 ROOT = Path(__file__).resolve().parents[2]
@@ -534,17 +535,10 @@ def run_two_process_finance_verification(web_bin, finance_bin):
         scr_path.write_text(json.dumps(screener_doc), encoding="utf-8")
         scr_path.chmod(0o600)
 
-        # Preload a v4 history on the isolated, pinned Finance CLI before Web starts.
-        def fixture(action, body):
-            result = subprocess.run(
-                [finance_bin, "research", action, research_root],
-                input=json.dumps(body).encode(), env={}, capture_output=True, timeout=10, check=True,
-            )
-            return json.loads(result.stdout)
-
+        history = HistoricalStudies(finance_bin, research_root)
         v4 = synthetic_v4_plan("factor_combination_search")
         raw_doc = {"content": json.dumps(v4)}
-        registered = fixture("register", raw_doc)
+        registered = history.seed(raw_doc)
         assert registered["plan"]["schema_version"] == "research.v4"
         assert registered["lifecycle_stage"] == "registered"
         control = {
@@ -553,7 +547,8 @@ def run_two_process_finance_verification(web_bin, finance_bin):
             "action": "lower_budget",
             "value": 20,
         }
-        lowered = fixture("control", control)
+        history.assert_read_only(raw_doc, control)
+        lowered = history.change(control)
         assert lowered["attempt_limit"] == 20
 
         finance_port = free_port()

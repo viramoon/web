@@ -145,10 +145,10 @@ python3 -B tests/api/study_evidence.py --finance "$FINANCE_BIN"
 python3 -B tests/api/study_evidence.py --finance "$FINANCE_BIN" --finance-python "$FINANCE_PYTHON"
 ~~~
 
-另用固定版本的 Finance CLI 在隔离目录预置 `research.v4` 历史计划和预算下调记录，确认拒绝写请求后仍能完整回读。此命令还核对因子筛选、引用、依赖、容量和资料摘要。
+另用独立测试夹具在全新的私有临时目录预置 `research.v4` 历史计划和预算下调记录，确认拒绝写请求后仍能完整回读。此命令还核对因子筛选、引用、依赖、容量和资料摘要。
 
 ~~~sh
 FINANCE_BIN="$FINANCE_BIN" python3 -B tests/api/watermarks_and_research_v4.py
 ~~~
 
-Rust 回归通过生成客户端和本机上游桩核对历史回执、精确数值、Drive 同名冲突、阶段和计数。Web 单进程模式配合合成 Finance 状态桩，验证 ThetaData 补数回查、匿名与同源访问、会话过期、撤权和三个写方法均不可达。双进程模式使用固定版本 Finance 的离线 CLI 在隔离目录预置七种模板和两种首报类别的历史记录，并比对 Web 的只读回查。指定 `--finance-python` 后还会分别计算八项合成模拟，逐项对照 HTTP 回执、CLI 与原报告中的声明、费用、留出统计及代码和分区摘要。撤下阅读副本后验证历史记录仍可查询，只有离线测试夹具能改变合成历史。真实计算和独立评价另见 [Finance 复算流程](https://github.com/viramoon/finance/blob/main/docs/study-evidence.md)。本机测试不使用生产凭据、真实行情或云端会话。
+Rust 回归通过生成客户端和本机上游桩核对历史回执、精确数值、Drive 同名冲突、阶段和计数。Web 单进程模式配合合成 Finance 状态桩，验证 ThetaData 补数回查、匿名与同源访问、会话过期、撤权和三个写方法均不可达。双进程模式使用[合成历史账本](../tests/api/study_history.py)在全新的私有临时目录预置七种模板和两种首报类别的历史记录，并比对 Web 的只读回查。指定 `--finance-python` 后还会分别计算八项合成模拟，逐项对照 HTTP 回执、CLI 与原报告中的声明、费用、留出统计及代码和分区摘要。撤下阅读副本后验证历史记录仍可查询，确认 Finance CLI 只提供列表查询，拒绝预览、登记和控制。旧版控制记录仅由离线夹具构造。真实计算和独立评价另见 [Finance 复算流程](https://github.com/viramoon/finance/blob/main/docs/study-evidence.md)。本机测试不使用生产凭据、真实行情或云端会话。

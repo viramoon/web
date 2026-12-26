@@ -1,6 +1,6 @@
 # API 集成测试
 
-[研究联调](../../docs/studies.md#离线验证)用 `study_evidence.py` 验证单文件发布器、实际 Web 进程、受保护的跨源和会话到期行为、撤权后保留独立状态回查，以及已移除写方法返回 404 或 405。CI 使用合成 Drive 状态桩，核对只读请求次数和 ThetaData 补数摘要。指定 `--finance` 时启动独立回环服务，用旧版 CLI 预置合成历史，核对七个模板、两类首报、历史控制和 CLI 回读。附加 `--finance-python` 后使用同提交的离线研究进程，逐一核对八项合成模拟在独立评价前后的 Web 回执与报告身份。运行时只使用临时目录与合成数据。
+[研究联调](../../docs/studies.md#离线验证)用 `study_evidence.py` 验证单文件发布器、实际 Web 进程、受保护的跨源和会话到期行为、撤权后保留独立状态回查，以及已移除写方法返回 404 或 405。CI 使用合成 Drive 状态桩，核对只读请求次数和 ThetaData 补数摘要。指定 `--finance` 时启动独立回环服务，用[测试夹具](study_history.py)预置合成历史，确认 Finance CLI 仅允许列表查询，核对七个模板、两类首报、历史控制和 CLI 回读。附加 `--finance-python` 后使用同提交的离线研究进程，逐一核对八项合成模拟在独立评价前后的 Web 回执与报告身份。运行时只使用临时目录与合成数据。
 
 另设固定版本的 `FINANCE_BIN` 并执行 `python3 -B tests/api/watermarks_and_research_v4.py`，可核对历史矩阵任务的只读回查和已下调的预算。该脚本通过离线 CLI 预置合成记录。
 

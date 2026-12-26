@@ -18,4 +18,4 @@
 
 ## 后续工作
 
-上游 Finance 合入后，基于其正式主干完整 SHA 刷新客户端。Web 合入后，Frontend 再按 Web 主干的完整 SHA 重新生成客户端。跨仓同步保持浏览器只读。
+已按 [Finance 主干提交](../../openapi/finance.commit) 重新生成客户端，移除三个写操作和对应请求类型。Web 合入后，Frontend 再按 Web 主干的完整 SHA 重新生成客户端。跨仓同步保持浏览器只读。
