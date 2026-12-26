@@ -248,6 +248,7 @@ async fn postgres_integration_migration_upgrades_existing_schema() {
             20261212001100,
             20261213000000,
             20261226000000,
+            20261226010000,
         ]
     );
     let valid: bool = sqlx::query_scalar(
@@ -273,7 +274,8 @@ async fn postgres_integration_migration_upgrades_existing_schema() {
     assert_eq!(components, vec![("fixture".into(), 9), ("web".into(), 1)]);
     let calendar_tables_ready: bool = sqlx::query_scalar(
         "SELECT to_regclass('app.market_calendar_external') IS NOT NULL
-           AND to_regclass('app.market_calendar_budget') IS NOT NULL",
+           AND to_regclass('app.market_calendar_budget') IS NOT NULL
+           AND to_regclass('app.macro_evidence') IS NOT NULL",
     )
     .fetch_one(&pool)
     .await
@@ -339,4 +341,55 @@ async fn postgres_integration_migration_upgrades_existing_schema() {
     assert!(subaccount_audit_table);
     pool.close().await;
     pg.stop();
+}
+
+#[test]
+fn macro_evidence_private_config_ignores_shell_and_redacts_missing_credentials() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = TempDir::new().unwrap();
+    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    let config = dir.path().join("private.env");
+    let job = dir.path().join("job");
+    let out = dir.path().join("private-result");
+    let marker = "synthetic-private-evidence";
+    let card = serde_json::json!({"model":"synthetic","valid_until":"2099-01-01T00:00:00Z",
+        "max_input_tokens":12000,"input_per_million_microusd":100,
+        "output_per_million_microusd":1000,"search_microusd":500});
+    let input = serde_json::json!({
+        "event_id":marker,"window":"pre_release","task":"expectation","series":"SYN",
+        "period":"2026-11","unit":"percent","scheduled_at":"2098-01-01T10:00:00Z",
+        "allowed_domains":["publisher.invalid"]
+    });
+    fs::write(&job, input.to_string()).unwrap();
+    fs::set_permissions(&job, fs::Permissions::from_mode(0o600)).unwrap();
+    let settings = format!(
+        "WEB_MACRO_EVIDENCE_ENABLED=1\nDATABASE_URL={marker}\nWEB_OPENAI_CALENDAR_MODEL=synthetic\n\
+         WEB_OPENAI_CALENDAR_RESERVE_MICROUSD=1\nWEB_OPENAI_CALENDAR_KEY_FILE={}\n",
+        dir.path().join(marker).display()
+    );
+    for (extra, expected) in [
+        (String::new(), "unknown_cost"),
+        (format!("WEB_OPENAI_RATE_CARD={card}\n"), "key_unavailable"),
+    ] {
+        fs::write(&config, format!("{settings}{extra}")).unwrap();
+        fs::set_permissions(&config, fs::Permissions::from_mode(0o600)).unwrap();
+        let response = Command::new(env!("CARGO_BIN_EXE_web"))
+            .env_clear()
+            .env("RUST_LOG", "trace")
+            .env("WEB_OPENAI_RATE_CARD", card.to_string())
+            .arg("macro-evidence")
+            .arg(&job)
+            .arg(&out)
+            .arg(&config)
+            .output()
+            .unwrap();
+        assert_eq!(response.status.code(), Some(1));
+        assert!(response.stdout.is_empty());
+        assert!(!out.exists());
+        let message = String::from_utf8(response.stderr).unwrap();
+        assert!(!message.contains(marker));
+        let event: serde_json::Value = serde_json::from_str(&message).unwrap();
+        assert_eq!(event["fields"]["stage"], "macro_evidence");
+        assert_eq!(event["fields"]["reason"], expected);
+    }
 }

@@ -60,3 +60,7 @@ export WEB_PROBE_GOOGLE_DRIVE=true
 总仓的 `sudo ./install.sh production` 为 Web 设置 `WEB_PRODUCTION_DIR`。要求使用服务账户所有的 0700 绝对目录，不能经过符号链接。只读取固定的 `status.json` 和 `radar.sock`。管理接口最多读取 16 KiB 快照，状态说明见[生产机状态](../docs/api.md#生产机状态)。
 
 此模式要求 `FINANCE_BASE_URL` 使用 HTTP 回环地址和根路径。已有独立部署保持该目录为空，即可沿用原 Finance 连接。研究机不安装 Web。
+
+## 公告前证据与共享额度
+
+常驻 Web 的日历和 `web macro-evidence` 使用同一个 `DATABASE_URL`、`WEB_OPENAI_CALENDAR_KEY_FILE`、`WEB_OPENAI_CALENDAR_MODEL` 及 `WEB_OPENAI_CALENDAR_RESERVE_MICROUSD`。升级前补齐获准的 `WEB_OPENAI_RATE_CARD`，缺失或过期时停止付费检索。项目还有其他用途时，设定 `WEB_OPENAI_OTHER_RESERVED_MICROUSD` 预先扣除其月预留。事件命令默认关闭，只有 Web 专用私有配置中的 `WEB_MACRO_EVIDENCE_ENABLED=1` 开启。具体字段和权限见[费率及本机配置](../docs/macro-evidence.md#开启前核对)。

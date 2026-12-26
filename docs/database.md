@@ -118,3 +118,7 @@ SQLX_OFFLINE=true cargo test --locked
 正式部署前先备份和演练恢复，再执行新增迁移。W1 追加迁移可在空库及已有初始化迁移的库执行，保留原 schema 版本标记和数据。含新增迁移的发布回退时，将迁移前备份恢复到独立库 `web_rollback_<sha>` 和独立数据根 `data-paper-rollback-<sha>`，核对 `_sqlx_migrations` 后再运行旧发布。旧代码绝不在新发布写过的数据库上运行。[回退操作](../RUNBOOK.md#含新增迁移的发布回退)
 
 PostgreSQL 集群的持久化目录随 fertile 设置，默认 `/home/box/fertile/data/postgres`。
+
+## 公告前证据与共享额度
+
+`app.macro_evidence` 用快照摘要作主键，保存请求摘要、尝试次数、租约号、重试时刻和待复核的候选 JSON。未完成时 `candidates` 为空，完成后保留含捕获时间的原包，明确缺失同样缓存。旧尝试不能覆盖新结果。检索在同一事务中先锁定事件行，再对 `app.market_calendar_budget` 的 UTC 月行做带余额条件的累加。发布失败、限流、超时或恢复旧库均不得减少累计。限额和敏感材料处理见[公告前候选证据](macro-evidence.md)。

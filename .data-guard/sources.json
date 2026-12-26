@@ -26,10 +26,10 @@
       "source": "运行 cargo test --lib --locked --offline websocket_。通过随机数字回环端口投递固定 F1 快照和 WAL 位置，验证两种回环 Host 的浏览器会话升级、许可、续接、重置与额度。 另以受控等待、心跳和固定长度的合成游标验证在途退出、退订、分页写入、超长帧和重置。"
     },
     "tests/api/database.rs": {
-      "sha256": "9de9c182c04c9bbb48cb673ee3020387e3dcefed1aa7b82cf1fc55195a50766e",
+      "sha256": "18682029bf1c97c4b314ff0ca13ce1b031a680f4ca57f7d722f80e4111fba9df",
       "generator": "tests/api/postgres.rs",
       "seed": "fixed",
-      "source": "运行 cargo test --test api --locked --offline postgres_integration_migration_upgrades_existing_schema。隔离 PostgreSQL 由版本化 SQL 和固定的 schema 标识构造。 postgres_outage_and_recovery_same_web_process 在同一隔离库验证断连、通知健康记录缺失和恢复。 升级测试还核对博客表和完整迁移台账。 核对升级后的投递索引迁移与虚拟子账户追加式审计表。"
+      "source": "运行 cargo test --test api --locked --offline postgres_integration_migration_upgrades_existing_schema。隔离 PostgreSQL 由版本化 SQL 和固定的 schema 标识构造。 postgres_outage_and_recovery_same_web_process 在同一隔离库验证断连、通知健康记录缺失和恢复。 升级测试还核对博客表和完整迁移台账。 核对升级后的投递索引迁移、虚拟子账户追加式审计表与宏观候选缓存。macro_evidence_private_config 使用固定合成任务和不存在的密钥路径验证 Web 凭据隔离及报错脱敏。"
     },
     "tests/api/notifications_worker/silence.rs": {
       "sha256": "b9650929108d2ee06d4db3db15962cbebef9ff699488fc08dccbc8514241fcb5",

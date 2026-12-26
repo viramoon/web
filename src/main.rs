@@ -24,6 +24,7 @@ enum Command<'a> {
     Serve,
     Migrate,
     PublishQuality(&'a Path),
+    MacroEvidence(&'a Path, &'a Path, Option<&'a Path>),
 }
 
 fn main() -> ExitCode {
@@ -589,11 +590,20 @@ fn run() -> Result<(), Failure> {
         [] => Command::Serve,
         [command] if command == "serve" => Command::Serve,
         [command] if command == "migrate" => Command::Migrate,
+        [command, job, output, rest @ ..] if command == "macro-evidence" && rest.len() <= 1 => {
+            Command::MacroEvidence(
+                Path::new(job),
+                Path::new(output),
+                rest.first().map(Path::new),
+            )
+        }
         [command, inputs] if command == "publish-quality" => {
             Command::PublishQuality(Path::new(inputs))
         }
         _ => {
-            eprintln!("usage: web [serve|migrate|export-openapi|publish-quality INPUTS]");
+            eprintln!(
+                "usage: web [serve|migrate|export-openapi|publish-quality INPUTS|macro-evidence JOB OUT [WEB_ENV]]"
+            );
             return Err(("command_line", None));
         }
     };
@@ -605,6 +615,11 @@ fn run() -> Result<(), Failure> {
 }
 
 async fn execute(command: Command<'_>) -> Result<(), Failure> {
+    if let Command::MacroEvidence(job, output, env_file) = command {
+        return web::calendar_ai::run_evidence(job, output, env_file)
+            .await
+            .map_err(|reason| ("macro_evidence", Some(reason)));
+    }
     let dir = std::env::var_os("WEB_CONFIG_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("config"));
