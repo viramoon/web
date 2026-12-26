@@ -1,6 +1,6 @@
 # 公告前候选证据与共用额度
 
-根据 [ADR-0006](adr/ADR-0006-macro-evidence.md)，Web 通过独立本机命令收集有公开来源的候选材料，默认关闭。常规外部日历仍由 Web 服务每四小时至多刷新一次。事件命令由 Fertile 根据已核实的官方日程唤醒。两者共用 PostgreSQL 账本、Responses API、网页搜索和结构化输出。Finance 官方采集、手工导入、历史回放和研究节点独立运行。
+根据 [ADR-0007](adr/ADR-0007-macro-evidence.md)，Web 通过独立本机命令收集有公开来源的候选材料，默认关闭。常规外部日历仍由 Web 服务每四小时至多刷新一次。事件命令由 Fertile 根据已核实的官方日程唤醒。两者共用 PostgreSQL 账本、Responses API、网页搜索和结构化输出。Finance 官方采集、手工导入、历史回放和研究节点独立运行。
 
 ## 开启前核对
 

@@ -40,6 +40,7 @@ fertile 以 git submodule 引入 finance、web、frontend；agent 是独立仓�
 - [API 与导出流程](api.md)
 - [日志、样本与 CI 防护](data-guard.md)
 - [技术栈决策](adr/ADR-0001-tech-stack.md)
+- [公告候选检索与日历共用额度](adr/ADR-0007-macro-evidence.md) · [取证操作与费用核对](macro-evidence.md)
 - [Drive 任务与历史报告的只读观测](adr/ADR-0006-drive-study-status.md)
 - [历史研究卡、事件证据与停止路径](adr/ADR-0005-study-evidence.md)
 - [研究资料来源、权限与版本](adr/ADR-0004-library-sources.md)
