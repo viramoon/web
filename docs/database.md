@@ -97,6 +97,12 @@ notifier 在领取和组建新汇总时检查规则与实例静默。等待重�
 
 W2a 迁移 `20261127040000` 创建 `app.market_watchlists`。v1 的单一管理员拥有自选，表只保存自选 ID、正整数 revision 和有序 F1 标的 ID 列表。新自选以 revision 0 条件创建，既有自选以行内 revision 比较更新，两个并发请求最多一个成功。更新超时先重读该行。自选随 PostgreSQL 备份及恢复，行情正文和流游标不保存在该表。
 
+## 虚拟子账户与执行控制追加式审计
+
+迁移 `20261226000000` 在 `app` 下创建只增式操作审计与幂等台账表 `app.subaccount_execution_audit`，并由 `BEFORE UPDATE OR DELETE` 触发器 `subaccount_execution_audit_append_only` 强制禁止修改或删除历史审计行。数据库就绪检查（`Database::ready`）同时核验该表已就位。
+
+每条记录保存客户端 `idempotency_key`、`request_id`、操作者 `operator`、认证方式 `auth_via`（`bearer` 或 `session`）、脱敏目标实体与虚拟子账户别名、动作类型 `action_kind`（`allocate`、`bind_dry_run`、`bind`、`set_execution_mode`、`strategy_switch`、`stop_new_orders`）、阶段 `phase`（`intent`、`succeeded`、`rejected`、`timeout_unknown`、`reconciled`、`replayed`）、规范化请求摘要 `request_sha256`、策略绑定版本 `binding_version`、风控配置版本与摘要 `risk_profile_version`、停发新单围栏版本 `fence_version`、脱敏确认元数据 `confirmation_metadata`、HTTP 状态码、结果码 `outcome_code`、幂等回放快照 `response_snapshot` 及 `occurred_at` 时间戳。所有查询均通过运行时 `sqlx::query` / `sqlx::query_as` 执行。网关在调用上游 Finance 前在事务级咨询锁保护下写入 `intent` 并立即释放连接，不在外部 HTTP I/O 期间持有数据库锁；若上游写超时则追加 `timeout_unknown`，后续同键重试先通过只读查询回查上游实际状态，已生效则追加 `reconciled` 直接返回而不再重复发送上游写请求。升级前保全一致快照，含新增迁移的发布回退遵循[独立库恢复流程](../RUNBOOK.md#含新增迁移的发布回退)。
+
 ## 校验与恢复
 
 ```sh

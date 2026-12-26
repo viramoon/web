@@ -26,10 +26,10 @@
       "source": "运行 cargo test --lib --locked --offline websocket_。通过随机数字回环端口投递固定 F1 快照和 WAL 位置，验证两种回环 Host 的浏览器会话升级、许可、续接、重置与额度。 另以受控等待、心跳和固定长度的合成游标验证在途退出、退订、分页写入、超长帧和重置。"
     },
     "tests/api/database.rs": {
-      "sha256": "ebff823ac36d06302b25f9bdfce94a55bed4007756252eb6631d0471d785dfc6",
+      "sha256": "9de9c182c04c9bbb48cb673ee3020387e3dcefed1aa7b82cf1fc55195a50766e",
       "generator": "tests/api/postgres.rs",
       "seed": "fixed",
-      "source": "运行 cargo test --test api --locked --offline postgres_integration_migration_upgrades_existing_schema。隔离 PostgreSQL 由版本化 SQL 和固定的 schema 标识构造。 postgres_outage_and_recovery_same_web_process 在同一隔离库验证断连、通知健康记录缺失和恢复。 升级测试还核对博客表和完整迁移台账。 核对升级后的投递索引迁移。"
+      "source": "运行 cargo test --test api --locked --offline postgres_integration_migration_upgrades_existing_schema。隔离 PostgreSQL 由版本化 SQL 和固定的 schema 标识构造。 postgres_outage_and_recovery_same_web_process 在同一隔离库验证断连、通知健康记录缺失和恢复。 升级测试还核对博客表和完整迁移台账。 核对升级后的投递索引迁移与虚拟子账户追加式审计表。"
     },
     "tests/api/notifications_worker/silence.rs": {
       "sha256": "b9650929108d2ee06d4db3db15962cbebef9ff699488fc08dccbc8514241fcb5",
@@ -50,10 +50,10 @@
       "source": "运行 cargo test --locked --offline --lib f10c_。期权、深度、敞口、历史、预算、覆盖和版本 3.0 的证据都在测试运行时构造。回环替身按固定错误码构造读源未接入响应，随后返回空产品目录，核对六条查询路径。 合成持仓量比较跨美东夏令时并保留超过安全整数的张数。"
     },
     "openapi/finance.openapi.json": {
-      "sha256": "a0ce927f299953498c47259b129d7566f65a3372b4c5f6a8fbb48be0a0f7660d",
+      "sha256": "947b1a869fd71c1014d2a06f130918ad6b37ccb5459a3dae2fba9ad6e8330d63",
       "generator": "scripts/gen-finance-client.sh",
       "seed": "openapi/finance.commit 记录的 Finance 提交",
-      "source": "运行 scripts/gen-finance-client.sh from-finance LOCAL_FINANCE SHA，其中 SHA 取自 openapi/finance.commit。finance-api 从 handler 和类型紧凑导出 HTTP 契约，包含指标目录、逐笔与跨市场分析、索引行情分区查询、回测轻量列表与复盘，以及自选订阅的部分接受结果。 新增同一到期日的两日持仓量窗口、市场雷达、按日大单归档和 Theta 公布日比较。扫描器增加只读榜单、名次、筛选与实时覆盖结构。账户总览、精确十进制、敞口、对账和明细分页查询。 PaperStrategy v1 和 v2 仅导出校验、登记、摘要和指定版本预览契约，不包含实际策略。v2 预览可带上游的指数类型校验范围。 增加研究计划预览、登记、读取、控制和匿名报告结构，不含任何外部计划或结果。 新增事件完成摘要与无评分阶段诊断契约，不含数据。"
+      "source": "运行 scripts/gen-finance-client.sh from-finance LOCAL_FINANCE SHA，其中 SHA 取自 openapi/finance.commit。finance-api 从 handler 和类型紧凑导出 HTTP 契约，包含指标目录、逐笔与跨市场分析、索引行情分区查询、回测轻量列表与复盘，以及自选订阅的部分接受结果。 新增同一到期日的两日持仓量窗口、市场雷达、按日大单归档和 Theta 公布日比较。扫描器增加只读榜单、名次、筛选与实时覆盖结构。账户总览、精确十进制、敞口、对账和明细分页查询，以及多实体账户与虚拟子账户分配归因、父子双层风控与三级停发新单围栏契约。 PaperStrategy v1 和 v2 仅导出校验、登记、摘要和指定版本预览契约，不包含实际策略。v2 预览可带上游的指数类型校验范围。 增加研究计划预览、登记、读取、控制和匿名报告结构，不含任何外部计划或结果。 新增事件完成摘要与无评分阶段诊断契约，不含数据。"
     },
     "openapi/finance.option-flow-stream-examples.json": {
       "sha256": "ccaa760e1b7f854a9a612df0053d4660f73592839bb5100241a84b3d77399450",
@@ -74,10 +74,10 @@
       "source": "运行 cargo test --locked --offline --test api market_demand_，由随机回环端口的 F15 替身按测试请求生成接收或关闭状态。自选列表及测试凭据在临时目录或临时数据库生成。 替身也用合法的合成状态正文模拟 302 和 201。 使用同一组固定标的验证无效标的隔离、超时后同步、恢复空列表和关闭的采集器。"
     },
     "src/finance.rs": {
-      "sha256": "855fb0b0d3af10262e211f324b0936672dcb84de92ea1a3e644ad92c50e5f657",
+      "sha256": "bf72edf3c72be4ec54b8a5faa9d70e24b6fab39a7e22794f369c0aa849c790e1",
       "generator": "tests/api/subscription_demand_fixture.rs",
       "seed": "固定的合成错误包络和 HTTP 状态",
-      "source": "运行 cargo test --locked --offline --lib subscription_demand_errors。共享 F15 替身生成固定错误正文，测试验证状态映射和错误字段脱敏。运行 cargo test --locked --offline --lib finance::tests::w17_，源码用固定的 503 和进程内 I/O 错误验证路由组隔离。运行 cargo test --locked --offline --lib optional_market_source，使用暂停的时钟和固定错误正文检查两种配置的请求次数及熔断恢复。账户查询使用独立熔断器和脱敏错误映射，离线验证见 cargo test --locked --lib accounts::。"
+      "source": "运行 cargo test --locked --offline --lib subscription_demand_errors。共享 F15 替身生成固定错误正文，测试验证状态映射和错误字段脱敏。运行 cargo test --locked --offline --lib finance::tests::w17_，源码用固定的 503 和进程内 I/O 错误验证路由组隔离。运行 cargo test --locked --offline --lib optional_market_source，使用暂停的时钟和固定错误正文检查两种配置的请求次数及熔断恢复。账户查询与虚拟子账户受控调用使用独立熔断器和脱敏错误映射，离线验证见 cargo test --locked --lib accounts:: 与 subaccounts::。"
     },
     "src/notifications/business/tests.rs": {
       "sha256": "ed21b5a51e4a3278b1bef7b97ff63ca1cdefecf3ed4cd89d7bc2ed1a6d023152",

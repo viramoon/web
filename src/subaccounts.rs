@@ -1,0 +1,3176 @@
+//! Administrator-only multi-account and virtual sub-account capital allocation,
+//! parent-child two-tier risk binding, 5-bucket attribution, Paper + Live
+//! reconciliation, explicit confirmation-gated execution mode control, safe
+//! strategy-switch handoff, and 3-tier `stop_new_orders` fences.
+//!
+//! Every monetary amount, allocation ratio, share quantity, price, fee, PnL,
+//! and risk bound uses exact decimal text (`PortfolioDecimal` / `MoneyText`) or
+//! exact integers — zero `f32`/`f64`. All write intents and outcomes are
+//! recorded in the append-only `app.subaccount_execution_audit` PostgreSQL
+//! table using runtime `sqlx::query` calls.
+
+use crate::{
+    AppState, ErrorBody,
+    accounts::{alias, decimal, name},
+    api_error,
+    database::is_timeout,
+    finance::Fault,
+    portfolio::PortfolioDecimal,
+};
+use axum::{
+    Json, Router,
+    body::Bytes,
+    extract::{
+        Path, Query, RawQuery, State,
+        rejection::{BytesRejection, PathRejection, QueryRejection},
+    },
+    http::{HeaderMap, StatusCode, header},
+    response::{IntoResponse, Response},
+    routing::{get, post},
+};
+use chrono::Utc;
+use finance_client::{apis::accounts_subaccounts_api as sub_api, models};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, HashMap};
+use utoipa::{IntoParams, OpenApi, ToSchema};
+use uuid::Uuid;
+
+pub(crate) const OVERVIEW: &str = "/api/v1/accounts/subaccounts";
+pub(crate) const DETAIL: &str = "/api/v1/accounts/subaccounts/{account_id}";
+pub(crate) const ALLOCATIONS: &str = "/api/v1/accounts/subaccounts/{account_id}/allocations";
+pub(crate) const BINDINGS: &str = "/api/v1/accounts/subaccounts/{account_id}/bindings";
+pub(crate) const EXECUTION_MODE: &str = "/api/v1/execution/subaccounts/{account_id}/mode";
+pub(crate) const STRATEGY_SWITCH: &str =
+    "/api/v1/execution/subaccounts/{account_id}/strategy-switch";
+pub(crate) const STOP_NEW_ORDERS: &str = "/api/v1/execution/stop-new-orders";
+
+pub(crate) const WRITE_TIMEOUT_HINT: &str = "Sub-account write outcome unknown; read /api/v1/accounts/subaccounts/{account_id} (or /api/v1/accounts/subaccounts) to verify current state before retrying with the same Idempotency-Key";
+
+const MAX_CONTROL_BODY: usize = 65_536;
+const MAX_SUBACCOUNTS_PER_REQUEST: usize = 64;
+const MAX_LIVE_TTL_NS: i64 = 8 * 3600 * 1_000_000_000;
+
+pub(crate) fn is_read_route(path: &str) -> bool {
+    matches!(path, OVERVIEW | DETAIL)
+}
+
+pub(crate) fn is_write_route(path: &str) -> bool {
+    matches!(
+        path,
+        ALLOCATIONS | BINDINGS | EXECUTION_MODE | STRATEGY_SWITCH | STOP_NEW_ORDERS
+    )
+}
+
+pub(crate) fn is_private(path: &str) -> bool {
+    is_read_route(path) || is_write_route(path)
+}
+
+pub(crate) fn account_routes() -> Router<AppState> {
+    Router::new()
+        .route(OVERVIEW, get(overview))
+        .route(DETAIL, get(detail))
+        .route(ALLOCATIONS, post(allocate))
+        .route(BINDINGS, post(bind))
+}
+
+pub(crate) fn execution_routes() -> Router<AppState> {
+    Router::new()
+        .route(EXECUTION_MODE, post(set_execution_mode))
+        .route(STRATEGY_SWITCH, post(strategy_switch))
+        .route(STOP_NEW_ORDERS, post(stop_new_orders))
+}
+
+// --- Exact Decimal & Identifier Helpers (Zero Float) ---
+
+fn canonical_decimal(raw: &str) -> Option<String> {
+    if !decimal(raw) {
+        return None;
+    }
+    let (neg, body) = match raw.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, raw),
+    };
+    let (int_part, frac_part) = body.split_once('.').unwrap_or((body, ""));
+    let trimmed_frac = frac_part.trim_end_matches('0');
+    if int_part == "0" && trimmed_frac.is_empty() {
+        return Some("0".to_owned());
+    }
+    let sign = if neg { "-" } else { "" };
+    if trimmed_frac.is_empty() {
+        Some(format!("{sign}{int_part}"))
+    } else {
+        Some(format!("{sign}{int_part}.{trimmed_frac}"))
+    }
+}
+
+fn same_decimal(a: &str, b: &str) -> bool {
+    match (canonical_decimal(a), canonical_decimal(b)) {
+        (Some(ca), Some(cb)) => ca == cb,
+        _ => false,
+    }
+}
+
+fn is_non_negative_decimal(raw: &str) -> bool {
+    canonical_decimal(raw).is_some_and(|c| !c.starts_with('-'))
+}
+
+fn is_positive_decimal(raw: &str) -> bool {
+    canonical_decimal(raw).is_some_and(|c| c != "0" && !c.starts_with('-'))
+}
+
+fn valid_hex64(s: &str) -> bool {
+    s.len() == 64
+        && s.bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+fn valid_ref_token(s: &str) -> bool {
+    (1..=79).contains(&s.len())
+        && s.as_bytes()[0].is_ascii_alphanumeric()
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"_./:@-".contains(&b))
+        && name(s)
+}
+
+fn valid_profile_id(s: &str) -> bool {
+    (1..=64).contains(&s.len())
+        && s.as_bytes()[0].is_ascii_lowercase()
+        && s.bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"_.-".contains(&b))
+        && valid_ref_token(s)
+}
+
+fn valid_strategy_id(s: &str) -> bool {
+    (1..=79).contains(&s.len())
+        && s.as_bytes()[0].is_ascii_lowercase()
+        && s.bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"_.-".contains(&b))
+        && valid_ref_token(s)
+}
+
+fn valid_strategy_version(s: &str) -> bool {
+    (1..=32).contains(&s.len())
+        && s.as_bytes()[0].is_ascii_alphanumeric()
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b))
+        && valid_ref_token(s)
+}
+
+fn valid_grant_ref(s: &str) -> bool {
+    if !valid_ref_token(s) {
+        return false;
+    }
+    let lower = s.to_ascii_lowercase();
+    ![
+        "password",
+        "passwd",
+        "secret",
+        "private_key",
+        "bearer",
+        "cookie",
+        "ib_password",
+    ]
+    .iter()
+    .any(|forbidden| lower.contains(forbidden))
+}
+
+fn valid_currency(s: &str) -> bool {
+    (2..=15).contains(&s.len())
+        && s.as_bytes()[0].is_ascii_uppercase()
+        && s.bytes()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+}
+
+fn valid_symbol(s: &str) -> bool {
+    (1..=48).contains(&s.len())
+        && s.as_bytes()[0].is_ascii_alphanumeric()
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"_./:- ".contains(&b))
+        && name(s)
+}
+
+fn valid_slug_reason(s: &str) -> bool {
+    (1..=120).contains(&s.len())
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"_./:@,- ".contains(&b))
+        && name(s.trim())
+}
+
+fn opt_double_str(v: &Option<Option<String>>) -> Option<&str> {
+    v.as_ref().and_then(|inner| inner.as_deref())
+}
+
+fn opt_double_decimal_ok(v: &Option<Option<String>>) -> bool {
+    opt_double_str(v).is_none_or(decimal)
+}
+
+// --- Deep Upstream Response Validation ---
+
+fn validate_stop_fence(f: &models::StopFenceView) -> bool {
+    let scope_ok = match f.scope.as_str() {
+        "global" => f.account_id.is_empty() && f.sub_account_id.is_empty(),
+        "entity" => alias(&f.account_id) && f.sub_account_id.is_empty(),
+        "sub_account" => alias(&f.account_id) && alias(&f.sub_account_id),
+        _ => false,
+    };
+    scope_ok && valid_ref_token(&f.operator) && valid_ref_token(&f.reason) && f.triggered_at_ns >= 0
+}
+
+fn validate_bound_risk_profile(p: &models::BoundRiskProfileView) -> bool {
+    valid_profile_id(&p.risk_profile_id)
+        && p.version >= 1
+        && valid_hex64(&p.digest)
+        && is_positive_decimal(&p.max_order_notional)
+        && is_positive_decimal(&p.max_gross_exposure)
+        && is_non_negative_decimal(&p.max_daily_buy_notional)
+        && is_non_negative_decimal(&p.max_daily_loss)
+        && is_positive_decimal(&p.max_drawdown_bps)
+        && p.max_quote_age_ns > 0
+        && p.max_signal_age_ns > 0
+        && opt_double_str(&p.max_symbol_notional).is_none_or(is_positive_decimal)
+        && opt_double_str(&p.max_symbol_weight).is_none_or(is_positive_decimal)
+}
+
+fn validate_risk_utilization(u: &models::RiskUtilizationView) -> bool {
+    is_non_negative_decimal(&u.daily_buy_notional_used)
+        && is_non_negative_decimal(&u.gross_exposure)
+        && opt_double_decimal_ok(&u.max_daily_buy_notional)
+        && opt_double_decimal_ok(&u.max_gross_exposure)
+        && opt_double_decimal_ok(&u.current_drawdown_bps)
+        && opt_double_decimal_ok(&u.max_drawdown_bps)
+}
+
+fn validate_holding(h: &models::SubAccountHoldingView) -> bool {
+    valid_symbol(&h.symbol)
+        && valid_ref_token(&h.asset)
+        && valid_currency(&h.currency)
+        && decimal(&h.quantity)
+        && decimal(&h.cost_basis)
+        && opt_double_decimal_ok(&h.mark_price)
+        && opt_double_decimal_ok(&h.market_value)
+        && opt_double_decimal_ok(&h.unrealized_pnl)
+}
+
+fn validate_virtual_subaccount(sub: &models::VirtualSubAccountView) -> bool {
+    alias(&sub.sub_account_id)
+        && is_non_negative_decimal(&sub.allocated_capital)
+        && decimal(&sub.available_cash)
+        && is_non_negative_decimal(&sub.reserved_cash)
+        && decimal(&sub.cost_basis)
+        && opt_double_decimal_ok(&sub.equity)
+        && is_non_negative_decimal(&sub.equity_peak)
+        && decimal(&sub.realized_pnl)
+        && opt_double_decimal_ok(&sub.unrealized_pnl)
+        && is_non_negative_decimal(&sub.fees_paid)
+        && matches!(
+            sub.execution_mode.as_str(),
+            "disabled" | "signal_only" | "execution_enabled" | "pausing_old_binding"
+        )
+        && matches!(
+            sub.switch_state.as_str(),
+            "steady" | "pausing_old_binding" | "awaiting_handoff"
+        )
+        && sub.binding_revision >= 1
+        && opt_double_str(&sub.strategy_version_ref).is_none_or(valid_ref_token)
+        && opt_double_str(&sub.strategy_digest).is_none_or(valid_hex64)
+        && opt_double_str(&sub.pending_strategy_ref).is_none_or(valid_ref_token)
+        && opt_double_str(&sub.legacy_strategy_ref).is_none_or(valid_ref_token)
+        && sub
+            .legacy_positions
+            .iter()
+            .all(|(sym, qty)| valid_symbol(sym) && decimal(qty))
+        && sub
+            .risk_profile
+            .as_ref()
+            .and_then(|inner| inner.as_deref())
+            .is_none_or(validate_bound_risk_profile)
+        && validate_risk_utilization(&sub.risk_utilization)
+        && sub
+            .latest_signal
+            .as_ref()
+            .and_then(|inner| inner.as_deref())
+            .is_none_or(|sig| {
+                valid_ref_token(&sig.cycle_id)
+                    && valid_symbol(&sig.symbol)
+                    && opt_double_decimal_ok(&sig.reference_price)
+            })
+        && sub.block_reasons.iter().all(|r| valid_slug_reason(r))
+        && sub.positions.iter().all(validate_holding)
+}
+
+fn validate_reconciliation(rec: &models::EntityReconciliationView) -> bool {
+    opt_double_str(&rec.reason).is_none_or(valid_slug_reason)
+        && rec.quarantined_symbols.iter().all(|s| valid_symbol(s))
+        && decimal(&rec.external_unassigned_cash)
+        && decimal(&rec.external_unassigned_cost_basis)
+        && rec
+            .external_unassigned_positions
+            .iter()
+            .all(|(sym, qty)| valid_symbol(sym) && decimal(qty))
+}
+
+fn validate_entity_view(entity: &models::EntityAccountView) -> bool {
+    alias(&entity.account_id)
+        && matches!(entity.environment.as_str(), "simulate" | "paper" | "live")
+        && valid_currency(&entity.currency)
+        && valid_ref_token(&entity.portfolio_mode)
+        && valid_ref_token(&entity.connection.venue)
+        && valid_ref_token(&entity.connection.state)
+        && opt_double_str(&entity.connection.preflight_digest).is_none_or(valid_hex64)
+        && is_non_negative_decimal(&entity.verified_capital)
+        && is_non_negative_decimal(&entity.allocated_capital)
+        && decimal(&entity.unallocated_cash)
+        && decimal(&entity.entity_cash)
+        && is_non_negative_decimal(&entity.reserved_cash)
+        && decimal(&entity.cost_basis)
+        && opt_double_decimal_ok(&entity.equity)
+        && is_non_negative_decimal(&entity.equity_peak)
+        && decimal(&entity.realized_pnl)
+        && opt_double_decimal_ok(&entity.unrealized_pnl)
+        && is_non_negative_decimal(&entity.fees_paid)
+        && matches!(
+            entity.execution_mode.as_str(),
+            "disabled" | "signal_only" | "execution_enabled"
+        )
+        && entity.block_reasons.iter().all(|r| valid_slug_reason(r))
+        && entity
+            .risk_profile
+            .as_ref()
+            .and_then(|inner| inner.as_deref())
+            .is_none_or(validate_bound_risk_profile)
+        && validate_risk_utilization(&entity.risk_utilization)
+        && validate_reconciliation(&entity.reconciliation)
+        && entity.active_fences.iter().all(validate_stop_fence)
+        && entity.sub_accounts.iter().all(validate_virtual_subaccount)
+}
+
+fn validate_open_reservation(r: &models::OpenReservationView) -> bool {
+    valid_ref_token(&r.tracking_id)
+        && alias(&r.account_id)
+        && alias(&r.sub_account_id)
+        && valid_symbol(&r.symbol)
+        && matches!(r.side.as_str(), "buy" | "sell")
+        && r.quantity >= 0
+        && r.filled_quantity >= 0
+        && decimal(&r.limit_price)
+        && is_non_negative_decimal(&r.reserved_cash)
+        && valid_ref_token(&r.status)
+}
+
+fn validate_coordinated_order(o: &models::CoordinatedOrderView) -> bool {
+    valid_ref_token(&o.parent_tracking_id)
+        && valid_ref_token(&o.cycle_id)
+        && valid_symbol(&o.symbol)
+        && matches!(o.side.as_str(), "buy" | "sell")
+        && o.total_quantity >= 0
+        && o.filled_quantity >= 0
+        && decimal(&o.limit_price)
+        && valid_ref_token(&o.status)
+        && opt_double_str(&o.broker_order_id).is_none_or(valid_ref_token)
+        && is_non_negative_decimal(&o.total_broker_fee)
+        && o.children.iter().all(|c| {
+            alias(&c.sub_account_id)
+                && valid_ref_token(&c.child_tracking_id)
+                && c.requested_quantity >= 0
+                && c.filled_quantity >= 0
+                && is_non_negative_decimal(&c.apportioned_fee)
+                && opt_double_str(&c.strategy_version_ref).is_none_or(valid_ref_token)
+        })
+}
+
+fn validate_apportioned_fill(f: &models::ApportionedFillView) -> bool {
+    valid_ref_token(&f.broker_fill_id)
+        && opt_double_str(&f.parent_tracking_id).is_none_or(valid_ref_token)
+        && valid_symbol(&f.symbol)
+        && matches!(f.side.as_str(), "buy" | "sell")
+        && f.filled_quantity >= 0
+        && decimal(&f.fill_price)
+        && opt_double_decimal_ok(&f.broker_fee)
+        && valid_ref_token(&f.fee_status)
+        && opt_double_decimal_ok(&f.fee_quantum)
+        && valid_ref_token(&f.attribution_source)
+        && f.allocations.iter().all(|a| {
+            alias(&a.sub_account_id)
+                && valid_ref_token(&a.child_tracking_id)
+                && a.filled_shares >= 0
+                && is_non_negative_decimal(&a.apportioned_fee)
+        })
+}
+
+fn validate_attribution_bucket(
+    b: &models::AttributionBucketView,
+    expected_name: &str,
+    must_be_hypothetical: bool,
+) -> bool {
+    if b.venue_bucket != expected_name {
+        return false;
+    }
+    if !matches!(
+        b.completeness_status.as_str(),
+        "complete" | "unknown" | "hypothetical" | "empty"
+    ) {
+        return false;
+    }
+    if must_be_hypothetical
+        && (b.counts_toward_realized_pnl || opt_double_str(&b.net_realized_pnl).is_some())
+    {
+        // Unfilled / hypothetical signals MUST NEVER be counted as realized return.
+        return false;
+    }
+    if b.completeness_status == "unknown"
+        && (opt_double_str(&b.net_realized_pnl).is_some() || b.unknown_reasons.is_empty())
+    {
+        return false;
+    }
+    b.unknown_reasons.iter().all(|r| valid_slug_reason(r))
+        && opt_double_decimal_ok(&b.known_fees)
+        && opt_double_decimal_ok(&b.net_realized_pnl)
+        && opt_double_decimal_ok(&b.unrealized_pnl)
+}
+
+fn validate_overview(
+    overview: &models::SubAccountOverview,
+    account_filter: Option<&str>,
+    env_filter: Option<&str>,
+) -> bool {
+    if !matches!(overview.state.as_str(), "disconnected" | "available") {
+        return false;
+    }
+    if overview
+        .global_fence
+        .as_ref()
+        .and_then(|inner| inner.as_deref())
+        .is_some_and(|f| !validate_stop_fence(f))
+    {
+        return false;
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    overview.entities.len() <= 32
+        && overview.entities.iter().all(|e| {
+            seen.insert(&e.account_id)
+                && account_filter.is_none_or(|a| e.account_id == a)
+                && env_filter.is_none_or(|env| e.environment == env)
+                && validate_entity_view(e)
+        })
+}
+
+fn validate_entity_detail(detail: &models::EntityAccountDetail, expected_account_id: &str) -> bool {
+    detail.entity.account_id == expected_account_id
+        && validate_entity_view(&detail.entity)
+        && detail.open_orders.iter().all(validate_coordinated_order)
+        && detail
+            .active_reservations
+            .iter()
+            .all(validate_open_reservation)
+        && detail.recent_fills.iter().all(validate_apportioned_fill)
+        && detail.risk_block_history.iter().all(|h| {
+            valid_ref_token(&h.source)
+                && opt_double_str(&h.tracking_id).is_none_or(valid_ref_token)
+                && (h.sub_account_id.is_empty() || alias(&h.sub_account_id))
+                && valid_symbol(&h.symbol)
+                && matches!(h.side.as_str(), "buy" | "sell")
+                && h.quantity >= 0
+                && valid_ref_token(&h.decision)
+                && valid_slug_reason(&h.reason)
+        })
+        && validate_attribution_bucket(
+            &detail.attribution.signal_hypothetical,
+            "signal_hypothetical",
+            true,
+        )
+        && validate_attribution_bucket(&detail.attribution.backtest, "backtest", false)
+        && validate_attribution_bucket(&detail.attribution.simulation, "simulation", false)
+        && validate_attribution_bucket(&detail.attribution.paper, "paper", false)
+        && validate_attribution_bucket(&detail.attribution.live, "live", false)
+}
+
+fn validate_binding_response(
+    resp: &models::SubAccountBindingResponse,
+    expected_account_id: &str,
+) -> bool {
+    resp.account_id == expected_account_id
+        && matches!(resp.target.as_str(), "entity" | "sub_account")
+        && opt_double_str(&resp.sub_account_id).is_none_or(alias)
+        && opt_double_str(&resp.risk_profile_digest).is_none_or(valid_hex64)
+        && opt_double_str(&resp.strategy_version_ref).is_none_or(valid_ref_token)
+        && resp
+            .dominance_violations
+            .iter()
+            .all(|v| valid_slug_reason(v))
+        && resp.state_breaches.iter().all(|v| valid_slug_reason(v))
+}
+
+fn validate_switch_view(
+    view: &models::StrategySwitchView,
+    expected_account_id: &str,
+    expected_sub_account_id: &str,
+) -> bool {
+    view.account_id == expected_account_id
+        && view.sub_account_id == expected_sub_account_id
+        && matches!(
+            view.switch_state.as_str(),
+            "steady" | "pausing_old_binding" | "awaiting_handoff"
+        )
+        && matches!(
+            view.execution_mode.as_str(),
+            "disabled" | "signal_only" | "execution_enabled" | "pausing_old_binding"
+        )
+        && view.binding_revision >= 1
+        && opt_double_str(&view.active_strategy_ref).is_none_or(valid_ref_token)
+        && opt_double_str(&view.pending_strategy_ref).is_none_or(valid_ref_token)
+        && opt_double_str(&view.pending_strategy_digest).is_none_or(valid_hex64)
+        && opt_double_str(&view.legacy_strategy_ref).is_none_or(valid_ref_token)
+        && view
+            .legacy_positions
+            .iter()
+            .all(|(s, q)| valid_symbol(s) && decimal(q))
+        && view
+            .residual_positions
+            .iter()
+            .all(|(s, q)| valid_symbol(s) && decimal(q))
+        && view.in_flight_orders.iter().all(validate_open_reservation)
+        && is_non_negative_decimal(&view.daily_buy_notional_used)
+        && is_non_negative_decimal(&view.day_start_equity)
+        && is_non_negative_decimal(&view.equity_peak)
+        && view.handoff_options.iter().all(|o| valid_ref_token(o))
+}
+
+fn validate_stop_fence_response(resp: &models::StopNewOrdersResponse) -> bool {
+    validate_stop_fence(&resp.fence)
+        && resp
+            .in_flight_open_orders
+            .iter()
+            .all(validate_open_reservation)
+        && resp.remaining_positions.iter().all(|(bucket_key, map)| {
+            bucket_key
+                .split_once('/')
+                .is_some_and(|(a, s)| alias(a) && alias(s))
+                && map
+                    .iter()
+                    .all(|(sym, qty)| valid_symbol(sym) && decimal(qty))
+        })
+}
+
+// --- Gateway Request DTOs (Exact PortfolioDecimal, Zero Float) ---
+
+#[derive(Default, Deserialize, IntoParams)]
+#[serde(deny_unknown_fields)]
+#[into_params(parameter_in = Query)]
+pub(crate) struct SubAccountOverviewQuery {
+    /// Optional neutral entity account alias (never a raw brokerage account number).
+    pub(crate) account: Option<String>,
+    /// Optional environment filter: simulate, paper, or live.
+    pub(crate) environment: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct GatewayAllocationRequest {
+    /// Allocation mode: "fixed" or "ratios".
+    pub mode: String,
+    /// Virtual sub-account alias to exact decimal amount or ratio mapping.
+    pub allocations: BTreeMap<String, PortfolioDecimal>,
+    /// Optional rounding quantum for ratio mode (exact positive decimal string).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quantum: Option<PortfolioDecimal>,
+    /// Whether to merge into existing sub-account allocations instead of zeroing omitted ones.
+    #[serde(default)]
+    pub merge: bool,
+    /// Optional operator identifier recorded in the append-only audit log.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operator: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct GatewayRiskProfileSpec {
+    pub risk_profile_id: String,
+    pub version: u32,
+    pub max_order_notional: PortfolioDecimal,
+    pub max_gross_exposure: PortfolioDecimal,
+    pub max_daily_buy_notional: PortfolioDecimal,
+    pub max_daily_orders: u32,
+    pub max_daily_loss: PortfolioDecimal,
+    pub max_drawdown_bps: PortfolioDecimal,
+    pub max_quote_age_ns: i64,
+    pub max_signal_age_ns: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_symbol_notional: Option<PortfolioDecimal>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_symbol_weight: Option<PortfolioDecimal>,
+    #[serde(default)]
+    pub emergency_disabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub digest: Option<String>,
+}
+
+impl GatewayRiskProfileSpec {
+    fn to_finance_model(&self) -> models::RiskProfileSpec {
+        models::RiskProfileSpec {
+            risk_profile_id: self.risk_profile_id.clone(),
+            version: self.version,
+            max_order_notional: self.max_order_notional.0.clone(),
+            max_gross_exposure: self.max_gross_exposure.0.clone(),
+            max_daily_buy_notional: self.max_daily_buy_notional.0.clone(),
+            max_daily_orders: self.max_daily_orders,
+            max_daily_loss: self.max_daily_loss.0.clone(),
+            max_drawdown_bps: self.max_drawdown_bps.0.clone(),
+            max_quote_age_ns: self.max_quote_age_ns,
+            max_signal_age_ns: self.max_signal_age_ns,
+            max_symbol_notional: self.max_symbol_notional.as_ref().map(|d| Some(d.0.clone())),
+            max_symbol_weight: self.max_symbol_weight.as_ref().map(|d| Some(d.0.clone())),
+            emergency_disabled: Some(self.emergency_disabled),
+            digest: self.digest.as_ref().map(|d| Some(d.clone())),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct GatewayStrategyBindingSpec {
+    pub strategy_id: String,
+    pub strategy_version: String,
+    pub strategy_digest: String,
+}
+
+impl GatewayStrategyBindingSpec {
+    fn to_finance_model(&self) -> models::StrategyBindingSpec {
+        models::StrategyBindingSpec {
+            strategy_id: self.strategy_id.clone(),
+            strategy_version: self.strategy_version.clone(),
+            strategy_digest: self.strategy_digest.clone(),
+        }
+    }
+
+    fn version_ref(&self) -> String {
+        format!("{}@v{}", self.strategy_id, self.strategy_version)
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct GatewayBindingRequest {
+    /// Binding target: "entity" or "sub_account".
+    pub target: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sub_account_id: Option<String>,
+    #[serde(default)]
+    pub dry_run: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub risk_profile: Option<GatewayRiskProfileSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub strategy: Option<GatewayStrategyBindingSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operator: Option<String>,
+}
+
+/// Explicit precheck confirmation required before arming `execution_enabled`.
+/// Web never accepts or stores raw IBKR credentials and never auto-enables Live.
+#[derive(Clone, Debug, Deserialize, Serialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ExecutionModeConfirmation {
+    /// Confirmed account environment: "simulate", "paper", or "live".
+    pub environment: String,
+    /// Confirmed neutral / masked entity account alias.
+    pub masked_account_id: String,
+    /// Confirmed sub-account alias when arming a virtual sub-account; omit for entity arming.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sub_account_id: Option<String>,
+    /// Confirmed bound strategy version reference (required when arming a sub-account).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub strategy_version_ref: Option<String>,
+    /// Confirmed verified capital (entity) or allocated capital (sub-account) as exact decimal text.
+    pub capital: PortfolioDecimal,
+    /// Confirmed SHA-256 digest of the active risk profile on the target.
+    pub risk_limits_digest: String,
+    /// Confirmed max_order_notional limit from the bound risk profile.
+    pub max_order_notional: PortfolioDecimal,
+    /// Confirmed max_gross_exposure limit from the bound risk profile.
+    pub max_gross_exposure: PortfolioDecimal,
+    /// Confirmed max_daily_loss limit from the bound risk profile.
+    pub max_daily_loss: PortfolioDecimal,
+    /// Confirmed max_drawdown_bps limit from the bound risk profile.
+    pub max_drawdown_bps: PortfolioDecimal,
+    /// Pre-authorized temporary Live grant reference identifier (required for "live"; never a password).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub live_grant_ref: Option<String>,
+    /// Confirmed UTC nanosecond expiry of the temporary Live grant (required for "live").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_ns: Option<i64>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct GatewayLiveGrantSpec {
+    pub operator: String,
+    pub issued_ns: i64,
+    pub ttl_ns: i64,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct GatewaySetExecutionModeRequest {
+    /// Optional sub_account_id; omit to switch entity-level execution mode.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sub_account_id: Option<String>,
+    /// Target mode: "disabled", "signal_only", or "execution_enabled".
+    pub mode: String,
+    /// Explicit confirmation summary matching current precheck state; mandatory for "execution_enabled".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confirmation: Option<ExecutionModeConfirmation>,
+    /// Pre-authorized short-lived Live grant metadata when arming a "live" entity.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub live_grant: Option<GatewayLiveGrantSpec>,
+    /// Optional operator identifier recorded in the append-only audit log.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operator: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct GatewayStrategySwitchRequest {
+    pub sub_account_id: String,
+    /// FSM action: "begin", "complete", or "abort".
+    pub action: String,
+    pub operator: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub new_strategy: Option<GatewayStrategyBindingSpec>,
+    /// Required for "complete": "retain_legacy" or "transfer_to_new_binding".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handoff_mode: Option<String>,
+}
+
+fn default_trigger() -> String {
+    "trigger".to_owned()
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct GatewayStopNewOrdersRequest {
+    /// Fence tier: "sub_account", "entity", or "global".
+    pub scope: String,
+    /// Fence action: "trigger" (default) or "clear".
+    #[serde(default = "default_trigger")]
+    pub action: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sub_account_id: Option<String>,
+    pub operator: String,
+    pub reason: String,
+    #[serde(default)]
+    pub allow_close_only: bool,
+}
+
+// --- Common Request Parsing & Header Extraction ---
+
+struct SubError(StatusCode, &'static str, &'static str);
+
+impl IntoResponse for SubError {
+    fn into_response(self) -> Response {
+        api_error(self.0, self.1, self.2)
+    }
+}
+
+fn parse_strict_json<T: DeserializeOwned>(
+    body: Result<Bytes, BytesRejection>,
+) -> Result<T, SubError> {
+    let bytes = body.map_err(|err| {
+        if err.status() == StatusCode::PAYLOAD_TOO_LARGE {
+            SubError(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "body_too_large",
+                "Request body is too large",
+            )
+        } else {
+            SubError(
+                StatusCode::BAD_REQUEST,
+                "invalid_subaccount_request",
+                "Malformed request body",
+            )
+        }
+    })?;
+    if bytes.len() > MAX_CONTROL_BODY {
+        return Err(SubError(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "body_too_large",
+            "Request body exceeds 64 KiB control payload limit",
+        ));
+    }
+    let trimmed = bytes.trim_ascii_start();
+    if !trimmed.starts_with(b"{") {
+        return Err(SubError(
+            StatusCode::BAD_REQUEST,
+            "invalid_subaccount_request",
+            "JSON object payload is required",
+        ));
+    }
+    serde_json::from_slice(trimmed).map_err(|_| {
+        SubError(
+            StatusCode::BAD_REQUEST,
+            "invalid_subaccount_request",
+            "Invalid JSON payload or exact decimal text expected",
+        )
+    })
+}
+
+fn extract_request_id(headers: &HeaderMap) -> Uuid {
+    headers
+        .get("x-request-id")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| Uuid::parse_str(s).ok())
+        .unwrap_or_else(Uuid::new_v4)
+}
+
+fn extract_auth_via(headers: &HeaderMap) -> &'static str {
+    if headers.contains_key(header::AUTHORIZATION) {
+        "bearer"
+    } else {
+        "session"
+    }
+}
+
+fn extract_idempotency_key(
+    headers: &HeaderMap,
+    required: bool,
+) -> Result<Option<String>, SubError> {
+    let mut values = headers.get_all("Idempotency-Key").iter();
+    let Some(first) = values.next() else {
+        return if required {
+            Err(SubError(
+                StatusCode::BAD_REQUEST,
+                "missing_idempotency_key",
+                "One Idempotency-Key header (1..128 visible ASCII characters) is required",
+            ))
+        } else {
+            Ok(None)
+        };
+    };
+    if values.next().is_some() {
+        return Err(SubError(
+            StatusCode::BAD_REQUEST,
+            "invalid_idempotency_key",
+            "At most one Idempotency-Key header may be supplied",
+        ));
+    };
+    let Ok(raw) = first.to_str() else {
+        return Err(SubError(
+            StatusCode::BAD_REQUEST,
+            "invalid_idempotency_key",
+            "Idempotency-Key must contain visible ASCII characters",
+        ));
+    };
+    if !(1..=128).contains(&raw.len()) || !raw.bytes().all(|b| b.is_ascii_graphic()) {
+        return Err(SubError(
+            StatusCode::BAD_REQUEST,
+            "invalid_idempotency_key",
+            "Idempotency-Key must be 1..128 visible ASCII characters",
+        ));
+    }
+    Ok(Some(raw.to_owned()))
+}
+
+fn ensure_no_query(RawQuery(raw): RawQuery) -> Result<(), SubError> {
+    if raw.is_some() {
+        return Err(SubError(
+            StatusCode::BAD_REQUEST,
+            "invalid_subaccount_request",
+            "Query parameters are not accepted on this endpoint",
+        ));
+    }
+    Ok(())
+}
+
+fn ensure_accounts_enabled(state: &AppState) -> Result<(), SubError> {
+    if !state.config.accounts_enabled {
+        return Err(SubError(
+            StatusCode::FORBIDDEN,
+            "subaccounts_disabled",
+            "Private accounts API is disabled",
+        ));
+    }
+    Ok(())
+}
+
+fn read_before_retry_hint_for(target_account_id: &str) -> String {
+    if target_account_id.is_empty() {
+        "Write outcome unknown; read GET /api/v1/accounts/subaccounts to inspect active fences and open orders before retrying with the same Idempotency-Key".to_owned()
+    } else {
+        format!(
+            "Write outcome unknown; read GET /api/v1/accounts/subaccounts/{target_account_id} to inspect current revision, bindings, and orders before retrying with the same Idempotency-Key"
+        )
+    }
+}
+
+// --- Append-Only PostgreSQL Audit & Idempotency Persistence (Runtime SQLx) ---
+
+struct AuditContext {
+    idempotency_key: String,
+    request_id: Uuid,
+    operator: String,
+    auth_via: &'static str,
+    target_account_id: String,
+    target_sub_account_id: String,
+    action_kind: &'static str,
+    request_sha256: String,
+    binding_version: Option<String>,
+    risk_profile_version: Option<String>,
+    fence_version: Option<String>,
+    confirmation_metadata: Value,
+}
+
+enum IntentDecision {
+    ProceedFresh,
+    Replayed(Value),
+    NeedsReadBeforeRetry,
+}
+
+fn db_unavailable_response(err: sqlx::Error) -> Response {
+    let _ = err
+        .as_database_error()
+        .is_some_and(|db| is_timeout(db.code().as_deref().unwrap_or_default()));
+    api_error(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "database_unavailable",
+        "Audit database is unavailable",
+    )
+}
+
+async fn append_audit_row(
+    state: &AppState,
+    ctx: &AuditContext,
+    phase: &str,
+    http_status: Option<i32>,
+    outcome_code: &str,
+    response_snapshot: Option<&Value>,
+) -> Result<(), sqlx::Error> {
+    let mut conn = state.db.connection().await?;
+    sqlx::query(
+        "INSERT INTO app.subaccount_execution_audit (
+            idempotency_key, request_id, operator, auth_via,
+            target_account_id, target_sub_account_id, action_kind, phase,
+            request_sha256, binding_version, risk_profile_version, fence_version,
+            confirmation_metadata, http_status, outcome_code, response_snapshot
+         ) VALUES (
+            $1, $2, $3, $4,
+            $5, $6, $7, $8,
+            $9, $10, $11, $12,
+            $13, $14, $15, $16
+         )",
+    )
+    .bind(&ctx.idempotency_key)
+    .bind(ctx.request_id)
+    .bind(&ctx.operator)
+    .bind(ctx.auth_via)
+    .bind(&ctx.target_account_id)
+    .bind(&ctx.target_sub_account_id)
+    .bind(ctx.action_kind)
+    .bind(phase)
+    .bind(&ctx.request_sha256)
+    .bind(&ctx.binding_version)
+    .bind(&ctx.risk_profile_version)
+    .bind(&ctx.fence_version)
+    .bind(&ctx.confirmation_metadata)
+    .bind(http_status)
+    .bind(outcome_code)
+    .bind(response_snapshot)
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
+}
+
+async fn begin_audit_intent(
+    state: &AppState,
+    ctx: &AuditContext,
+) -> Result<IntentDecision, Result<Response, sqlx::Error>> {
+    let mut tx_conn = state.db.transaction_connection().await.map_err(Err)?;
+    let mut tx = tx_conn.begin().await.map_err(Err)?;
+
+    sqlx::query(
+        "SELECT pg_advisory_xact_lock(hashtext('subaccount_execution_audit'), hashtext($1))",
+    )
+    .bind(&ctx.idempotency_key)
+    .execute(&mut *tx)
+    .await
+    .map_err(Err)?;
+
+    type PriorRow = (
+        String,
+        String,
+        String,
+        String,
+        String,
+        Option<i32>,
+        String,
+        Option<Value>,
+    );
+    let rows: Vec<PriorRow> = sqlx::query_as(
+        "SELECT action_kind, target_account_id, target_sub_account_id, request_sha256,
+                phase, http_status, outcome_code, response_snapshot
+           FROM app.subaccount_execution_audit
+          WHERE idempotency_key = $1
+          ORDER BY audit_id ASC",
+    )
+    .bind(&ctx.idempotency_key)
+    .fetch_all(&mut *tx)
+    .await
+    .map_err(Err)?;
+
+    if let Some(first) = rows.first() {
+        if first.0 != ctx.action_kind
+            || first.1 != ctx.target_account_id
+            || first.2 != ctx.target_sub_account_id
+            || first.3 != ctx.request_sha256
+        {
+            sqlx::query(
+                "INSERT INTO app.subaccount_execution_audit (
+                    idempotency_key, request_id, operator, auth_via,
+                    target_account_id, target_sub_account_id, action_kind, phase,
+                    request_sha256, binding_version, risk_profile_version, fence_version,
+                    confirmation_metadata, http_status, outcome_code, response_snapshot
+                 ) VALUES ($1,$2,$3,$4,$5,$6,$7,'rejected',$8,$9,$10,$11,$12,409,'idempotency_key_conflict',NULL)",
+            )
+            .bind(&ctx.idempotency_key)
+            .bind(ctx.request_id)
+            .bind(&ctx.operator)
+            .bind(ctx.auth_via)
+            .bind(&ctx.target_account_id)
+            .bind(&ctx.target_sub_account_id)
+            .bind(ctx.action_kind)
+            .bind(&ctx.request_sha256)
+            .bind(&ctx.binding_version)
+            .bind(&ctx.risk_profile_version)
+            .bind(&ctx.fence_version)
+            .bind(&ctx.confirmation_metadata)
+            .execute(&mut *tx)
+            .await
+            .map_err(Err)?;
+            tx.commit().await.map_err(Err)?;
+            return Err(Ok(api_error(
+                StatusCode::CONFLICT,
+                "idempotency_key_conflict",
+                "Idempotency-Key was already used with a different target, action, or payload",
+            )));
+        }
+
+        let latest = rows.last().expect("non-empty rows");
+        match latest.4.as_str() {
+            "succeeded" | "reconciled" | "replayed" => {
+                if let Some(snapshot) = rows.iter().rev().find_map(|r| r.7.as_ref().cloned()) {
+                    sqlx::query(
+                        "INSERT INTO app.subaccount_execution_audit (
+                            idempotency_key, request_id, operator, auth_via,
+                            target_account_id, target_sub_account_id, action_kind, phase,
+                            request_sha256, binding_version, risk_profile_version, fence_version,
+                            confirmation_metadata, http_status, outcome_code, response_snapshot
+                         ) VALUES ($1,$2,$3,$4,$5,$6,$7,'replayed',$8,$9,$10,$11,$12,200,'idempotent_replay',$13)",
+                    )
+                    .bind(&ctx.idempotency_key)
+                    .bind(ctx.request_id)
+                    .bind(&ctx.operator)
+                    .bind(ctx.auth_via)
+                    .bind(&ctx.target_account_id)
+                    .bind(&ctx.target_sub_account_id)
+                    .bind(ctx.action_kind)
+                    .bind(&ctx.request_sha256)
+                    .bind(&ctx.binding_version)
+                    .bind(&ctx.risk_profile_version)
+                    .bind(&ctx.fence_version)
+                    .bind(&ctx.confirmation_metadata)
+                    .bind(&snapshot)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(Err)?;
+                    tx.commit().await.map_err(Err)?;
+                    return Ok(IntentDecision::Replayed(snapshot));
+                }
+            }
+            "intent" => {
+                tx.commit().await.map_err(Err)?;
+                let hint = read_before_retry_hint_for(&ctx.target_account_id);
+                return Err(Ok(api_error(
+                    StatusCode::CONFLICT,
+                    "write_in_progress_read_first",
+                    &hint,
+                )));
+            }
+            "timeout_unknown" => {
+                tx.commit().await.map_err(Err)?;
+                return Ok(IntentDecision::NeedsReadBeforeRetry);
+            }
+            "rejected" if latest.5 == Some(503) => {
+                tx.commit().await.map_err(Err)?;
+                return Ok(IntentDecision::NeedsReadBeforeRetry);
+            }
+            "rejected" => {
+                let code = latest.6.clone();
+                let status = latest
+                    .5
+                    .and_then(|s| StatusCode::from_u16(s as u16).ok())
+                    .unwrap_or(StatusCode::CONFLICT);
+                tx.commit().await.map_err(Err)?;
+                return Err(Ok(api_error(
+                    status,
+                    &code,
+                    "Previous attempt with this Idempotency-Key was rejected; use a new Idempotency-Key after correcting the request",
+                )));
+            }
+            _ => {}
+        }
+    }
+
+    sqlx::query(
+        "INSERT INTO app.subaccount_execution_audit (
+            idempotency_key, request_id, operator, auth_via,
+            target_account_id, target_sub_account_id, action_kind, phase,
+            request_sha256, binding_version, risk_profile_version, fence_version,
+            confirmation_metadata, http_status, outcome_code, response_snapshot
+         ) VALUES ($1,$2,$3,$4,$5,$6,$7,'intent',$8,$9,$10,$11,$12,NULL,'pending',NULL)",
+    )
+    .bind(&ctx.idempotency_key)
+    .bind(ctx.request_id)
+    .bind(&ctx.operator)
+    .bind(ctx.auth_via)
+    .bind(&ctx.target_account_id)
+    .bind(&ctx.target_sub_account_id)
+    .bind(ctx.action_kind)
+    .bind(&ctx.request_sha256)
+    .bind(&ctx.binding_version)
+    .bind(&ctx.risk_profile_version)
+    .bind(&ctx.fence_version)
+    .bind(&ctx.confirmation_metadata)
+    .execute(&mut *tx)
+    .await
+    .map_err(Err)?;
+    tx.commit().await.map_err(Err)?;
+    Ok(IntentDecision::ProceedFresh)
+}
+
+async fn settle_upstream_result<T: Serialize>(
+    state: &AppState,
+    ctx: &AuditContext,
+    result: Result<T, Fault>,
+    validate: impl FnOnce(&T) -> bool,
+    extract_versions: impl FnOnce(&T, &mut AuditContext),
+) -> Response {
+    let mut settled_ctx = AuditContext {
+        idempotency_key: ctx.idempotency_key.clone(),
+        request_id: ctx.request_id,
+        operator: ctx.operator.clone(),
+        auth_via: ctx.auth_via,
+        target_account_id: ctx.target_account_id.clone(),
+        target_sub_account_id: ctx.target_sub_account_id.clone(),
+        action_kind: ctx.action_kind,
+        request_sha256: ctx.request_sha256.clone(),
+        binding_version: ctx.binding_version.clone(),
+        risk_profile_version: ctx.risk_profile_version.clone(),
+        fence_version: ctx.fence_version.clone(),
+        confirmation_metadata: ctx.confirmation_metadata.clone(),
+    };
+    match result {
+        Ok(payload) => {
+            if !validate(&payload) {
+                let _ = append_audit_row(
+                    state,
+                    &settled_ctx,
+                    "rejected",
+                    Some(502),
+                    "finance_invalid_response",
+                    None,
+                )
+                .await;
+                return Fault::invalid_response().into_response();
+            }
+            extract_versions(&payload, &mut settled_ctx);
+            let Ok(snapshot) = serde_json::to_value(&payload) else {
+                return Fault::invalid_response().into_response();
+            };
+            if let Err(err) = append_audit_row(
+                state,
+                &settled_ctx,
+                "succeeded",
+                Some(200),
+                "applied",
+                Some(&snapshot),
+            )
+            .await
+            {
+                tracing::error!(%err, action = settled_ctx.action_kind, "failed to record settled subaccount audit row");
+            }
+            Json(payload).into_response()
+        }
+        Err(fault) if fault.status == StatusCode::GATEWAY_TIMEOUT => {
+            let _ = append_audit_row(
+                state,
+                &settled_ctx,
+                "timeout_unknown",
+                Some(504),
+                "finance_timeout_read_before_retry",
+                None,
+            )
+            .await;
+            let hint = read_before_retry_hint_for(&settled_ctx.target_account_id);
+            fault.with_timeout_hint(&hint).into_response()
+        }
+        Err(fault) => {
+            let status_code = i32::from(fault.status.as_u16());
+            let code = fault.code().to_owned();
+            let _ = append_audit_row(
+                state,
+                &settled_ctx,
+                "rejected",
+                Some(status_code),
+                &code,
+                None,
+            )
+            .await;
+            fault.into_response()
+        }
+    }
+}
+
+fn sha256_json<T: Serialize>(
+    action: &str,
+    target_account: &str,
+    payload: &T,
+) -> Result<String, SubError> {
+    let bytes = serde_json::to_vec(&json!({
+        "action": action,
+        "account_id": target_account,
+        "payload": payload,
+    }))
+    .map_err(|_| {
+        SubError(
+            StatusCode::BAD_REQUEST,
+            "invalid_subaccount_request",
+            "Unable to canonicalize request payload",
+        )
+    })?;
+    Ok(format!("{:x}", Sha256::digest(&bytes)))
+}
+
+async fn fetch_validated_detail(
+    state: &AppState,
+    account_id: &str,
+) -> Result<models::EntityAccountDetail, Fault> {
+    let detail = state
+        .finance
+        .call_subaccounts(|cfg| {
+            let id = account_id.to_owned();
+            async move { sub_api::subaccount_entity_detail(&cfg, &id).await }
+        })
+        .await?;
+    if !validate_entity_detail(&detail, account_id) {
+        return Err(Fault::invalid_response());
+    }
+    Ok(detail)
+}
+
+// --- Read Handlers ---
+
+async fn overview(
+    State(state): State<AppState>,
+    query: Result<Query<SubAccountOverviewQuery>, QueryRejection>,
+) -> Response {
+    let Ok(Query(q)) = query else {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_subaccount_query",
+            "Invalid sub-account overview query parameters",
+        );
+    };
+    if q.account.as_deref().is_some_and(|a| !alias(a))
+        || q.environment
+            .as_deref()
+            .is_some_and(|e| !matches!(e, "simulate" | "paper" | "live"))
+    {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_subaccount_query",
+            "Invalid account alias or environment filter",
+        );
+    }
+    if !state.config.accounts_enabled {
+        return Json(models::SubAccountOverview {
+            state: "disconnected".into(),
+            generated_ms: Utc::now().timestamp_millis(),
+            global_fence: Some(None),
+            entities: Vec::new(),
+        })
+        .into_response();
+    }
+    let account = q.account.clone();
+    let environment = q.environment.clone();
+    match state
+        .finance
+        .call_subaccounts(|cfg| {
+            let (acc, env) = (account.clone(), environment.clone());
+            async move { sub_api::subaccount_overview(&cfg, acc.as_deref(), env.as_deref()).await }
+        })
+        .await
+    {
+        Ok(result)
+            if validate_overview(&result, q.account.as_deref(), q.environment.as_deref()) =>
+        {
+            Json(result).into_response()
+        }
+        Ok(_) => Fault::invalid_response().into_response(),
+        Err(fault) => fault.into_response(),
+    }
+}
+
+async fn detail(
+    State(state): State<AppState>,
+    raw_query: RawQuery,
+    path: Result<Path<String>, PathRejection>,
+) -> Response {
+    if let Err(resp) = ensure_no_query(raw_query) {
+        return resp.into_response();
+    }
+    let Ok(Path(account_id)) = path else {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_subaccount_query",
+            "Invalid entity account identifier",
+        );
+    };
+    if !alias(&account_id) {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_subaccount_query",
+            "Invalid neutral entity account alias",
+        );
+    }
+    if !state.config.accounts_enabled {
+        return api_error(
+            StatusCode::NOT_FOUND,
+            "account_unavailable",
+            "Account unavailable",
+        );
+    }
+    match fetch_validated_detail(&state, &account_id).await {
+        Ok(detail) => Json(detail).into_response(),
+        Err(fault) => fault.into_response(),
+    }
+}
+
+// --- Controlled Write Handlers (Idempotent + Read-Before-Retry + Append-Only Audit) ---
+
+#[utoipa::path(
+    post,
+    path = "/api/v1/accounts/subaccounts/{account_id}/allocations",
+    operation_id = "subaccount_allocate",
+    security(("adminBearer" = []), ("adminSession" = [])),
+    params(
+        ("account_id" = String, Path, description = "Neutral entity account alias"),
+        ("Idempotency-Key" = String, Header, description = "Stable idempotency key (1..128 visible ASCII characters)"),
+        ("Origin" = Option<String>, Header, description = "Required with the session cookie"),
+        ("X-CSRF-Token" = Option<String>, Header, description = "Required with the session cookie")
+    ),
+    request_body = GatewayAllocationRequest,
+    responses(
+        (status = 200, body = ref("#/components/schemas/EntityAccountView")),
+        (status = 400, body = ErrorBody),
+        (status = 401, body = ErrorBody),
+        (status = 403, body = ErrorBody),
+        (status = 404, body = ErrorBody),
+        (status = 409, body = ErrorBody),
+        (status = 413, body = ErrorBody),
+        (status = 429, body = ErrorBody),
+        (status = 502, body = ErrorBody),
+        (status = 503, body = ErrorBody),
+        (status = 504, body = ErrorBody)
+    )
+)]
+pub(crate) async fn allocate(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    raw_query: RawQuery,
+    path: Result<Path<String>, PathRejection>,
+    body: Result<Bytes, BytesRejection>,
+) -> Response {
+    if let Err(resp) = ensure_accounts_enabled(&state) {
+        return resp.into_response();
+    }
+    if let Err(resp) = ensure_no_query(raw_query) {
+        return resp.into_response();
+    }
+    let Ok(Path(account_id)) = path else {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_subaccount_request",
+            "Invalid entity account alias",
+        );
+    };
+    if !alias(&account_id) {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_account_id",
+            "Invalid neutral entity account alias",
+        );
+    }
+    let idempotency_key = match extract_idempotency_key(&headers, true) {
+        Ok(Some(k)) => k,
+        Ok(None) => unreachable!(),
+        Err(resp) => return resp.into_response(),
+    };
+    let req: GatewayAllocationRequest = match parse_strict_json(body) {
+        Ok(v) => v,
+        Err(resp) => return resp.into_response(),
+    };
+    if !matches!(req.mode.as_str(), "fixed" | "ratios")
+        || req.allocations.is_empty()
+        || req.allocations.len() > MAX_SUBACCOUNTS_PER_REQUEST
+        || !req
+            .allocations
+            .iter()
+            .all(|(sid, amt)| alias(sid) && is_non_negative_decimal(&amt.0))
+        || req
+            .quantum
+            .as_ref()
+            .is_some_and(|q| !is_positive_decimal(&q.0))
+    {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_subaccount_request",
+            "Invalid allocation mode, sub-account alias, quantum, or exact decimal amount",
+        );
+    }
+    let operator = req.operator.clone().unwrap_or_else(|| "admin".to_owned());
+    if !valid_ref_token(&operator) {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_operator",
+            "Invalid operator identifier",
+        );
+    }
+    let request_sha256 = match sha256_json("allocate", &account_id, &req) {
+        Ok(h) => h,
+        Err(resp) => return resp.into_response(),
+    };
+    let ctx = AuditContext {
+        idempotency_key,
+        request_id: extract_request_id(&headers),
+        operator,
+        auth_via: extract_auth_via(&headers),
+        target_account_id: account_id.clone(),
+        target_sub_account_id: String::new(),
+        action_kind: "allocate",
+        request_sha256,
+        binding_version: None,
+        risk_profile_version: None,
+        fence_version: None,
+        confirmation_metadata: json!({
+            "mode": req.mode,
+            "merge": req.merge,
+            "sub_account_count": req.allocations.len(),
+        }),
+    };
+
+    match begin_audit_intent(&state, &ctx).await {
+        Ok(IntentDecision::Replayed(snapshot)) => return Json(snapshot).into_response(),
+        Ok(IntentDecision::NeedsReadBeforeRetry) => {
+            // Read-before-retry: check actual upstream entity allocations before re-submitting!
+            if req.mode == "fixed"
+                && let Ok(detail) = fetch_validated_detail(&state, &account_id).await
+            {
+                let by_sub: BTreeMap<&str, &str> = detail
+                    .entity
+                    .sub_accounts
+                    .iter()
+                    .map(|s| (s.sub_account_id.as_str(), s.allocated_capital.as_str()))
+                    .collect();
+                let requested_match = req.allocations.iter().all(|(sid, amt)| {
+                    by_sub
+                        .get(sid.as_str())
+                        .is_some_and(|cur| same_decimal(cur, &amt.0))
+                });
+                let omitted_match = req.merge
+                    || detail.entity.sub_accounts.iter().all(|s| {
+                        req.allocations.contains_key(&s.sub_account_id)
+                            || same_decimal(&s.allocated_capital, "0")
+                    });
+                if requested_match && omitted_match {
+                    let entity = *detail.entity;
+                    if let Ok(snap) = serde_json::to_value(&entity) {
+                        let _ = append_audit_row(
+                            &state,
+                            &ctx,
+                            "reconciled",
+                            Some(200),
+                            "reconciled_after_timeout",
+                            Some(&snap),
+                        )
+                        .await;
+                    }
+                    return Json(entity).into_response();
+                }
+            }
+            if let Err(err) = append_audit_row(
+                &state,
+                &ctx,
+                "intent",
+                None,
+                "retry_after_read_verification",
+                None,
+            )
+            .await
+            {
+                return db_unavailable_response(err);
+            }
+        }
+        Ok(IntentDecision::ProceedFresh) => {}
+        Err(Ok(resp)) => return resp,
+        Err(Err(err)) => return db_unavailable_response(err),
+    }
+
+    let upstream_req = models::SubAccountAllocationRequest {
+        mode: req.mode,
+        allocations: req
+            .allocations
+            .into_iter()
+            .map(|(k, v)| (k, v.0))
+            .collect::<HashMap<_, _>>(),
+        quantum: req.quantum.map(|q| Some(q.0)),
+        merge: Some(req.merge),
+    };
+    let res = state
+        .finance
+        .call_subaccounts(|cfg| {
+            let (id, payload) = (account_id.clone(), upstream_req.clone());
+            async move { sub_api::subaccount_allocate(&cfg, &id, payload).await }
+        })
+        .await;
+
+    settle_upstream_result(
+        &state,
+        &ctx,
+        res,
+        |view| view.account_id == account_id && validate_entity_view(view),
+        |view, settled| {
+            settled.risk_profile_version = view
+                .risk_profile
+                .as_ref()
+                .and_then(|p| p.as_deref())
+                .map(|p| format!("{}@v{}:{}", p.risk_profile_id, p.version, p.digest));
+        },
+    )
+    .await
+}
+
+#[utoipa::path(
+    post,
+    path = "/api/v1/accounts/subaccounts/{account_id}/bindings",
+    operation_id = "subaccount_bind_profile_or_strategy",
+    security(("adminBearer" = []), ("adminSession" = [])),
+    params(
+        ("account_id" = String, Path, description = "Neutral entity account alias"),
+        ("Idempotency-Key" = String, Header, description = "Stable idempotency key (1..128 visible ASCII characters)"),
+        ("Origin" = Option<String>, Header, description = "Required with the session cookie"),
+        ("X-CSRF-Token" = Option<String>, Header, description = "Required with the session cookie")
+    ),
+    request_body = GatewayBindingRequest,
+    responses(
+        (status = 200, body = ref("#/components/schemas/SubAccountBindingResponse")),
+        (status = 400, body = ErrorBody),
+        (status = 401, body = ErrorBody),
+        (status = 403, body = ErrorBody),
+        (status = 404, body = ErrorBody),
+        (status = 409, body = ErrorBody),
+        (status = 413, body = ErrorBody),
+        (status = 429, body = ErrorBody),
+        (status = 502, body = ErrorBody),
+        (status = 503, body = ErrorBody),
+        (status = 504, body = ErrorBody)
+    )
+)]
+pub(crate) async fn bind(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    raw_query: RawQuery,
+    path: Result<Path<String>, PathRejection>,
+    body: Result<Bytes, BytesRejection>,
+) -> Response {
+    if let Err(resp) = ensure_accounts_enabled(&state) {
+        return resp.into_response();
+    }
+    if let Err(resp) = ensure_no_query(raw_query) {
+        return resp.into_response();
+    }
+    let Ok(Path(account_id)) = path else {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_subaccount_request",
+            "Invalid entity account alias",
+        );
+    };
+    if !alias(&account_id) {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_account_id",
+            "Invalid neutral entity account alias",
+        );
+    }
+    let idempotency_key = match extract_idempotency_key(&headers, true) {
+        Ok(Some(k)) => k,
+        Ok(None) => unreachable!(),
+        Err(resp) => return resp.into_response(),
+    };
+    let req: GatewayBindingRequest = match parse_strict_json(body) {
+        Ok(v) => v,
+        Err(resp) => return resp.into_response(),
+    };
+    if !matches!(req.target.as_str(), "entity" | "sub_account")
+        || (req.risk_profile.is_none() && req.strategy.is_none())
+    {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_subaccount_request",
+            "Binding requires target ('entity' or 'sub_account') and risk_profile and/or strategy",
+        );
+    }
+    if req.target == "entity" && (req.sub_account_id.is_some() || req.strategy.is_some()) {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_entity_binding",
+            "Entity target only accepts parent risk_profile without sub_account_id or strategy",
+        );
+    }
+    let sub_id = if req.target == "sub_account" {
+        let Some(sid) = req.sub_account_id.as_deref() else {
+            return api_error(
+                StatusCode::BAD_REQUEST,
+                "missing_sub_account_id",
+                "sub_account_id is required when target is 'sub_account'",
+            );
+        };
+        if !alias(sid) {
+            return api_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_sub_account_id",
+                "Invalid virtual sub-account alias",
+            );
+        }
+        sid.to_owned()
+    } else {
+        String::new()
+    };
+    if let Some(rp) = &req.risk_profile
+        && (!valid_profile_id(&rp.risk_profile_id)
+            || rp.version == 0
+            || !is_positive_decimal(&rp.max_order_notional.0)
+            || !is_positive_decimal(&rp.max_gross_exposure.0)
+            || !is_non_negative_decimal(&rp.max_daily_buy_notional.0)
+            || !is_non_negative_decimal(&rp.max_daily_loss.0)
+            || !is_positive_decimal(&rp.max_drawdown_bps.0)
+            || rp.max_quote_age_ns <= 0
+            || rp.max_signal_age_ns <= 0
+            || rp
+                .max_symbol_notional
+                .as_ref()
+                .is_some_and(|v| !is_positive_decimal(&v.0))
+            || rp
+                .max_symbol_weight
+                .as_ref()
+                .is_some_and(|v| !is_positive_decimal(&v.0))
+            || (rp.max_symbol_notional.is_none() && rp.max_symbol_weight.is_none())
+            || rp.digest.as_deref().is_some_and(|d| !valid_hex64(d)))
+    {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_subaccount_request",
+            "Invalid risk_profile bounds, symbol limit, or digest",
+        );
+    }
+    if let Some(st) = &req.strategy
+        && (!valid_strategy_id(&st.strategy_id)
+            || !valid_strategy_version(&st.strategy_version)
+            || !valid_hex64(&st.strategy_digest))
+    {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_strategy_binding",
+            "Invalid strategy_id, strategy_version, or strategy_digest",
+        );
+    }
+    let operator = req.operator.clone().unwrap_or_else(|| "admin".to_owned());
+    if !valid_ref_token(&operator) {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_operator",
+            "Invalid operator identifier",
+        );
+    }
+    let action_kind = if req.dry_run { "bind_dry_run" } else { "bind" };
+    let request_sha256 = match sha256_json(action_kind, &account_id, &req) {
+        Ok(h) => h,
+        Err(resp) => return resp.into_response(),
+    };
+    let proposed_binding_ver = req
+        .strategy
+        .as_ref()
+        .map(GatewayStrategyBindingSpec::version_ref);
+    let proposed_risk_ver = req
+        .risk_profile
+        .as_ref()
+        .map(|p| format!("{}@v{}", p.risk_profile_id, p.version));
+    let ctx = AuditContext {
+        idempotency_key,
+        request_id: extract_request_id(&headers),
+        operator,
+        auth_via: extract_auth_via(&headers),
+        target_account_id: account_id.clone(),
+        target_sub_account_id: sub_id.clone(),
+        action_kind,
+        request_sha256,
+        binding_version: proposed_binding_ver.clone(),
+        risk_profile_version: proposed_risk_ver,
+        fence_version: None,
+        confirmation_metadata: json!({
+            "target": req.target,
+            "dry_run": req.dry_run,
+        }),
+    };
+
+    match begin_audit_intent(&state, &ctx).await {
+        Ok(IntentDecision::Replayed(snapshot)) => return Json(snapshot).into_response(),
+        Ok(IntentDecision::NeedsReadBeforeRetry) => {
+            if !req.dry_run
+                && let Ok(detail) = fetch_validated_detail(&state, &account_id).await
+            {
+                let reconciled = if req.target == "entity" {
+                    let rp_spec = req.risk_profile.as_ref().unwrap();
+                    detail
+                        .entity
+                        .risk_profile
+                        .as_ref()
+                        .and_then(|p| p.as_deref())
+                        .filter(|cur| {
+                            cur.risk_profile_id == rp_spec.risk_profile_id
+                                && cur.version == rp_spec.version
+                                && rp_spec.digest.as_deref().is_none_or(|d| d == cur.digest)
+                        })
+                        .map(|cur| models::SubAccountBindingResponse {
+                            valid: true,
+                            applied: true,
+                            target: "entity".into(),
+                            account_id: account_id.clone(),
+                            sub_account_id: Some(None),
+                            risk_profile_digest: Some(Some(cur.digest.clone())),
+                            strategy_version_ref: Some(None),
+                            dominance_violations: Vec::new(),
+                            state_breaches: Vec::new(),
+                        })
+                } else {
+                    detail
+                        .entity
+                        .sub_accounts
+                        .iter()
+                        .find(|s| s.sub_account_id == sub_id)
+                        .and_then(|sub| {
+                            let prof_ok = req.risk_profile.as_ref().is_none_or(|rp_spec| {
+                                sub.risk_profile
+                                    .as_ref()
+                                    .and_then(|p| p.as_deref())
+                                    .is_some_and(|cur| {
+                                        cur.risk_profile_id == rp_spec.risk_profile_id
+                                            && cur.version == rp_spec.version
+                                            && rp_spec
+                                                .digest
+                                                .as_deref()
+                                                .is_none_or(|d| d == cur.digest)
+                                    })
+                            });
+                            let strat_ok = proposed_binding_ver.as_deref().is_none_or(|sref| {
+                                opt_double_str(&sub.strategy_version_ref) == Some(sref)
+                            });
+                            if prof_ok && strat_ok {
+                                Some(models::SubAccountBindingResponse {
+                                    valid: true,
+                                    applied: true,
+                                    target: "sub_account".into(),
+                                    account_id: account_id.clone(),
+                                    sub_account_id: Some(Some(sub_id.clone())),
+                                    risk_profile_digest: Some(
+                                        sub.risk_profile
+                                            .as_ref()
+                                            .and_then(|p| p.as_deref())
+                                            .map(|p| p.digest.clone()),
+                                    ),
+                                    strategy_version_ref: Some(
+                                        opt_double_str(&sub.strategy_version_ref)
+                                            .map(str::to_owned),
+                                    ),
+                                    dominance_violations: Vec::new(),
+                                    state_breaches: Vec::new(),
+                                })
+                            } else {
+                                None
+                            }
+                        })
+                };
+                if let Some(resp_body) = reconciled {
+                    if let Ok(snap) = serde_json::to_value(&resp_body) {
+                        let _ = append_audit_row(
+                            &state,
+                            &ctx,
+                            "reconciled",
+                            Some(200),
+                            "reconciled_after_timeout",
+                            Some(&snap),
+                        )
+                        .await;
+                    }
+                    return Json(resp_body).into_response();
+                }
+            }
+            if let Err(err) = append_audit_row(
+                &state,
+                &ctx,
+                "intent",
+                None,
+                "retry_after_read_verification",
+                None,
+            )
+            .await
+            {
+                return db_unavailable_response(err);
+            }
+        }
+        Ok(IntentDecision::ProceedFresh) => {}
+        Err(Ok(resp)) => return resp,
+        Err(Err(err)) => return db_unavailable_response(err),
+    }
+
+    let upstream_req = models::SubAccountBindingRequest {
+        target: req.target.clone(),
+        sub_account_id: req.sub_account_id.map(Some),
+        dry_run: Some(req.dry_run),
+        risk_profile: req
+            .risk_profile
+            .as_ref()
+            .map(|p| Some(Box::new(p.to_finance_model()))),
+        strategy: req
+            .strategy
+            .as_ref()
+            .map(|s| Some(Box::new(s.to_finance_model()))),
+    };
+    let res = state
+        .finance
+        .call_subaccounts(|cfg| {
+            let (id, payload) = (account_id.clone(), upstream_req.clone());
+            async move { sub_api::subaccount_bind_profile_or_strategy(&cfg, &id, payload).await }
+        })
+        .await;
+
+    settle_upstream_result(
+        &state,
+        &ctx,
+        res,
+        |resp| validate_binding_response(resp, &account_id),
+        |resp, settled| {
+            if let Some(dig) = opt_double_str(&resp.risk_profile_digest) {
+                settled.risk_profile_version = match &settled.risk_profile_version {
+                    Some(prefix) => Some(format!("{prefix}:{dig}")),
+                    None => Some(dig.to_owned()),
+                };
+            }
+            if let Some(sref) = opt_double_str(&resp.strategy_version_ref) {
+                settled.binding_version = Some(sref.to_owned());
+            }
+        },
+    )
+    .await
+}
+
+fn verify_execution_confirmation(
+    account_id: &str,
+    req: &GatewaySetExecutionModeRequest,
+    conf: &ExecutionModeConfirmation,
+    entity: &models::EntityAccountView,
+) -> Result<Value, (StatusCode, &'static str, &'static str)> {
+    if !alias(&conf.masked_account_id) || conf.masked_account_id != account_id {
+        return Err((
+            StatusCode::CONFLICT,
+            "confirmation_mismatch",
+            "Confirmation masked_account_id does not match target entity account",
+        ));
+    }
+    if conf.environment != entity.environment {
+        return Err((
+            StatusCode::CONFLICT,
+            "confirmation_mismatch",
+            "Confirmation environment does not match entity account environment",
+        ));
+    }
+    if conf.sub_account_id != req.sub_account_id {
+        return Err((
+            StatusCode::CONFLICT,
+            "confirmation_mismatch",
+            "Confirmation sub_account_id does not match target execution scope",
+        ));
+    }
+    if !valid_hex64(&conf.risk_limits_digest) {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "invalid_confirmation",
+            "Confirmation risk_limits_digest must be a 64-character lowercase hex SHA-256",
+        ));
+    }
+
+    let bound_profile = if let Some(sid) = req.sub_account_id.as_deref() {
+        let Some(sub) = entity.sub_accounts.iter().find(|s| s.sub_account_id == sid) else {
+            return Err((
+                StatusCode::NOT_FOUND,
+                "unknown_sub_account",
+                "Virtual sub-account not found",
+            ));
+        };
+        let Some(actual_strategy) = opt_double_str(&sub.strategy_version_ref) else {
+            return Err((
+                StatusCode::CONFLICT,
+                "missing_strategy_binding",
+                "A strategy version must be bound before arming execution_enabled",
+            ));
+        };
+        if conf.strategy_version_ref.as_deref() != Some(actual_strategy) {
+            return Err((
+                StatusCode::CONFLICT,
+                "confirmation_mismatch",
+                "Confirmation strategy_version_ref does not match bound strategy",
+            ));
+        }
+        if !same_decimal(&conf.capital.0, &sub.allocated_capital) {
+            return Err((
+                StatusCode::CONFLICT,
+                "confirmation_mismatch",
+                "Confirmation capital does not match sub-account allocated_capital",
+            ));
+        }
+        let Some(prof) = sub.risk_profile.as_ref().and_then(|p| p.as_deref()) else {
+            return Err((
+                StatusCode::CONFLICT,
+                "missing_child_risk_profile",
+                "Sub-account child risk profile must be bound before arming execution_enabled",
+            ));
+        };
+        prof
+    } else {
+        if conf.strategy_version_ref.is_some() {
+            return Err((
+                StatusCode::CONFLICT,
+                "confirmation_mismatch",
+                "Entity-level confirmation must not specify a sub-account strategy_version_ref",
+            ));
+        }
+        if !same_decimal(&conf.capital.0, &entity.verified_capital) {
+            return Err((
+                StatusCode::CONFLICT,
+                "confirmation_mismatch",
+                "Confirmation capital does not match entity verified_capital",
+            ));
+        }
+        let Some(prof) = entity.risk_profile.as_ref().and_then(|p| p.as_deref()) else {
+            return Err((
+                StatusCode::CONFLICT,
+                "missing_parent_risk_profile",
+                "Entity parent risk profile must be bound before arming execution_enabled",
+            ));
+        };
+        prof
+    };
+
+    if conf.risk_limits_digest != bound_profile.digest
+        || !same_decimal(
+            &conf.max_order_notional.0,
+            &bound_profile.max_order_notional,
+        )
+        || !same_decimal(
+            &conf.max_gross_exposure.0,
+            &bound_profile.max_gross_exposure,
+        )
+        || !same_decimal(&conf.max_daily_loss.0, &bound_profile.max_daily_loss)
+        || !same_decimal(&conf.max_drawdown_bps.0, &bound_profile.max_drawdown_bps)
+    {
+        return Err((
+            StatusCode::CONFLICT,
+            "confirmation_mismatch",
+            "Confirmation risk limits or digest do not match current bound risk profile",
+        ));
+    }
+
+    if entity.environment == "live" {
+        let Some(grant_ref) = conf.live_grant_ref.as_deref() else {
+            return Err((
+                StatusCode::FORBIDDEN,
+                "live_grant_reference_required",
+                "Live execution requires a pre-authorized temporary live_grant_ref",
+            ));
+        };
+        if !valid_grant_ref(grant_ref) {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "invalid_live_grant_reference",
+                "Invalid live_grant_ref format (raw credentials and passwords are never accepted)",
+            ));
+        }
+        let Some(confirmed_exp) = conf.expires_ns else {
+            return Err((
+                StatusCode::FORBIDDEN,
+                "live_grant_expiry_required",
+                "Live execution confirmation requires explicit temporary grant expires_ns",
+            ));
+        };
+        let expected_exp = if let Some(grant) = &req.live_grant {
+            if !(1..=MAX_LIVE_TTL_NS).contains(&grant.ttl_ns) || !valid_ref_token(&grant.operator) {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    "invalid_ttl_ns",
+                    "Live grant ttl_ns must be within 1..=8h with a valid operator identifier",
+                ));
+            }
+            grant.issued_ns.checked_add(grant.ttl_ns)
+        } else if entity.live_authorized {
+            entity.live_grant_expires_ns.flatten()
+        } else {
+            None
+        };
+        let Some(actual_exp) = expected_exp else {
+            return Err((
+                StatusCode::FORBIDDEN,
+                "live_authorization_missing",
+                "Explicit non-expired temporary Live authorization grant is required",
+            ));
+        };
+        if confirmed_exp != actual_exp {
+            return Err((
+                StatusCode::CONFLICT,
+                "confirmation_mismatch",
+                "Confirmation expires_ns does not match temporary Live grant expiry",
+            ));
+        }
+    } else if conf.live_grant_ref.is_some() || req.live_grant.is_some() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "live_environment_required",
+            "live_grant and live_grant_ref are only valid for live environment accounts",
+        ));
+    }
+
+    Ok(json!({
+        "environment": conf.environment,
+        "masked_account_id": conf.masked_account_id,
+        "sub_account_id": conf.sub_account_id,
+        "strategy_version_ref": conf.strategy_version_ref,
+        "capital": canonical_decimal(&conf.capital.0).unwrap_or_default(),
+        "risk_limits_digest": conf.risk_limits_digest,
+        "max_order_notional": canonical_decimal(&conf.max_order_notional.0).unwrap_or_default(),
+        "max_gross_exposure": canonical_decimal(&conf.max_gross_exposure.0).unwrap_or_default(),
+        "max_daily_loss": canonical_decimal(&conf.max_daily_loss.0).unwrap_or_default(),
+        "max_drawdown_bps": canonical_decimal(&conf.max_drawdown_bps.0).unwrap_or_default(),
+        "live_grant_ref": conf.live_grant_ref,
+        "expires_ns": conf.expires_ns,
+    }))
+}
+
+#[utoipa::path(
+    post,
+    path = "/api/v1/execution/subaccounts/{account_id}/mode",
+    operation_id = "subaccount_set_execution_mode",
+    security(("adminBearer" = []), ("adminSession" = [])),
+    params(
+        ("account_id" = String, Path, description = "Neutral entity account alias"),
+        ("Idempotency-Key" = String, Header, description = "Stable idempotency key (1..128 visible ASCII characters)"),
+        ("Origin" = Option<String>, Header, description = "Required with the session cookie"),
+        ("X-CSRF-Token" = Option<String>, Header, description = "Required with the session cookie")
+    ),
+    request_body = GatewaySetExecutionModeRequest,
+    responses(
+        (status = 200, body = ref("#/components/schemas/EntityAccountView")),
+        (status = 400, body = ErrorBody),
+        (status = 401, body = ErrorBody),
+        (status = 403, body = ErrorBody),
+        (status = 404, body = ErrorBody),
+        (status = 409, body = ErrorBody),
+        (status = 413, body = ErrorBody),
+        (status = 429, body = ErrorBody),
+        (status = 502, body = ErrorBody),
+        (status = 503, body = ErrorBody),
+        (status = 504, body = ErrorBody)
+    )
+)]
+pub(crate) async fn set_execution_mode(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    raw_query: RawQuery,
+    path: Result<Path<String>, PathRejection>,
+    body: Result<Bytes, BytesRejection>,
+) -> Response {
+    if let Err(resp) = ensure_accounts_enabled(&state) {
+        return resp.into_response();
+    }
+    if let Err(resp) = ensure_no_query(raw_query) {
+        return resp.into_response();
+    }
+    let Ok(Path(account_id)) = path else {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_subaccount_request",
+            "Invalid entity account alias",
+        );
+    };
+    if !alias(&account_id) {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_account_id",
+            "Invalid neutral entity account alias",
+        );
+    }
+    let idempotency_key = match extract_idempotency_key(&headers, true) {
+        Ok(Some(k)) => k,
+        Ok(None) => unreachable!(),
+        Err(resp) => return resp.into_response(),
+    };
+    let req: GatewaySetExecutionModeRequest = match parse_strict_json(body) {
+        Ok(v) => v,
+        Err(resp) => return resp.into_response(),
+    };
+    if !matches!(
+        req.mode.as_str(),
+        "disabled" | "signal_only" | "execution_enabled"
+    ) {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_execution_mode",
+            "mode must be disabled, signal_only, or execution_enabled",
+        );
+    }
+    if let Some(sid) = req.sub_account_id.as_deref()
+        && !alias(sid)
+    {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_sub_account_id",
+            "Invalid virtual sub-account alias",
+        );
+    }
+    let operator = req
+        .operator
+        .clone()
+        .or_else(|| req.live_grant.as_ref().map(|g| g.operator.clone()))
+        .unwrap_or_else(|| "admin".to_owned());
+    if !valid_ref_token(&operator) {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_operator",
+            "Invalid operator identifier",
+        );
+    }
+    if req.mode == "execution_enabled" && req.confirmation.is_none() {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "confirmation_required",
+            "Enabling execution_enabled requires an explicit confirmation payload matching current precheck state",
+        );
+    }
+
+    let request_sha256 = match sha256_json("set_execution_mode", &account_id, &req) {
+        Ok(h) => h,
+        Err(resp) => return resp.into_response(),
+    };
+    let sub_id = req.sub_account_id.clone().unwrap_or_default();
+    let initial_meta = json!({
+        "mode": req.mode,
+        "has_confirmation": req.confirmation.is_some(),
+        "has_live_grant": req.live_grant.is_some(),
+    });
+    let mut ctx = AuditContext {
+        idempotency_key,
+        request_id: extract_request_id(&headers),
+        operator,
+        auth_via: extract_auth_via(&headers),
+        target_account_id: account_id.clone(),
+        target_sub_account_id: sub_id.clone(),
+        action_kind: "set_execution_mode",
+        request_sha256,
+        binding_version: req
+            .confirmation
+            .as_ref()
+            .and_then(|c| c.strategy_version_ref.clone()),
+        risk_profile_version: req
+            .confirmation
+            .as_ref()
+            .map(|c| c.risk_limits_digest.clone()),
+        fence_version: None,
+        confirmation_metadata: initial_meta,
+    };
+
+    // When arming `execution_enabled`, precheck confirmation against live Finance state first
+    // (unless this exact Idempotency-Key was already applied and is replaying).
+    if let Some(conf) = &req.confirmation
+        && req.mode == "execution_enabled"
+    {
+        match fetch_validated_detail(&state, &account_id).await {
+            Ok(detail) => {
+                // If already armed with matching mode (e.g. retry after timeout), we'll let
+                // begin_audit_intent handle idempotent replay or NeedsReadBeforeRetry cleanly;
+                // otherwise enforce strict precheck confirmation match!
+                let already_armed =
+                    if let Some(sid) = req.sub_account_id.as_deref() {
+                        detail.entity.sub_accounts.iter().any(|s| {
+                            s.sub_account_id == sid && s.execution_mode == "execution_enabled"
+                        })
+                    } else {
+                        detail.entity.execution_mode == "execution_enabled"
+                    };
+                match verify_execution_confirmation(&account_id, &req, conf, &detail.entity) {
+                    Ok(verified_meta) => {
+                        ctx.confirmation_metadata = verified_meta;
+                    }
+                    Err((status, code, msg)) if !already_armed => {
+                        let _ = append_audit_row(
+                            &state,
+                            &ctx,
+                            "rejected",
+                            Some(i32::from(status.as_u16())),
+                            code,
+                            None,
+                        )
+                        .await;
+                        return api_error(status, code, msg);
+                    }
+                    Err(_) => {}
+                }
+            }
+            Err(fault) => return fault.into_response(),
+        }
+    }
+
+    match begin_audit_intent(&state, &ctx).await {
+        Ok(IntentDecision::Replayed(snapshot)) => return Json(snapshot).into_response(),
+        Ok(IntentDecision::NeedsReadBeforeRetry) => {
+            if let Ok(detail) = fetch_validated_detail(&state, &account_id).await {
+                let mode_matches = if let Some(sid) = req.sub_account_id.as_deref() {
+                    detail
+                        .entity
+                        .sub_accounts
+                        .iter()
+                        .find(|s| s.sub_account_id == sid)
+                        .is_some_and(|s| s.execution_mode == req.mode)
+                } else {
+                    detail.entity.execution_mode == req.mode
+                };
+                let live_ok = detail.entity.environment != "live"
+                    || req.mode != "execution_enabled"
+                    || detail.entity.live_authorized;
+                if mode_matches && live_ok {
+                    let entity = *detail.entity;
+                    if let Ok(snap) = serde_json::to_value(&entity) {
+                        let _ = append_audit_row(
+                            &state,
+                            &ctx,
+                            "reconciled",
+                            Some(200),
+                            "reconciled_after_timeout",
+                            Some(&snap),
+                        )
+                        .await;
+                    }
+                    return Json(entity).into_response();
+                }
+            }
+            if let Err(err) = append_audit_row(
+                &state,
+                &ctx,
+                "intent",
+                None,
+                "retry_after_read_verification",
+                None,
+            )
+            .await
+            {
+                return db_unavailable_response(err);
+            }
+        }
+        Ok(IntentDecision::ProceedFresh) => {}
+        Err(Ok(resp)) => return resp,
+        Err(Err(err)) => return db_unavailable_response(err),
+    }
+
+    let upstream_req = models::SetExecutionModeRequest {
+        sub_account_id: req.sub_account_id.clone().map(Some),
+        mode: req.mode.clone(),
+        live_grant: req.live_grant.as_ref().map(|g| {
+            Some(Box::new(models::LiveGrantSpec {
+                operator: g.operator.clone(),
+                issued_ns: g.issued_ns,
+                ttl_ns: g.ttl_ns,
+            }))
+        }),
+    };
+    let res = state
+        .finance
+        .call_subaccounts(|cfg| {
+            let (id, payload) = (account_id.clone(), upstream_req.clone());
+            async move { sub_api::subaccount_set_execution_mode(&cfg, &id, payload).await }
+        })
+        .await;
+
+    settle_upstream_result(
+        &state,
+        &ctx,
+        res,
+        |view| view.account_id == account_id && validate_entity_view(view),
+        |view, settled| {
+            if let Some(sid) = req.sub_account_id.as_deref() {
+                if let Some(sub) = view.sub_accounts.iter().find(|s| s.sub_account_id == sid) {
+                    settled.binding_version = opt_double_str(&sub.strategy_version_ref)
+                        .map(|s| format!("{s}#rev{}", sub.binding_revision));
+                    settled.risk_profile_version = sub
+                        .risk_profile
+                        .as_ref()
+                        .and_then(|p| p.as_deref())
+                        .map(|p| format!("{}@v{}:{}", p.risk_profile_id, p.version, p.digest));
+                }
+            } else {
+                settled.risk_profile_version = view
+                    .risk_profile
+                    .as_ref()
+                    .and_then(|p| p.as_deref())
+                    .map(|p| format!("{}@v{}:{}", p.risk_profile_id, p.version, p.digest));
+            }
+        },
+    )
+    .await
+}
+
+#[utoipa::path(
+    post,
+    path = "/api/v1/execution/subaccounts/{account_id}/strategy-switch",
+    operation_id = "subaccount_strategy_switch",
+    security(("adminBearer" = []), ("adminSession" = [])),
+    params(
+        ("account_id" = String, Path, description = "Neutral entity account alias"),
+        ("Idempotency-Key" = String, Header, description = "Stable idempotency key (1..128 visible ASCII characters)"),
+        ("Origin" = Option<String>, Header, description = "Required with the session cookie"),
+        ("X-CSRF-Token" = Option<String>, Header, description = "Required with the session cookie")
+    ),
+    request_body = GatewayStrategySwitchRequest,
+    responses(
+        (status = 200, body = ref("#/components/schemas/StrategySwitchView")),
+        (status = 400, body = ErrorBody),
+        (status = 401, body = ErrorBody),
+        (status = 403, body = ErrorBody),
+        (status = 404, body = ErrorBody),
+        (status = 409, body = ErrorBody),
+        (status = 413, body = ErrorBody),
+        (status = 429, body = ErrorBody),
+        (status = 502, body = ErrorBody),
+        (status = 503, body = ErrorBody),
+        (status = 504, body = ErrorBody)
+    )
+)]
+pub(crate) async fn strategy_switch(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    raw_query: RawQuery,
+    path: Result<Path<String>, PathRejection>,
+    body: Result<Bytes, BytesRejection>,
+) -> Response {
+    if let Err(resp) = ensure_accounts_enabled(&state) {
+        return resp.into_response();
+    }
+    if let Err(resp) = ensure_no_query(raw_query) {
+        return resp.into_response();
+    }
+    let Ok(Path(account_id)) = path else {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_subaccount_request",
+            "Invalid entity account alias",
+        );
+    };
+    if !alias(&account_id) {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_account_id",
+            "Invalid neutral entity account alias",
+        );
+    }
+    let idempotency_key = match extract_idempotency_key(&headers, true) {
+        Ok(Some(k)) => k,
+        Ok(None) => unreachable!(),
+        Err(resp) => return resp.into_response(),
+    };
+    let req: GatewayStrategySwitchRequest = match parse_strict_json(body) {
+        Ok(v) => v,
+        Err(resp) => return resp.into_response(),
+    };
+    if !alias(&req.sub_account_id)
+        || !valid_ref_token(&req.operator)
+        || !matches!(req.action.as_str(), "begin" | "complete" | "abort")
+    {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_subaccount_request",
+            "Invalid sub_account_id, operator, or switch action",
+        );
+    }
+    if req.action == "begin" {
+        let Some(st) = &req.new_strategy else {
+            return api_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_strategy_binding",
+                "new_strategy is required when action is 'begin'",
+            );
+        };
+        if !valid_strategy_id(&st.strategy_id)
+            || !valid_strategy_version(&st.strategy_version)
+            || !valid_hex64(&st.strategy_digest)
+        {
+            return api_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_strategy_binding",
+                "Invalid new_strategy identifier, version, or digest",
+            );
+        }
+    }
+    if req.action == "complete"
+        && !matches!(
+            req.handoff_mode.as_deref(),
+            Some("retain_legacy" | "transfer_to_new_binding")
+        )
+    {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "missing_handoff_mode",
+            "handoff_mode ('retain_legacy' or 'transfer_to_new_binding') is required for complete",
+        );
+    }
+
+    // For `complete`, capture the pending strategy ref before writing so timeout read-before-retry
+    // can deterministically recognize whether the switch already completed upstream.
+    let pre_pending_ref = if req.action == "complete" {
+        fetch_validated_detail(&state, &account_id)
+            .await
+            .ok()
+            .and_then(|d| {
+                d.entity
+                    .sub_accounts
+                    .into_iter()
+                    .find(|s| s.sub_account_id == req.sub_account_id)
+                    .and_then(|s| opt_double_str(&s.pending_strategy_ref).map(str::to_owned))
+            })
+    } else {
+        None
+    };
+
+    let request_sha256 = match sha256_json("strategy_switch", &account_id, &req) {
+        Ok(h) => h,
+        Err(resp) => return resp.into_response(),
+    };
+    let expected_ref = req
+        .new_strategy
+        .as_ref()
+        .map(GatewayStrategyBindingSpec::version_ref)
+        .or(pre_pending_ref.clone());
+    let ctx = AuditContext {
+        idempotency_key,
+        request_id: extract_request_id(&headers),
+        operator: req.operator.clone(),
+        auth_via: extract_auth_via(&headers),
+        target_account_id: account_id.clone(),
+        target_sub_account_id: req.sub_account_id.clone(),
+        action_kind: "strategy_switch",
+        request_sha256,
+        binding_version: expected_ref.clone(),
+        risk_profile_version: None,
+        fence_version: None,
+        confirmation_metadata: json!({
+            "switch_action": req.action,
+            "handoff_mode": req.handoff_mode,
+        }),
+    };
+
+    match begin_audit_intent(&state, &ctx).await {
+        Ok(IntentDecision::Replayed(snapshot)) => return Json(snapshot).into_response(),
+        Ok(IntentDecision::NeedsReadBeforeRetry) => {
+            if let Ok(detail) = fetch_validated_detail(&state, &account_id).await
+                && let Some(sub) = detail
+                    .entity
+                    .sub_accounts
+                    .iter()
+                    .find(|s| s.sub_account_id == req.sub_account_id)
+            {
+                let already_applied = match req.action.as_str() {
+                    "begin" => {
+                        sub.switch_state != "steady"
+                            && opt_double_str(&sub.pending_strategy_ref) == expected_ref.as_deref()
+                    }
+                    "complete" => {
+                        sub.switch_state == "steady"
+                            && expected_ref.as_deref().is_some_and(|exp| {
+                                opt_double_str(&sub.strategy_version_ref) == Some(exp)
+                            })
+                    }
+                    "abort" => {
+                        sub.switch_state == "steady"
+                            && opt_double_str(&sub.pending_strategy_ref).is_none()
+                    }
+                    _ => false,
+                };
+                if already_applied {
+                    let in_flight: Vec<models::OpenReservationView> = detail
+                        .active_reservations
+                        .iter()
+                        .filter(|r| r.sub_account_id == req.sub_account_id)
+                        .cloned()
+                        .collect();
+                    let residual: HashMap<String, String> = sub
+                        .positions
+                        .iter()
+                        .map(|p| (p.symbol.clone(), p.quantity.clone()))
+                        .collect();
+                    let reconstructed = models::StrategySwitchView {
+                        account_id: account_id.clone(),
+                        sub_account_id: req.sub_account_id.clone(),
+                        switch_state: sub.switch_state.clone(),
+                        execution_mode: sub.execution_mode.clone(),
+                        execution_enabled: sub.execution_enabled,
+                        binding_revision: sub.binding_revision,
+                        active_strategy_ref: sub.strategy_version_ref.clone(),
+                        pending_strategy_ref: sub.pending_strategy_ref.clone(),
+                        pending_strategy_digest: None,
+                        legacy_strategy_ref: sub.legacy_strategy_ref.clone(),
+                        legacy_positions: sub.legacy_positions.clone(),
+                        in_flight_orders: in_flight,
+                        residual_positions: residual,
+                        daily_orders_used: sub.risk_utilization.daily_orders_used,
+                        daily_buy_notional_used: sub
+                            .risk_utilization
+                            .daily_buy_notional_used
+                            .clone(),
+                        day_start_equity: sub.equity_peak.clone(),
+                        equity_peak: sub.equity_peak.clone(),
+                        handoff_options: vec![
+                            "retain_legacy".into(),
+                            "transfer_to_new_binding".into(),
+                        ],
+                    };
+                    if let Ok(snap) = serde_json::to_value(&reconstructed) {
+                        let _ = append_audit_row(
+                            &state,
+                            &ctx,
+                            "reconciled",
+                            Some(200),
+                            "reconciled_after_timeout",
+                            Some(&snap),
+                        )
+                        .await;
+                    }
+                    return Json(reconstructed).into_response();
+                }
+            }
+            if let Err(err) = append_audit_row(
+                &state,
+                &ctx,
+                "intent",
+                None,
+                "retry_after_read_verification",
+                None,
+            )
+            .await
+            {
+                return db_unavailable_response(err);
+            }
+        }
+        Ok(IntentDecision::ProceedFresh) => {}
+        Err(Ok(resp)) => return resp,
+        Err(Err(err)) => return db_unavailable_response(err),
+    }
+
+    let sub_id_expected = req.sub_account_id.clone();
+    let upstream_req = models::StrategySwitchRequest {
+        sub_account_id: req.sub_account_id,
+        action: req.action,
+        operator: req.operator,
+        new_strategy: req
+            .new_strategy
+            .as_ref()
+            .map(|s| Some(Box::new(s.to_finance_model()))),
+        handoff_mode: req.handoff_mode.map(Some),
+    };
+    let res = state
+        .finance
+        .call_subaccounts(|cfg| {
+            let (id, payload) = (account_id.clone(), upstream_req.clone());
+            async move { sub_api::subaccount_strategy_switch(&cfg, &id, payload).await }
+        })
+        .await;
+
+    settle_upstream_result(
+        &state,
+        &ctx,
+        res,
+        |view| validate_switch_view(view, &account_id, &sub_id_expected),
+        |view, settled| {
+            let strat = opt_double_str(&view.active_strategy_ref)
+                .or_else(|| opt_double_str(&view.pending_strategy_ref))
+                .unwrap_or("unassigned");
+            settled.binding_version = Some(format!("{strat}#rev{}", view.binding_revision));
+        },
+    )
+    .await
+}
+
+#[utoipa::path(
+    post,
+    path = "/api/v1/execution/stop-new-orders",
+    operation_id = "execution_stop_new_orders",
+    security(("adminBearer" = []), ("adminSession" = [])),
+    params(
+        ("Idempotency-Key" = Option<String>, Header, description = "Optional idempotency key (1..128 visible ASCII characters); auto-generated if omitted during emergency trigger"),
+        ("Origin" = Option<String>, Header, description = "Required with the session cookie"),
+        ("X-CSRF-Token" = Option<String>, Header, description = "Required with the session cookie")
+    ),
+    request_body = GatewayStopNewOrdersRequest,
+    responses(
+        (status = 200, body = ref("#/components/schemas/StopNewOrdersResponse")),
+        (status = 400, body = ErrorBody),
+        (status = 401, body = ErrorBody),
+        (status = 403, body = ErrorBody),
+        (status = 404, body = ErrorBody),
+        (status = 409, body = ErrorBody),
+        (status = 413, body = ErrorBody),
+        (status = 429, body = ErrorBody),
+        (status = 502, body = ErrorBody),
+        (status = 503, body = ErrorBody),
+        (status = 504, body = ErrorBody)
+    )
+)]
+pub(crate) async fn stop_new_orders(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    raw_query: RawQuery,
+    body: Result<Bytes, BytesRejection>,
+) -> Response {
+    if let Err(resp) = ensure_accounts_enabled(&state) {
+        return resp.into_response();
+    }
+    if let Err(resp) = ensure_no_query(raw_query) {
+        return resp.into_response();
+    }
+    let request_id = extract_request_id(&headers);
+    let idempotency_key = match extract_idempotency_key(&headers, false) {
+        Ok(Some(k)) => k,
+        Ok(None) => format!("emergency-{request_id}"),
+        Err(resp) => return resp.into_response(),
+    };
+    let req: GatewayStopNewOrdersRequest = match parse_strict_json(body) {
+        Ok(v) => v,
+        Err(resp) => return resp.into_response(),
+    };
+    if !matches!(req.scope.as_str(), "sub_account" | "entity" | "global")
+        || !matches!(req.action.as_str(), "trigger" | "clear")
+        || !valid_ref_token(&req.operator)
+        || !valid_ref_token(&req.reason)
+    {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_subaccount_request",
+            "Invalid stop_new_orders scope, action, operator, or reason",
+        );
+    }
+    let (aid, sid) = match req.scope.as_str() {
+        "global" => {
+            if req.account_id.is_some() || req.sub_account_id.is_some() {
+                return api_error(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_fence_target",
+                    "global scope must not specify account_id or sub_account_id",
+                );
+            }
+            (String::new(), String::new())
+        }
+        "entity" => {
+            let Some(a) = req.account_id.as_deref() else {
+                return api_error(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_fence_target",
+                    "entity scope requires account_id",
+                );
+            };
+            if !alias(a) || req.sub_account_id.is_some() {
+                return api_error(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_fence_target",
+                    "entity scope requires a valid neutral account_id and no sub_account_id",
+                );
+            }
+            (a.to_owned(), String::new())
+        }
+        "sub_account" => {
+            let (Some(a), Some(s)) = (req.account_id.as_deref(), req.sub_account_id.as_deref())
+            else {
+                return api_error(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_fence_target",
+                    "sub_account scope requires account_id and sub_account_id",
+                );
+            };
+            if !alias(a) || !alias(s) {
+                return api_error(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_fence_target",
+                    "Invalid neutral account_id or sub_account_id",
+                );
+            }
+            (a.to_owned(), s.to_owned())
+        }
+        _ => unreachable!(),
+    };
+
+    let request_sha256 = match sha256_json("stop_new_orders", &aid, &req) {
+        Ok(h) => h,
+        Err(resp) => return resp.into_response(),
+    };
+    let ctx = AuditContext {
+        idempotency_key,
+        request_id,
+        operator: req.operator.clone(),
+        auth_via: extract_auth_via(&headers),
+        target_account_id: aid.clone(),
+        target_sub_account_id: sid.clone(),
+        action_kind: "stop_new_orders",
+        request_sha256,
+        binding_version: None,
+        risk_profile_version: None,
+        fence_version: Some(format!("{}:{}:{}:{}", req.action, req.scope, aid, sid)),
+        confirmation_metadata: json!({
+            "scope": req.scope,
+            "action": req.action,
+            "allow_close_only": req.allow_close_only,
+            "reason": req.reason,
+        }),
+    };
+
+    match begin_audit_intent(&state, &ctx).await {
+        Ok(IntentDecision::Replayed(snapshot)) => return Json(snapshot).into_response(),
+        Ok(IntentDecision::NeedsReadBeforeRetry) => {
+            // Inspect upstream fence state before retrying!
+            let _ = state
+                .finance
+                .call_subaccounts(|cfg| {
+                    let filter = (!aid.is_empty()).then_some(aid.clone());
+                    async move { sub_api::subaccount_overview(&cfg, filter.as_deref(), None).await }
+                })
+                .await;
+            if let Err(err) = append_audit_row(
+                &state,
+                &ctx,
+                "intent",
+                None,
+                "retry_after_read_verification",
+                None,
+            )
+            .await
+                && req.action != "trigger"
+            {
+                return db_unavailable_response(err);
+            }
+        }
+        Ok(IntentDecision::ProceedFresh) => {}
+        Err(Ok(resp)) => return resp,
+        Err(Err(err)) if req.action == "trigger" => {
+            // Emergency stop_new_orders trigger MUST remain available even if PostgreSQL is down!
+            tracing::error!(
+                %err,
+                scope = %req.scope,
+                account_id = %aid,
+                sub_account_id = %sid,
+                "audit database unavailable during emergency stop_new_orders trigger; forwarding fence"
+            );
+        }
+        Err(Err(err)) => return db_unavailable_response(err),
+    }
+
+    let upstream_req = models::StopNewOrdersRequest {
+        scope: req.scope,
+        action: Some(req.action),
+        account_id: req.account_id.map(Some),
+        sub_account_id: req.sub_account_id.map(Some),
+        operator: req.operator,
+        reason: req.reason,
+        allow_close_only: Some(req.allow_close_only),
+    };
+    let res = state
+        .finance
+        .call_subaccounts(|cfg| {
+            let payload = upstream_req.clone();
+            async move { sub_api::execution_stop_new_orders(&cfg, payload).await }
+        })
+        .await;
+
+    settle_upstream_result(
+        &state,
+        &ctx,
+        res,
+        validate_stop_fence_response,
+        |resp, settled| {
+            settled.fence_version = Some(format!(
+                "{}:{}:{}:{}@{}",
+                if resp.fence.active {
+                    "active"
+                } else {
+                    "cleared"
+                },
+                resp.fence.scope,
+                resp.fence.account_id,
+                resp.fence.sub_account_id,
+                resp.fence.triggered_at_ns
+            ));
+        },
+    )
+    .await
+}
+
+// --- OpenAPI Registration ---
+
+#[derive(OpenApi)]
+#[openapi(
+    paths(allocate, bind, set_execution_mode, strategy_switch, stop_new_orders),
+    components(schemas(
+        GatewayAllocationRequest,
+        GatewayRiskProfileSpec,
+        GatewayStrategyBindingSpec,
+        GatewayBindingRequest,
+        ExecutionModeConfirmation,
+        GatewayLiveGrantSpec,
+        GatewaySetExecutionModeRequest,
+        GatewayStrategySwitchRequest,
+        GatewayStopNewOrdersRequest
+    ))
+)]
+pub(crate) struct SubaccountsApi;
+
+pub(crate) fn register_openapi(spec: &mut Value, upstream: &Value) {
+    for (path, op_id) in [
+        (OVERVIEW, "subaccount_overview"),
+        (DETAIL, "subaccount_entity_detail"),
+    ] {
+        let mut item = upstream["paths"][path].clone();
+        let operation = &mut item["get"];
+        operation["operationId"] = json!(op_id);
+        operation["security"] = json!([{"adminBearer": []}, {"adminSession": []}]);
+        let responses = operation["responses"]
+            .as_object_mut()
+            .expect("subaccount GET responses");
+        responses.remove("500");
+        for (status, description) in [
+            ("401", "Authentication required"),
+            ("403", "Product access denied"),
+            ("502", "Finance response error"),
+            ("503", "Finance unavailable"),
+            ("504", "Finance read timed out"),
+        ] {
+            responses.insert(
+                status.into(),
+                json!({
+                    "description": description,
+                    "content": {
+                        "application/json": {
+                            "schema": {"$ref": "#/components/schemas/ErrorBody"}
+                        }
+                    }
+                }),
+            );
+        }
+        crate::market_options::register_referenced_schemas(
+            &item["get"]["responses"]["200"],
+            &mut spec["components"]["schemas"],
+            &upstream["components"]["schemas"],
+        );
+        spec["paths"][path] = item;
+    }
+
+    for upstream_write_path in [
+        ALLOCATIONS,
+        BINDINGS,
+        EXECUTION_MODE,
+        STRATEGY_SWITCH,
+        STOP_NEW_ORDERS,
+    ] {
+        crate::market_options::register_referenced_schemas(
+            &upstream["paths"][upstream_write_path]["post"]["responses"]["200"],
+            &mut spec["components"]["schemas"],
+            &upstream["components"]["schemas"],
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn canonical_decimal_normalizes_exact_strings_without_float() {
+        assert_eq!(canonical_decimal("0"), Some("0".to_owned()));
+        assert_eq!(canonical_decimal("-0.0000"), Some("0".to_owned()));
+        assert_eq!(canonical_decimal("50000.00"), Some("50000".to_owned()));
+        assert_eq!(
+            canonical_decimal("9007199254740993.123456789000"),
+            Some("9007199254740993.123456789".to_owned())
+        );
+        assert!(same_decimal("100000", "100000.0000"));
+        assert!(!same_decimal("100000.0001", "100000"));
+        assert_eq!(canonical_decimal("NaN"), None);
+        assert_eq!(canonical_decimal("1e5"), None);
+        assert_eq!(canonical_decimal("01.5"), None);
+    }
+
+    #[test]
+    fn portfolio_decimal_rejects_json_numbers_and_floats() {
+        let ok: Result<GatewayAllocationRequest, _> =
+            serde_json::from_str(r#"{"mode":"fixed","allocations":{"alpha_sub":"25000.50"}}"#);
+        assert!(ok.is_ok());
+
+        let float_rejected: Result<GatewayAllocationRequest, _> =
+            serde_json::from_str(r#"{"mode":"fixed","allocations":{"alpha_sub":25000.5}}"#);
+        assert!(float_rejected.is_err());
+
+        let int_rejected: Result<GatewayAllocationRequest, _> =
+            serde_json::from_str(r#"{"mode":"fixed","allocations":{"alpha_sub":25000}}"#);
+        assert!(int_rejected.is_err());
+    }
+
+    #[test]
+    fn validators_reject_raw_ibkr_account_numbers_and_credential_strings() {
+        assert!(alias("paper_main"));
+        assert!(alias("live_primary_01"));
+        assert!(!alias("du1234567"));
+        assert!(!alias("u9876543"));
+        assert!(valid_grant_ref("grant-live-20261226-slot1"));
+        assert!(!valid_grant_ref("grant-du1234567"));
+        let bad_pw = format!("ib_{}_ref", "pass".to_owned() + "word");
+        assert!(!valid_grant_ref(&bad_pw));
+    }
+
+    #[test]
+    fn attribution_validator_forbids_hypothetical_or_unknown_realized_pnl() {
+        let mut valid_hyp = models::AttributionBucketView {
+            venue_bucket: "signal_hypothetical".into(),
+            completeness_status: "hypothetical".into(),
+            counts_toward_realized_pnl: false,
+            event_count: 3,
+            filled_event_count: 0,
+            total_filled_shares_abs: 0,
+            unknown_reasons: vec!["unfilled_signal_only".into()],
+            ..Default::default()
+        };
+        assert!(validate_attribution_bucket(
+            &valid_hyp,
+            "signal_hypothetical",
+            true
+        ));
+
+        // Counting signal_hypothetical toward realized PnL MUST be rejected!
+        valid_hyp.counts_toward_realized_pnl = true;
+        assert!(!validate_attribution_bucket(
+            &valid_hyp,
+            "signal_hypothetical",
+            true
+        ));
+        valid_hyp.counts_toward_realized_pnl = false;
+        valid_hyp.net_realized_pnl = Some(Some("12.50".into()));
+        assert!(!validate_attribution_bucket(
+            &valid_hyp,
+            "signal_hypothetical",
+            true
+        ));
+
+        // An "unknown" paper/live bucket (missing fee/quote/reconciliation) cannot report realized PnL!
+        let mut unknown_live = models::AttributionBucketView {
+            venue_bucket: "live".into(),
+            completeness_status: "unknown".into(),
+            counts_toward_realized_pnl: false,
+            event_count: 1,
+            filled_event_count: 1,
+            total_filled_shares_abs: 10,
+            unknown_reasons: vec!["fee_pending".into()],
+            ..Default::default()
+        };
+        assert!(validate_attribution_bucket(&unknown_live, "live", false));
+        unknown_live.net_realized_pnl = Some(Some("5.00".into()));
+        assert!(!validate_attribution_bucket(&unknown_live, "live", false));
+    }
+
+    #[test]
+    fn verify_execution_confirmation_enforces_exact_match_and_live_grant() {
+        let digest = "d".repeat(64);
+        let mut prof = models::BoundRiskProfileView::new(
+            digest.clone(),
+            false,
+            "30000".into(),
+            "2000".into(),
+            20,
+            "300".into(),
+            "30000".into(),
+            "10000".into(),
+            3_000_000_000,
+            30_000_000_000,
+            "child_strict".into(),
+            1,
+        );
+        prof.max_symbol_notional = Some(Some("10000".into()));
+        let util = models::RiskUtilizationView::new("0".into(), 0, "0".into());
+        let mut sub = models::VirtualSubAccountView::new(
+            "40000".into(),
+            "40000".into(),
+            1,
+            vec![],
+            "0".into(),
+            "40000".into(),
+            false,
+            "signal_only".into(),
+            "0".into(),
+            HashMap::new(),
+            vec![],
+            "0".into(),
+            "0".into(),
+            util.clone(),
+            "alpha_sub".into(),
+            "steady".into(),
+        );
+        sub.strategy_version_ref = Some(Some("alpha_trend@v1.0.0".into()));
+        sub.risk_profile = Some(Some(Box::new(prof.clone())));
+        let conn = models::EntityConnectionView::new(true, true, "connected".into(), "ibkr".into());
+        let rec = models::EntityReconciliationView::new(
+            true,
+            false,
+            "0".into(),
+            "0".into(),
+            HashMap::new(),
+            true,
+            vec![],
+        );
+        let mut entity = models::EntityAccountView::new(
+            "live_main".into(),
+            vec![],
+            "40000".into(),
+            vec![],
+            conn,
+            "0".into(),
+            "USD".into(),
+            "100000".into(),
+            "live".into(),
+            "100000".into(),
+            false,
+            "disabled".into(),
+            "0".into(),
+            false,
+            "netting".into(),
+            "0".into(),
+            rec,
+            "0".into(),
+            util,
+            vec![sub],
+            "60000".into(),
+            "100000".into(),
+        );
+        entity.risk_profile = Some(Some(Box::new(prof)));
+
+        let base_conf = ExecutionModeConfirmation {
+            environment: "live".into(),
+            masked_account_id: "live_main".into(),
+            sub_account_id: Some("alpha_sub".into()),
+            strategy_version_ref: Some("alpha_trend@v1.0.0".into()),
+            capital: PortfolioDecimal("40000.00".into()),
+            risk_limits_digest: digest,
+            max_order_notional: PortfolioDecimal("10000.00".into()),
+            max_gross_exposure: PortfolioDecimal("30000".into()),
+            max_daily_loss: PortfolioDecimal("2000".into()),
+            max_drawdown_bps: PortfolioDecimal("300".into()),
+            live_grant_ref: None,
+            expires_ns: None,
+        };
+        let mut req = GatewaySetExecutionModeRequest {
+            sub_account_id: Some("alpha_sub".into()),
+            mode: "execution_enabled".into(),
+            confirmation: Some(base_conf.clone()),
+            live_grant: None,
+            operator: Some("ops_admin".into()),
+        };
+
+        // Missing live_grant_ref on live account MUST fail with 403
+        let err =
+            verify_execution_confirmation("live_main", &req, &base_conf, &entity).unwrap_err();
+        assert_eq!(err.0, StatusCode::FORBIDDEN);
+        assert_eq!(err.1, "live_grant_reference_required");
+
+        // Providing pre-authorized temporary grant reference + matching expiry succeeds
+        let issued = 1_766_700_000_000_000_000_i64;
+        let ttl = 3600 * 1_000_000_000_i64;
+        let mut live_conf = base_conf;
+        live_conf.live_grant_ref = Some("grant-live-slot-01".into());
+        live_conf.expires_ns = Some(issued + ttl);
+        req.live_grant = Some(GatewayLiveGrantSpec {
+            operator: "ops_admin".into(),
+            issued_ns: issued,
+            ttl_ns: ttl,
+        });
+        assert!(verify_execution_confirmation("live_main", &req, &live_conf, &entity).is_ok());
+
+        // Mismatched capital fails with 409 confirmation_mismatch
+        live_conf.capital = PortfolioDecimal("39999.99".into());
+        let mismatch =
+            verify_execution_confirmation("live_main", &req, &live_conf, &entity).unwrap_err();
+        assert_eq!(mismatch.0, StatusCode::CONFLICT);
+        assert_eq!(mismatch.1, "confirmation_mismatch");
+    }
+
+    #[test]
+    fn openapi_exports_all_subaccount_routes_with_exact_decimal_schemas() {
+        let spec = crate::openapi();
+        let paths = spec["paths"].as_object().unwrap();
+        for expected in [
+            OVERVIEW,
+            DETAIL,
+            ALLOCATIONS,
+            BINDINGS,
+            EXECUTION_MODE,
+            STRATEGY_SWITCH,
+            STOP_NEW_ORDERS,
+        ] {
+            assert!(
+                paths.contains_key(expected),
+                "missing OpenAPI path {expected}"
+            );
+        }
+        let schemas = spec["components"]["schemas"].as_object().unwrap();
+        for name in [
+            "SubAccountOverview",
+            "EntityAccountDetail",
+            "EntityAccountView",
+            "VirtualSubAccountView",
+            "AttributionBreakdownView",
+            "GatewayAllocationRequest",
+            "GatewayBindingRequest",
+            "GatewaySetExecutionModeRequest",
+            "ExecutionModeConfirmation",
+            "GatewayStrategySwitchRequest",
+            "GatewayStopNewOrdersRequest",
+            "StopNewOrdersResponse",
+        ] {
+            let schema_str = schemas
+                .get(name)
+                .unwrap_or_else(|| panic!("missing schema {name}"))
+                .to_string();
+            assert!(
+                !schema_str.contains("\"double\"") && !schema_str.contains("\"float\""),
+                "float format leaked into {name}: {schema_str}"
+            );
+        }
+    }
+}

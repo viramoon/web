@@ -29,6 +29,7 @@ mod portfolio;
 mod research;
 mod spa;
 mod sse_session;
+mod subaccounts;
 pub mod telemetry;
 #[cfg(test)]
 #[path = "../tests/api/postgres.rs"]
@@ -356,6 +357,9 @@ async fn check_access(State(s): State<AppState>, req: Request, next: Next) -> Re
             &Method::GET | &Method::HEAD,
             portfolio::PATH | accounts::OVERVIEW | accounts::ACTIVITY,
         ) => s.write_access.authorize_stream(headers, false),
+        (&Method::GET | &Method::HEAD, path) if subaccounts::is_read_route(path) => {
+            s.write_access.authorize_stream(headers, false)
+        }
         (&Method::GET | &Method::HEAD, path) if research::is_private(path) => {
             s.write_access.authorize_stream(headers, false)
         }
@@ -393,6 +397,9 @@ async fn check_access(State(s): State<AppState>, req: Request, next: Next) -> Re
             silence_http::RULE_SILENCE | silence_http::ALERT_SILENCE,
         )
         | (&Method::POST, notification_http::ACK | notification_http::CHANNEL_TESTS) => {
+            s.write_access.authorize_same_origin(headers)
+        }
+        (&Method::POST, path) if subaccounts::is_write_route(path) => {
             s.write_access.authorize_same_origin(headers)
         }
         _ => Ok(()),
@@ -453,10 +460,14 @@ async fn request_controls(State(s): State<AppState>, mut req: Request, next: Nex
         ) => Some(
             "Update outcome unknown. Read the integration revision and active version before retrying",
         ),
+        (&Method::POST, path) if subaccounts::is_write_route(path) => {
+            Some(subaccounts::WRITE_TIMEOUT_HINT)
+        }
         _ => None,
     };
     let no_store = is_integration_route(path)
         || ops::is_private(path)
+        || subaccounts::is_private(path)
         || notification_http::is_private(path)
         || is_market_rest(path)
         || is_stream(path)
@@ -584,6 +595,7 @@ fn router_with_market_preferences(
         .route("/api/v1/me/capabilities", get(auth::capabilities))
         .route(portfolio::PATH, get(portfolio::portfolio))
         .merge(accounts::routes())
+        .merge(subaccounts::execution_routes())
         .merge(integrations::routes())
         .merge(notification_http::routes())
         .merge(ops::routes())
@@ -705,6 +717,7 @@ pub fn openapi() -> serde_json::Value {
     let mut spec = WebApi::openapi();
     spec.merge(blog::BlogApi::openapi());
     spec.merge(watchlists::WatchlistApi::openapi());
+    spec.merge(subaccounts::SubaccountsApi::openapi());
     spec.merge(market_options::MarketOptionsApi::openapi());
     spec.merge(market_preferences::MarketPreferencesApi::openapi());
     spec.merge(market_calendar::MarketCalendarApi::openapi());
@@ -740,6 +753,12 @@ pub fn openapi() -> serde_json::Value {
     market_options::register_openapi(&mut spec, &upstream);
     accounts::register_openapi(&mut spec, &upstream);
     research::register_openapi(&mut spec, &upstream);
+    let existing_schemas = spec["components"]["schemas"].clone();
+    market_options::register_referenced_schemas(
+        &existing_schemas,
+        &mut spec["components"]["schemas"],
+        &upstream["components"]["schemas"],
+    );
     backtests::review::register_openapi(&mut spec, &upstream);
     calendar_ai::register_openapi(&mut spec);
     let schemas = upstream["components"]["schemas"]

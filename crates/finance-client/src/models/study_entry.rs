@@ -17,6 +17,13 @@ pub struct StudyEntry {
     pub actions: Vec<models::StudyAction>,
     #[serde(rename = "attempt_limit")]
     pub attempt_limit: u32,
+    #[serde(
+        rename = "lifecycle_stage",
+        default,
+        with = "::serde_with::rust::double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub lifecycle_stage: Option<Option<String>>,
     #[serde(rename = "plan")]
     pub plan: Box<models::StudyPreview>,
     #[serde(rename = "priority")]
@@ -46,6 +53,7 @@ impl StudyEntry {
         StudyEntry {
             actions,
             attempt_limit,
+            lifecycle_stage: None,
             plan: Box::new(plan),
             priority,
             progress: None,

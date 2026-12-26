@@ -16,7 +16,7 @@ main.rs 组装进程，lib.rs 管理路由、请求边界与健康检查。backt
 
 web 故障不影响 finance 交易核心，finance 不依赖 Tunnel。规划中的 Webhook 需先落盘再幂等处理。回测写请求超时后的查询与重试见 [运行手册](../RUNBOOK.md)。
 
-账户组合、明细和收益均为管理员只读视图。默认关闭，启用时只用生成的客户端查询本机 finance 的私有投影。凭据、券商回报、SQLite 与执行进程留在 finance 侧。独立熔断、同源鉴权和禁止缓存覆盖成功与失败响应。[组合接口](api.md#只读账户组合)
+账户组合、明细和收益均为管理员只读视图。多实体账户（Paper 与 Live 并排）与虚拟子账户分配归因、父子双层事前风控绑定、显式确认保护的执行模式切换、安全策略切换状态机及三级 `stop_new_orders` 停发新单围栏均默认关闭；双端启用 `FERTILE_ENABLE_ACCOUNTS=1` 时仅通过回环生成客户端访问本机 finance 私有账本。所有写操作强制管理员鉴权、同源 `Origin` 与会话 `X-CSRF-Token`，在调用上游前向 PostgreSQL `app.subaccount_execution_audit` 追加幂等意图并在结算后追加结果；上游写超时返回结构化 `504` 先查后试指引，重试前先回查上游实际状态，避免盲目重复提交。原始券商凭据、IBKR 密码、SQLite 与委托连接始终留在 finance 侧，网关绝不存密或重启自启 Live。独立账户组熔断、同源鉴权和 `Cache-Control: no-store` 覆盖成功与失败响应。[组合接口](api.md#只读账户组合) · [虚拟子账户与围栏接口](api.md#多账户虚拟子账户父子双层风控与三级停发新单围栏)
 
 frontend 不独立运行，由配置指定的静态目录提供资源，按 fertile tag 验证来源、切换与回滚；缓存和 SPA 回退见 [static](../src/static/README.md)。所有路径配置化并默认 /home/box 下，配置层分 profile，运行模式与 profile 独立。
 
