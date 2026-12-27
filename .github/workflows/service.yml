@@ -1,16 +1,27 @@
 name: Web service
 on:
   pull_request:
+    types: [opened, synchronize, reopened, edited, ready_for_review]
   push:
-    branches: [ha-runthrough]
+    branches: [main, ha-runthrough]
 permissions:
   contents: read
+concurrency:
+  group: >-
+    ${{ github.repository }}-${{ github.workflow }}-${{
+      github.run_attempt == 1 && github.event.pull_request.number || github.run_id }}-${{
+      (github.event.action == 'ready_for_review' || (github.event.action == 'edited' &&
+        !github.event.changes.base && (github.event.changes.body || github.event.changes.title))) &&
+      'metadata' || 'code' }}
+  cancel-in-progress: ${{ github.run_attempt == 1 && github.event_name == 'pull_request' && github.event.action == 'synchronize' }}
 
 jobs:
   data-guard:
     name: Service data guard
     runs-on: ubuntu-24.04
     timeout-minutes: 5
+    outputs:
+      scope: ${{ steps.plan.outputs.scope }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
@@ -21,8 +32,33 @@ jobs:
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
         run: sh scripts/ci-data-guard.sh "$BASE_SHA"
+      - name: Select Web checks
+        id: plan
+        run: python3 -I -B scripts/ci_plan.py plan
+  docs:
+    needs: data-guard
+    uses: ./.github/workflows/docs-check.yml
+  offline:
+    needs: data-guard
+    if: needs.data-guard.outputs.scope != 'docs'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check Python scripts, library and watchdog
+        run: |
+          sh scripts/ci-check.sh syntax python3 -m compileall -q scripts ops/site-watchdog tests
+          sh scripts/ci-check.sh library python3 -B -m unittest discover -s tests -p 'test_research_library*.py' -v
+          sh scripts/ci-check.sh watchdog python3 -B -m unittest discover -s tests -p 'test_site_watchdog*.py' -v
+  client:
+    needs: data-guard
+    if: needs.data-guard.outputs.scope == 'full' || needs.data-guard.outputs.scope == 'incomplete'
+    uses: ./.github/workflows/finance-client.yml
   core:
     needs: data-guard
+    if: needs.data-guard.outputs.scope != 'docs' && needs.data-guard.outputs.scope != 'offline'
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     services:
@@ -104,3 +140,20 @@ jobs:
           sh scripts/ci-check.sh openapi-repeat cmp -s "$output/web.openapi.json" "$output/web.second.json"
           sh scripts/ci-check.sh openapi-snapshot cmp -s "$output/web.openapi.json" openapi/web.openapi.json
           sh scripts/ci-check.sh diff-check git diff --check
+  summary:
+    name: >-
+      ${{ (github.event.action == 'ready_for_review' || (github.event.action == 'edited' &&
+          !github.event.changes.base && (github.event.changes.body || github.event.changes.title))) &&
+        'Web PR metadata' || 'Web CI' }}
+    if: always()
+    needs: [data-guard, docs, offline, core, client]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Verify required and skipped jobs
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: python3 -I -B scripts/ci_plan.py verify

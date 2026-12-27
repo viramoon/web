@@ -110,20 +110,23 @@ class WorkflowTests(unittest.TestCase):
                           env_file.read_text().splitlines())
             self.assertNotIn("DATABASE_URL=", env_file.read_text())
 
-    def test_reusable_guard_for_docs_and_finance_has_compatible_permissions(self):
-        guard = load("data-guard.yml")
-        self.assertIsInstance(guard["on"], dict)
-        self.assertIn("workflow_call", guard["on"])
-        self.assertEqual(guard["permissions"], {"contents": "read"})
-        scan = guard["jobs"]["scan"]
+    def test_docs_and_finance_can_only_run_through_the_shared_guard(self):
+        caller = load("service.yml")
+        self.assertEqual(caller["permissions"], {"contents": "read"})
+        scan = caller["jobs"]["data-guard"]
+        self.assertNotIn("if", scan)
         self.assertEqual(scan["steps"][0]["with"]["fetch-depth"], "0")
         self.assertEqual(scan["steps"][1]["run"], 'sh scripts/ci-data-guard.sh "$BASE_SHA"')
-        for name, job in (("docs-check.yml", "docs"), ("finance-client.yml", "regenerate")):
+        for name, job in (("docs-check.yml", "docs"), ("finance-client.yml", "client")):
             with self.subTest(workflow=name):
-                caller = load(name)
-                self.assertEqual(caller["permissions"], guard["permissions"])
-                self.assertEqual(caller["jobs"]["data-guard"]["uses"], "./.github/workflows/data-guard.yml")
+                called = load(name)
+                self.assertEqual(set(called["on"]), {"workflow_call"})
+                self.assertEqual(caller["permissions"], called["permissions"])
+                self.assertEqual(caller["jobs"][job]["uses"], f"./.github/workflows/{name}")
                 self.assertEqual(caller["jobs"][job]["needs"], "data-guard")
+                for check in called["jobs"].values():
+                    self.assertNotIn("if", check)
+                    self.assertNotIn("continue-on-error", check)
 
 
 class FinanceGeneratorWorkflowTests(unittest.TestCase):
@@ -134,7 +137,7 @@ class FinanceGeneratorWorkflowTests(unittest.TestCase):
         self.cache = next(step for step in self.steps if step.get("id") == "generator-cache")
         self.verify = next(step for step in self.steps if step.get("name") ==
                            "Download or verify the pinned OpenAPI Generator JAR")
-        self.generate = next(step for step in self.steps if "gen-finance-client.sh --check" in step.get("run", ""))
+        self.generate = next(step for step in self.steps if "ci-finance-source.sh" in step.get("run", ""))
 
     def run_bash_step(self, step, env):
         self.assertEqual(step["shell"], "bash")
@@ -184,7 +187,11 @@ class FinanceGeneratorWorkflowTests(unittest.TestCase):
         self.assertIn("sha256sum --check", self.verify["run"])
         self.assertEqual(self.generate["env"], {"OPENAPI_GENERATOR_JAR": "${{ steps.generator-pin.outputs.jar }}"})
         self.assertEqual(self.generate["run"].strip(),
-                         "sh scripts/ci-check.sh finance-client-generation scripts/gen-finance-client.sh --check")
+                         "sh scripts/ci-check.sh finance-client-generation bash scripts/ci-finance-source.sh")
+        source = (self.root / "scripts/ci-finance-source.sh").read_text()
+        self.assertIn("https://github.com/viramoon/finance.git", source)
+        self.assertIn('merge-base --is-ancestor "$sha" refs/remotes/origin/main', source)
+        self.assertIn('scripts/gen-finance-client.sh --check-from-finance "$finance"', source)
 
     def verify_jar(self, root, cache_hit, content, curl_exit=0):
         jar = root / "openapi-generator-cli-test.jar"
