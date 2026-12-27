@@ -1909,6 +1909,9 @@ fn confirmed_host_channel(
         || slot["configured"] != true
         || slot["armed"] != true
         || slot["simulated"] != false
+        || !slot["entities"]
+            .as_array()
+            .is_some_and(|items| items.iter().filter(|item| item["id"] == account_id).count() == 1)
     {
         return false;
     }
@@ -1920,13 +1923,23 @@ fn confirmed_host_channel(
         return false;
     };
     if !valid_grant_ref(reference)
-        || !reference.starts_with("grant-live-")
+        || !reference.strip_prefix("grant-live-").is_some_and(|suffix| {
+            suffix.len() == 32
+                && suffix
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        })
         || grant["reference"] != reference
         || grant["accountId"] != account_id
     {
         return false;
     }
-    let ns = |field: &str| grant[field].as_str().and_then(|v| v.parse::<i64>().ok());
+    let ns = |field: &str| {
+        grant[field]
+            .as_str()
+            .filter(|value| value.len() == 19 && value.bytes().all(|c| c.is_ascii_digit()))
+            .and_then(|v| v.parse::<i64>().ok())
+    };
     let (Some(issued), Some(expiry)) = (ns("issuedNs"), ns("expiresNs")) else {
         return false;
     };
@@ -3236,11 +3249,11 @@ mod tests {
             "environment":"live", "masked_account_id":"live-a", "capital":"100",
             "risk_limits_digest":"a".repeat(64), "max_order_notional":"1",
             "max_gross_exposure":"10","max_daily_loss":"1","max_drawdown_bps":"25",
-            "live_grant_ref":"grant-live-synthetic"
+            "live_grant_ref":"grant-live-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
         }))
         .unwrap();
         let mut channels = json!({"live":{"targetAccountId":"live-a","configured":true,"armed":true,
-        "simulated":false,"liveGrant":{"accountId":"live-a","reference":"grant-live-synthetic",
+        "simulated":false,"entities":[{"id":"live-a"}],"liveGrant":{"accountId":"live-a","reference":"grant-live-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
         "issuedNs":"1799000000000000001","expiresNs":"1799000000000000999"}}});
         let now = 1799000000000000100;
         assert!(confirmed_host_channel(
@@ -3270,6 +3283,14 @@ mod tests {
             now
         ));
         channels["live"]["simulated"] = json!(false);
+        channels["live"]["entities"] = json!([]);
+        assert!(!confirmed_host_channel(
+            &channels,
+            "live-a",
+            &mut confirmation,
+            now
+        ));
+        channels["live"]["entities"] = json!([{"id":"live-a"}]);
         channels["live"]["liveGrant"]["reference"] = json!("grant-live-replaced");
         assert!(!confirmed_host_channel(
             &channels,
@@ -3281,8 +3302,7 @@ mod tests {
         confirmation.masked_account_id = "paper-a".to_owned();
         confirmation.live_grant_ref = None;
         confirmation.expires_ns = None;
-        channels["paper"] =
-            json!({"configured":true,"armed":true,"simulated":false,"targetAccountId":"paper-a"});
+        channels["paper"] = json!({"configured":true,"armed":true,"simulated":false,"entities":[{"id":"paper-a"}],"targetAccountId":"paper-a"});
         assert!(confirmed_host_channel(
             &channels,
             "paper-a",
