@@ -22,6 +22,19 @@ def load(name):
 
 
 class WorkflowTests(unittest.TestCase):
+    def test_docs_checks_the_merge_parent_and_reads_metadata_from_the_event_file(self):
+        workflow = load("docs-check.yml")
+        steps = workflow["jobs"]["docs"]["steps"]
+        checkout = next(step for step in steps if step.get("uses", "").startswith("actions/checkout@"))
+        self.assertEqual(checkout["with"]["fetch-depth"], "2")
+        self.assertNotIn("ref", checkout["with"])
+        self.assertNotIn("github.event.pull_request.body", str(workflow))
+        commands = [step.get("run", "") for step in steps]
+        self.assertTrue(any("test_docs_pr.py" in command for command in commands))
+        docs = next(command for command in commands if "ci-check.sh documentation" in command)
+        self.assertIn('os.environ["GITHUB_EVENT_PATH"]', docs)
+        self.assertIn('check_pr(event["pull_request"])', docs)
+
     def test_service_uses_documented_postgres_port_mapping_and_unambiguous_env(self):
         workflow = load("service.yml")
         self.assertIn("pull_request", workflow["on"])

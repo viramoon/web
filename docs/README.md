@@ -13,6 +13,12 @@
 
 `TBD` 必须紧跟待确认事项、确认依据或负责阶段，不能用空文件代替说明。组件说明见 service.yaml；进程实际加载 config/ 内 YAML，完整部署由 fertile 管理。
 
+## 初始化历史与文档检查
+
+首次初始化分支 `issue-1-init` 采用 [Web #1 方案 v2](https://github.com/viramoon/web/issues/1#issuecomment-6834604360)，取代正文 v1。当时只建立中文文档、仓库目录和最小文档检查 CI。预留目录只放 README，待定事项用 `TBD` 说明，不加入 Rust、Python、TypeScript、JavaScript 实现或构建配置。后续任务按各自 issue 的最新方案和模块文档执行。
+
+[文档工作流](../.github/workflows/docs-check.yml)从事件文件读取 PR 说明，检查 `Closes #<正整数>` 和“测试结果”。所有 PR 都检查必需文件、Markdown 和 YAML。对 `issue-<正整数>-init`，还要核对事件中的完整基准 SHA 与检出合并提交的第一父提交一致。[范围检查](../scripts/check_docs_pr.py)按两棵树的实际差异核对新旧路径和文件模式，只允许普通、不可执行的 `.md`、`.yaml`、`.yml` 文件。重命名按删除和新增分别检查。可在仓库根目录用 Python 3.12 运行 `python3 -B -m unittest discover -s tests -p test_docs_pr.py -v`。
+
 ## 系统共同约定
 
 | 仓库 | 在 fertile 系统中的职责 |

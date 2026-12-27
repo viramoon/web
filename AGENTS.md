@@ -2,12 +2,12 @@
 
 [Fertile 总览](https://github.com/viramoon/fertile/blob/main/docs/agent-map.md) · [Web 模块与验证](docs/agent-map.md) · [Finance 数学索引](https://github.com/viramoon/finance/blob/main/docs/math-index.md) · [研究资料导入](docs/library.md) · [从卡片到报告](docs/studies.md)
 
-本规范从初始化 PR 起生效。开始工作先读本文件、关联 issue 的最新方案和本仓库文档；issue #1 的「方案 v2」优先于正文 v1。
+开始工作先读本文件、关联 issue 的最新方案和本仓库文档。
 
 ## 任务与交付
 
 - 一个任务对应一个 issue；一个 agent 会话只做一个 issue，越界改动另开 issue。
-- 分支命名为 `issue-<号>-<简述>`；本次初始化使用 `issue-1-init`。禁止直接推送 `main`，所有变更必须走 PR，CI 必须通过后才能合并。
+- 分支命名为 `issue-<号>-<简述>`。禁止直接推送 `main`，所有变更必须走 PR，CI 必须通过后才能合并。
 - 开发中测出的问题在本分支修复到测试通过，不另开 issue；issue 只记录需求和现网问题。
 - PR 描述必须含 `Closes #<号>`、改动说明、测试结果以及开发中问题的解决过程。逐条核对 issue 的验收标准。
 - 代码变更必须在同一个 PR 同步更新文档；仓库文档是当前事实（current truth），仓库之外不维护第二份文档。
@@ -21,11 +21,7 @@
 - finance、web 的价格、数量、金额等交易相关数值必须用精确类型（定点 / Decimal / 项目领域类型），不用浮点；跨接口传输也必须保留精度。
 - 本仓库专属 Codex skill 放在 `.agents/skills/<名字>/SKILL.md`，元数据必含 `name` 和 `description`；通用 skill 在 [agent](https://github.com/viramoon/agent/tree/main/skills) 维护，不在各仓库复制。
 
-## 初始化范围与校验
-
-以下范围仅适用于初始化分支。后续实现按各自 issue 最新方案、上面的硬规则及当前模块文档执行。
-
-issue #1 只写中文文档和仓库组织结构，允许最小文档检查 CI；不写 Rust / Python / TypeScript / JavaScript 实现，不添加 Cargo.toml、package.json、pyproject 等构建配置。未来目录只放 README 说明，未定项写 `TBD` 并说明要填什么，不能把设计占位当成已运行的能力。
+## 提交前校验
 
 提交前检查必需文件、非空内容、相对链接、YAML 格式、文档一致性和 `git diff --check`；PR 上的文档检查必须通过。详细知识放置规则见 [docs/README.md](docs/README.md)。
 
