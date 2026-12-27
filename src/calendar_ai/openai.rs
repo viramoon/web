@@ -3,11 +3,12 @@ use reqwest::{Client, redirect::Policy};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::{path::PathBuf, time::Duration};
+use std::time::Duration;
 use url::Url;
 use zeroize::Zeroizing;
 
-use super::{COVERAGE_DAYS, EventProvider, PullError};
+use super::{COVERAGE_DAYS, CalendarProviderSettings, EventProvider, PullError, usage};
+use crate::database::Database;
 use crate::market_event::{
     MarketEvent, MarketEventImpact, MarketEventKind, MarketEventScope, MarketEventSource,
     MarketEventStatus,
@@ -47,24 +48,29 @@ const CATEGORIES: &[&str] = &[
     "protocol_or_governance",
 ];
 
-pub(super) struct OpenAi {
+pub(super) struct OpenAi<'a> {
     client: Client,
-    key_file: PathBuf,
-    model: String,
+    config: &'a CalendarProviderSettings,
+    db: &'a Database,
+    model: &'a str,
 }
 
-impl OpenAi {
-    pub(super) fn new(key_file: PathBuf, model: String) -> Result<Self, PullError> {
+impl<'a> OpenAi<'a> {
+    pub(super) fn new(
+        config: &'a CalendarProviderSettings,
+        db: &'a Database,
+    ) -> Result<Self, PullError> {
         let client = Client::builder()
             .redirect(Policy::none())
             .retry(reqwest::retry::never())
             .timeout(Duration::from_secs(45))
             .build()
-            .map_err(|_| PullError)?;
+            .map_err(|_| PullError::Other)?;
         Ok(Self {
             client,
-            key_file,
-            model,
+            config,
+            db,
+            model: config.model.as_deref().ok_or(PullError::Other)?,
         })
     }
 }
@@ -198,14 +204,14 @@ fn convert(row: Candidate, now: DateTime<Utc>) -> Option<MarketEvent> {
 
 pub(super) fn response_text(value: &Value) -> Result<&str, PullError> {
     if value["status"] != "completed" {
-        return Err(PullError);
+        return Err(PullError::Other);
     }
-    let output = value["output"].as_array().ok_or(PullError)?;
+    let output = value["output"].as_array().ok_or(PullError::Other)?;
     if !output
         .iter()
         .any(|item| item["type"] == "web_search_call" && item["status"] == "completed")
     {
-        return Err(PullError);
+        return Err(PullError::Other);
     }
     output
         .iter()
@@ -217,7 +223,7 @@ pub(super) fn response_text(value: &Value) -> Result<&str, PullError> {
                 .then(|| content["text"].as_str())
                 .flatten()
         })
-        .ok_or(PullError)
+        .ok_or(PullError::Other)
 }
 
 pub(super) fn parse_response(
@@ -225,9 +231,9 @@ pub(super) fn parse_response(
     now: DateTime<Utc>,
 ) -> Result<Vec<MarketEvent>, PullError> {
     let text = response_text(value)?;
-    let rows: Results = serde_json::from_str(text).map_err(|_| PullError)?;
+    let rows: Results = serde_json::from_str(text).map_err(|_| PullError::Other)?;
     if rows.events.len() > 80 {
-        return Err(PullError);
+        return Err(PullError::Other);
     }
     let has_candidates = !rows.events.is_empty();
     let mut events = rows
@@ -236,28 +242,58 @@ pub(super) fn parse_response(
         .filter_map(|event| convert(event, now))
         .collect::<Vec<_>>();
     if has_candidates && events.is_empty() {
-        return Err(PullError);
+        return Err(PullError::Other);
     }
     events.sort_by(|a, b| a.starts_at.cmp(&b.starts_at).then_with(|| a.id.cmp(&b.id)));
     events.dedup_by(|a, b| a.id == b.id);
     Ok(events)
 }
 
-impl OpenAi {
+impl OpenAi<'_> {
     pub(super) async fn key(&self) -> Result<Zeroizing<String>, PullError> {
-        let key_path = self.key_file.clone();
-        let key = tokio::task::spawn_blocking(move || super::evidence::private_file(&key_path))
-            .await
-            .map_err(|_| PullError)?
-            .map_err(|_| PullError)?;
-        let text = key.trim();
-        if text.len() < 12 || text.len() > 1024 || text.chars().any(char::is_whitespace) {
-            return Err(PullError);
-        }
-        Ok(key)
+        read_key(self.config).await
     }
 
-    pub(super) async fn send(&self, key: &str, request: &Value) -> Result<Value, &'static str> {
+    pub(super) async fn send(
+        &self,
+        key: &str,
+        request: &Value,
+        deadline: Option<DateTime<Utc>>,
+    ) -> Result<Value, &'static str> {
+        usage::track(self.db, self.config, deadline, || {
+            self.request(key, request)
+        })
+        .await
+    }
+}
+
+pub(super) async fn read_key(
+    config: &CalendarProviderSettings,
+) -> Result<Zeroizing<String>, PullError> {
+    let key_path = config.key_file.clone().ok_or(PullError::Other)?;
+    let key = tokio::task::spawn_blocking(move || super::evidence::private_file(&key_path))
+        .await
+        .map_err(|_| PullError::Other)?
+        .map_err(|_| PullError::Other)?;
+    let text = key.trim();
+    if text.len() < 12 || text.len() > 1024 || text.chars().any(char::is_whitespace) {
+        return Err(PullError::Other);
+    }
+    Ok(key)
+}
+
+fn limit_error(bytes: &[u8]) -> &'static str {
+    if serde_json::from_slice::<Value>(bytes)
+        .is_ok_and(|value| value["error"]["code"] == "credit_balance_exhausted")
+    {
+        "credit_balance_exhausted"
+    } else {
+        "rate_limited"
+    }
+}
+
+impl OpenAi<'_> {
+    async fn request(&self, key: &str, request: &Value) -> Result<Value, &'static str> {
         let mut response = self
             .client
             .post(API)
@@ -272,10 +308,8 @@ impl OpenAi {
                     "request_failed"
                 }
             })?;
-        if response.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
-            return Err("rate_limited");
-        }
-        if !response.status().is_success() {
+        let limited = response.status() == reqwest::StatusCode::TOO_MANY_REQUESTS;
+        if !limited && !response.status().is_success() {
             return Err("request_failed");
         }
         let mut bytes = Vec::new();
@@ -285,24 +319,40 @@ impl OpenAi {
             }
             bytes.extend_from_slice(&chunk);
         }
+        if limited {
+            return Err(limit_error(&bytes));
+        }
         serde_json::from_slice(&bytes).map_err(|_| "invalid_response")
     }
 
     pub(super) fn model(&self) -> &str {
-        &self.model
+        self.model
     }
 }
 
-impl EventProvider for OpenAi {
+impl EventProvider for OpenAi<'_> {
     async fn pull(&self, now: DateTime<Utc>) -> Result<Vec<MarketEvent>, PullError> {
         let key = self.key().await?;
-        if super::month_window(Utc::now()).0 != super::month_window(now).0 {
-            return Err(PullError);
-        }
         let body = self
-            .send(&key, &query(&self.model, now))
+            .send(&key, &query(self.model, now), None)
             .await
-            .map_err(|_| PullError)?;
+            .map_err(|reason| match reason {
+                "credit_balance_exhausted" => PullError::Exhausted,
+                _ => PullError::Other,
+            })?;
         parse_response(&body, now)
     }
+}
+
+#[test]
+fn only_explicit_credit_errors_mark_the_balance_exhausted() {
+    assert_eq!(
+        limit_error(br#"{"error":{"code":"credit_balance_exhausted"}}"#),
+        "credit_balance_exhausted"
+    );
+    assert_eq!(
+        limit_error(br#"{"error":{"code":"rate_limit_exceeded"}}"#),
+        "rate_limited"
+    );
+    assert_eq!(limit_error(b""), "rate_limited");
 }

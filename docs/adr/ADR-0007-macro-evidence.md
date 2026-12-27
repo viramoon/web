@@ -1,6 +1,6 @@
 # ADR-0007 公告候选检索与日历共用额度
 
-状态为已采纳。2026-12-26 适用于 [Web #178](https://github.com/viramoon/web/issues/178) 的本机任务。
+月度预留决策已由 [ADR-0008](ADR-0008-openai-usage.md) 取代，候选复核与交接规则继续适用。原决策于 2026-12-26 采纳，适用于 [Web #178](https://github.com/viramoon/web/issues/178) 的本机任务。
 
 ## 背景
 

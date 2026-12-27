@@ -394,6 +394,8 @@ W5 升级时，停下旧 notifier，保留迁移前快照，在共用 PostgreSQL
 
 [策略与研究接口](docs/api.md#策略与研究)
 
-## 公告前证据与共享额度
+## 公告候选与 OpenAI 用量
 
-升级前备份数据库并记录 UTC 当月已预留额，执行 `web migrate` 后核对 `20261226010000` 和原累计。先核对 `WEB_OPENAI_RATE_CARD`，再分别恢复常规日历和事件调度。遇到 `budget_exhausted` 时暂停重试，核对项目侧账单和其他用途预留。遇到 `ledger_unavailable` 时保持停付费状态，确认数据库可用后用原任务恢复。官方采集和手工复核可继续进行。交接、撤权和恢复旧库步骤见[本机操作手册](docs/macro-evidence.md)。
+1. 暂停外部日历和公告检索，备份数据库。执行 `web migrate`，核对 SQLx 迁移 `20261228000000` 和[运行角色权限](docs/database.md#公告候选和每日用量)。旧月限造成的暂停会解除，原预留表只留作历史记录。
+2. 两类请求都已取消本地月限。恢复前核对项目余额、费用告警、模型和 `WEB_OPENAI_RATE_CARD`。日历的 `budget_exhausted=true` 仅表示上游明确报告余额耗尽，下一次拉取仍按四小时间隔进行。`ledger_unavailable` 时先核对数据库连接和权限，再用原任务检查已有结果。
+3. 给只读进程提供 `DATABASE_URL` 后执行 `web openai-usage`，查看前 30 个完整 UTC 日的 JSON 数组。先看 `unknown_attempts`，有未知请求时 `estimated_usd` 只覆盖已计量部分。项目总费用以提供方账单为准。[字段、估算与回退](docs/macro-evidence.md#查询最近-30-天)

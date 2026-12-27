@@ -283,6 +283,8 @@ Cookie 使用 `HttpOnly; Secure; SameSite=Strict; Path=/`，作用域为当前�
 
 `coverage` 分市场列出日历或规则的支持区间及来源。交易所日历未覆盖的日期不推定开市、休市或到期例外。服务运行时只使用固定核验的日历日期和 IANA 时区规则，无需实时行情、账户、远程日历或 AI 请求。[NYSE](https://www.nyse.com/trade/hours-calendars) · [SIFMA](https://www.sifma.org/resources/general/holiday-schedule) · [Cboe 期权日历](https://www.cboe.com/about/hours/us-options/) · [Cboe VX 规格](https://www.cboe.com/tradable_products/vix/vix_futures/specifications/) · [美国夏令时](https://www.nist.gov/pml/time-and-frequency-division/popular-links/daylight-saving-time-dst) · [Hyperliquid](https://hyperliquid.gitbook.io/hyperliquid-docs/trading/funding) · [Binance](https://www.binance.com/en/support/faq/detail/360033525031)
 
+管理员通过 `GET /api/v1/market/calendar/external` 读取外部候选缓存。读取不会触发收费请求。`budget_exhausted` 仅在上游返回 HTTP 429 和 `credit_balance_exhausted` 时为真。其他 429 按普通拉取失败处理。两种情况均保留已有缓存，下一次拉取仍遵循四小时间隔。[本机用量查询](macro-evidence.md#查询最近-30-天)
+
 以下路径使用 `/api/v1` 前缀。W2a 读取与流只允许管理员会话或 bearer，响应含 `Cache-Control: no-store`。浏览器会话的跨源请求被拒绝，WebSocket 会话握手还要求明确的同源 `Origin`。REST 行情和自选读取每分钟共享 120 次额度，超额返回 429 和 `Retry-After`。自选和 focus 写入沿用 W1 写额度，浏览器会话必须提供同源 `Origin` 和 `X-CSRF-Token`。
 
 | 路径 | F10a 读取语义 |

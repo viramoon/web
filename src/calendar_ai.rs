@@ -6,7 +6,7 @@ use axum::{
     response::{IntoResponse, Response},
     routing::get,
 };
-use chrono::{DateTime, Datelike, Days, Months, NaiveDate, Utc};
+use chrono::{DateTime, Days, Utc};
 use serde::Serialize;
 use serde_json::Value;
 use sqlx::types::Json as DbJson;
@@ -18,14 +18,15 @@ use uuid::Uuid;
 pub use crate::config::CalendarProviderSettings;
 use crate::{
     AppState, api_error,
-    config::CALENDAR_MONTHLY_LIMIT,
     database::{Database, background_query},
     market_event::MarketEvent,
 };
 
 mod evidence;
 mod openai;
+mod usage;
 pub use evidence::run_evidence;
+pub use usage::daily_usage;
 
 pub(crate) const PATH: &str = "/api/v1/market/calendar/external";
 const MAXIMUM_FEED_AGE_HOURS: i64 = 12;
@@ -36,7 +37,10 @@ trait EventProvider {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct PullError;
+enum PullError {
+    Other,
+    Exhausted,
+}
 
 #[derive(Serialize, ToSchema, PartialEq, Eq, Debug)]
 #[serde(rename_all = "snake_case")]
@@ -134,50 +138,7 @@ async fn db_feed(db: &Database) -> Result<SavedFeed, sqlx::Error> {
     })
 }
 
-fn month_window(now: DateTime<Utc>) -> (NaiveDate, DateTime<Utc>) {
-    let month = now
-        .date_naive()
-        .with_day(1)
-        .expect("every month has a first day");
-    let next = month
-        .checked_add_months(Months::new(1))
-        .expect("current date is representable");
-    (
-        month,
-        next.and_hms_opt(0, 0, 0).expect("midnight").and_utc(),
-    )
-}
-
-/// Serialize calendar and evidence costs on the same UTC month row, even
-/// on first use. Never release a reservation following an uncertain response.
-async fn book(
-    transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
-    month: NaiveDate,
-    ceiling: i64,
-    limit: i64,
-) -> Result<Option<i64>, sqlx::Error> {
-    if !(1..=CALENDAR_MONTHLY_LIMIT).contains(&ceiling)
-        || !(0..=CALENDAR_MONTHLY_LIMIT).contains(&limit)
-        || ceiling > limit
-    {
-        return Ok(None);
-    }
-    sqlx::query_scalar(
-        "INSERT INTO app.market_calendar_budget (month_start, reserved_microusd) VALUES ($1, $2)
-         ON CONFLICT (month_start) DO UPDATE
-         SET reserved_microusd = app.market_calendar_budget.reserved_microusd + EXCLUDED.reserved_microusd
-         WHERE app.market_calendar_budget.reserved_microusd + EXCLUDED.reserved_microusd <= $3
-         RETURNING reserved_microusd",
-    )
-    .bind(month).bind(ceiling).bind(limit).fetch_optional(&mut **transaction).await
-}
-
-async fn reserve(
-    db: &Database,
-    now: DateTime<Utc>,
-    ceiling: i64,
-    limit: i64,
-) -> Result<Option<Uuid>, sqlx::Error> {
+async fn reserve(db: &Database, now: DateTime<Utc>) -> Result<Option<Uuid>, sqlx::Error> {
     let mut connection = db.transaction_connection().await?;
     let mut transaction = connection.begin().await?;
     sqlx::query(
@@ -195,29 +156,11 @@ async fn reserve(
         transaction.commit().await?;
         return Ok(None);
     }
-    let (month, next_month) = month_window(now);
-    let booked = book(&mut transaction, month, ceiling, limit).await?;
-    let attempt = if booked.is_some() {
-        let id = Uuid::new_v4();
-        sqlx::query("UPDATE app.market_calendar_external SET next_pull_at = $1::timestamptz + interval '4 hours', attempt_id = $2 WHERE singleton")
-            .bind(now).bind(id).execute(&mut *transaction).await?;
-        Some(id)
-    } else {
-        sqlx::query("UPDATE app.market_calendar_external SET next_pull_at = $1, outcome = 'budget_exhausted' WHERE singleton")
-            .bind(next_month).execute(&mut *transaction).await?;
-        None
-    };
+    let attempt = Uuid::new_v4();
+    sqlx::query("UPDATE app.market_calendar_external SET next_pull_at = $1::timestamptz + interval '4 hours', attempt_id = $2 WHERE singleton")
+        .bind(now).bind(attempt).execute(&mut *transaction).await?;
     transaction.commit().await?;
-    if let Some(reserved_microusd) = booked
-        && limit - reserved_microusd <= CALENDAR_MONTHLY_LIMIT / 5
-    {
-        tracing::warn!(
-            reserved_microusd,
-            available_microusd = limit - reserved_microusd,
-            "calendar and macro budget at eighty percent or above"
-        );
-    }
-    Ok(attempt)
+    Ok(Some(attempt))
 }
 
 async fn finish(
@@ -239,8 +182,10 @@ async fn finish(
             sqlx::query("UPDATE app.market_calendar_external SET events = $2, fetched_at = $3, outcome = 'ready', attempt_id = NULL WHERE singleton AND attempt_id = $1")
                 .bind(attempt).bind(DbJson(events)).bind(fetched_at).execute(&mut *connection).await?
         }
-        Err(_) => sqlx::query("UPDATE app.market_calendar_external SET outcome = 'failed', attempt_id = NULL WHERE singleton AND attempt_id = $1")
-            .bind(attempt).execute(&mut *connection).await?,
+        Err(error) => sqlx::query("UPDATE app.market_calendar_external SET outcome = $2, attempt_id = NULL WHERE singleton AND attempt_id = $1")
+            .bind(attempt)
+            .bind(if error == PullError::Exhausted {"budget_exhausted"} else {"failed"})
+            .execute(&mut *connection).await?,
     };
     Ok(())
 }
@@ -249,10 +194,8 @@ async fn refresh<P: EventProvider>(
     db: &Database,
     provider: &P,
     now: DateTime<Utc>,
-    ceiling: i64,
-    limit: i64,
 ) -> Result<(), sqlx::Error> {
-    if let Some(attempt) = background_query(reserve(db, now, ceiling, limit)).await?? {
+    if let Some(attempt) = background_query(reserve(db, now)).await?? {
         let result = provider.pull(now).await;
         background_query(finish(db, attempt, now, result)).await??;
     }
@@ -267,11 +210,7 @@ pub async fn run(
     if !config.enabled() {
         return;
     }
-    let (Some(key_file), Some(model)) = (config.key_file.clone(), config.model.clone()) else {
-        return;
-    };
-    let limit = CALENDAR_MONTHLY_LIMIT - config.other_reserved;
-    let Ok(provider) = openai::OpenAi::new(key_file, model) else {
+    let Ok(provider) = openai::OpenAi::new(&config, &db) else {
         return;
     };
     let mut timer = tokio::time::interval(POLL_EVERY);
@@ -282,17 +221,17 @@ pub async fn run(
             _ = timer.tick() => {},
         }
         let now = Utc::now();
-        let Some(ceiling) = config.ceiling(now) else {
+        if !config.valid_at(now) {
             return;
-        };
-        // Do not debit a disconnected provider. The key is opened again
+        }
+        // Do not claim a slot for a disconnected provider. The key is opened again
         // just before dispatch so key rotation still takes effect.
         if provider.key().await.is_err() {
             continue;
         }
         tokio::select! {
             _ = shutdown.wait_for(|stop| *stop) => break,
-            result = refresh(&db, &provider, now, ceiling,limit) => if result.is_err() {
+            result = refresh(&db, &provider, now) => if result.is_err() {
                 tracing::warn!("external calendar storage unavailable");
             },
         }
