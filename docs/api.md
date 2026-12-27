@@ -583,6 +583,6 @@ PUT 提交含 `until` 与 `reason` 的 JSON。截止时间使用带时区的 RFC
 
 ### 受管生产机配置页
 
-生产机启用 `WEB_PRODUCTION_DIR` 和规范 HTTPS `WEB_PUBLIC_ORIGIN` 后，持有者从「接口设置」进入同站 `/manage/production/`。该页面和固定的样式、脚本来自当前发布的 `fertile/deploy/setup`。只接受有效的同站管理会话，不接受裸 Bearer，不使用公开的 8091 代理。页面专用的 `POST /manage/production/action` 要求 Origin、会话 Cookie、CSRF 和 JSON，正文包含 `action`、`args`、`revision` 与敏感变更的 `confirmation`。Web 只接受列明的操作，服务端生成本次会话的绑定摘要。主机再次检查绑定、版本及敏感动作的管理密钥，处理凭据、存储、备份恢复与启停。页面及操作结果均不缓存。
+生产机启动器核验标记后下发 `WEB_HOST_SETUP_DIR`。此目录仅连接主机管理服务，原雷达的 `WEB_PRODUCTION_DIR` 无法单独启用配置权限。两者同时存在时路径须一致。启用规范 HTTPS `WEB_PUBLIC_ORIGIN` 后，生产摘要的成功响应带有 `X-Fertile-Production-Console: v1` 能力标记，持有者从「接口设置」进入同站 `/manage/production/`。该页面和固定的样式、脚本来自当前发布的 `fertile/deploy/setup`。只接受有效的同站管理会话，不接受裸 Bearer，不使用公开的 8091 代理。页面专用的 `POST /manage/production/action` 要求 Origin、会话 Cookie、CSRF 和 JSON，正文包含 `action`、`args`、`revision` 与敏感变更的 `confirmation`。Web 只接受列明的操作，服务端生成本次会话的绑定摘要。主机再次检查绑定、版本及敏感动作的管理密钥，处理凭据、存储、备份恢复与启停。页面及操作结果均不缓存。
 
 Web 与主机服务同一运行用户。目录须为 0700，`holder.sock` 须为 0600。主机停用、旧版未接入或权限不符时拒绝操作。出现超时先回读状态及配置版本，禁止自动重交写入。登录本身不授予实盘权限。配套主机安装和本机维护见 [Fertile 操作手册](https://github.com/viramoon/fertile/blob/main/ops/host-setup.md)。

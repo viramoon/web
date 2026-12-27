@@ -904,6 +904,7 @@ async fn holder_pages_and_actions_require_the_same_https_session() {
     let listener = tokio::net::UnixListener::bind(&socket).unwrap();
     std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600)).unwrap();
     Arc::make_mut(&mut state.config).ops.production_dir = Some(run);
+    Arc::make_mut(&mut state.config).holder_enabled = true;
     let app = router(state);
     for request in [
         Request::get(PAGE),
@@ -931,6 +932,14 @@ async fn holder_pages_and_actions_require_the_same_https_session() {
         .to_owned();
     let session = response_json(response).await;
     let csrf = session["csrf_token"].as_str().unwrap();
+    let status = send(
+        &app,
+        Request::get(crate::ops::PRODUCTION).header(header::COOKIE, &cookie),
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(status.status(), StatusCode::OK);
+    assert_eq!(status.headers()["x-fertile-production-console"], "v1");
     let get = || Request::get(PAGE).header(header::COOKIE, &cookie);
     let response = send(&app, get(), Body::empty()).await;
     assert_eq!(response.status(), StatusCode::OK);

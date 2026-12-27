@@ -514,6 +514,10 @@ async fn request_controls(State(s): State<AppState>, mut req: Request, next: Nex
         | Method::TRACE => req.method().as_str(),
         _ => "OTHER",
     };
+    let holder_console = path == ops::PRODUCTION
+        && s.config.holder_enabled
+        && s.config.ops.production_dir.is_some()
+        && s.config.security.public_origin.is_some();
     let span = tracing::info_span!("http", request_id = %id, method, path);
     let id = HeaderValue::from_str(&id.to_string()).expect("UUID is valid ASCII");
     req.headers_mut().insert("x-request-id", id.clone());
@@ -546,6 +550,12 @@ async fn request_controls(State(s): State<AppState>, mut req: Request, next: Nex
             latency_ms = start.elapsed().as_millis() as u64,
             "request complete"
         );
+        if holder_console && response.status().is_success() {
+            response.headers_mut().insert(
+                "x-fertile-production-console",
+                HeaderValue::from_static("v1"),
+            );
+        }
         response.headers_mut().insert("x-request-id", id);
         if no_store {
             response

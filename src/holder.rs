@@ -47,7 +47,7 @@ async fn asset(
     route: MatchedPath,
     RawQuery(query): RawQuery,
 ) -> Response {
-    if query.is_some() || s.config.ops.production_dir.is_none() {
+    if query.is_some() || !s.config.holder_enabled || s.config.ops.production_dir.is_none() {
         return offline();
     }
     let (file, mime) = match route.as_str() {
@@ -188,6 +188,9 @@ async fn action(
     };
     if !supported(&command.action) || !command.args.get().starts_with('{') {
         return error(StatusCode::BAD_REQUEST, "invalid");
+    }
+    if !s.config.holder_enabled {
+        return offline();
     }
     let binding = match s.write_access.holder_session(&headers, true) {
         Ok(binding) => binding,
