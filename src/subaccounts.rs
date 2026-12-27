@@ -1890,6 +1890,59 @@ pub(crate) async fn bind(
     .await
 }
 
+// The host has already issued the permit and committed the Live grant to the
+// Finance ledger. A browser is not an issuer. Its reference only names the
+// permit it saw, so a replacement permit cannot arm an old confirmation.
+fn confirmed_host_channel(
+    channels: &Value,
+    account_id: &str,
+    confirmation: &mut ExecutionModeConfirmation,
+    now: i64,
+) -> bool {
+    let environment = confirmation.environment.as_str();
+    let Some(slot) = channels.get(environment) else {
+        return false;
+    };
+    if !matches!(environment, "paper" | "live")
+        || confirmation.masked_account_id != account_id
+        || slot["targetAccountId"] != account_id
+        || slot["configured"] != true
+        || slot["armed"] != true
+        || slot["simulated"] != false
+    {
+        return false;
+    }
+    if environment == "paper" {
+        return confirmation.live_grant_ref.is_none() && confirmation.expires_ns.is_none();
+    }
+    let grant = &slot["liveGrant"];
+    let Some(reference) = confirmation.live_grant_ref.as_deref() else {
+        return false;
+    };
+    if !valid_grant_ref(reference)
+        || !reference.starts_with("grant-live-")
+        || grant["reference"] != reference
+        || grant["accountId"] != account_id
+    {
+        return false;
+    }
+    let ns = |field: &str| grant[field].as_str().and_then(|v| v.parse::<i64>().ok());
+    let (Some(issued), Some(expiry)) = (ns("issuedNs"), ns("expiresNs")) else {
+        return false;
+    };
+    if issued <= 0
+        || issued > now
+        || expiry <= now
+        || expiry - issued > MAX_LIVE_TTL_NS
+        || confirmation.expires_ns.is_some_and(|v| v != expiry)
+    {
+        return false;
+    }
+    // Retain exact i64 precision for the subsequent Finance ledger comparison.
+    confirmation.expires_ns = Some(expiry);
+    true
+}
+
 fn verify_execution_confirmation(
     account_id: &str,
     req: &GatewaySetExecutionModeRequest,
@@ -2138,7 +2191,7 @@ pub(crate) async fn set_execution_mode(
         Ok(None) => unreachable!(),
         Err(resp) => return resp.into_response(),
     };
-    let req: GatewaySetExecutionModeRequest = match parse_strict_json(body) {
+    let mut req: GatewaySetExecutionModeRequest = match parse_strict_json(body) {
         Ok(v) => v,
         Err(resp) => return resp.into_response(),
     };
@@ -2181,6 +2234,39 @@ pub(crate) async fn set_execution_mode(
         );
     }
 
+    let managed = state.config.ops.production_dir.is_some();
+    if managed && req.live_grant.is_some() {
+        return api_error(
+            StatusCode::FORBIDDEN,
+            "host_grant_required",
+            "Only the production host can issue a temporary grant",
+        );
+    }
+    if managed
+        && req.mode == "execution_enabled"
+        && let Some(conf) = req.confirmation.as_mut()
+        && conf.environment != "simulate"
+    {
+        let Some(channels) = crate::holder::current_channels(&state, &headers).await else {
+            return api_error(
+                StatusCode::FORBIDDEN,
+                "host_channel_unknown",
+                "Check the production host channel before enabling execution",
+            );
+        };
+        if !confirmed_host_channel(
+            &channels,
+            &account_id,
+            conf,
+            Utc::now().timestamp_nanos_opt().unwrap_or(i64::MAX),
+        ) {
+            return api_error(
+                StatusCode::FORBIDDEN,
+                "host_channel_mismatch",
+                "Confirm the current permit for this channel and account",
+            );
+        }
+    }
     let request_sha256 = match sha256_json("set_execution_mode", &account_id, &req) {
         Ok(h) => h,
         Err(resp) => return resp.into_response(),
@@ -2234,7 +2320,7 @@ pub(crate) async fn set_execution_mode(
                     Ok(verified_meta) => {
                         ctx.confirmation_metadata = verified_meta;
                     }
-                    Err((status, code, msg)) if !already_armed => {
+                    Err((status, code, msg)) if managed || !already_armed => {
                         let _ = append_audit_row(
                             &state,
                             &ctx,
@@ -3142,6 +3228,74 @@ mod tests {
             verify_execution_confirmation("live_main", &req, &live_conf, &entity).unwrap_err();
         assert_eq!(mismatch.0, StatusCode::CONFLICT);
         assert_eq!(mismatch.1, "confirmation_mismatch");
+    }
+
+    #[test]
+    fn holder_permit_is_scoped_and_expiry_is_not_rounded() {
+        let mut confirmation: ExecutionModeConfirmation = serde_json::from_value(json!({
+            "environment":"live", "masked_account_id":"live-a", "capital":"100",
+            "risk_limits_digest":"a".repeat(64), "max_order_notional":"1",
+            "max_gross_exposure":"10","max_daily_loss":"1","max_drawdown_bps":"25",
+            "live_grant_ref":"grant-live-synthetic"
+        }))
+        .unwrap();
+        let mut channels = json!({"live":{"targetAccountId":"live-a","configured":true,"armed":true,
+        "simulated":false,"liveGrant":{"accountId":"live-a","reference":"grant-live-synthetic",
+        "issuedNs":"1799000000000000001","expiresNs":"1799000000000000999"}}});
+        let now = 1799000000000000100;
+        assert!(confirmed_host_channel(
+            &channels,
+            "live-a",
+            &mut confirmation,
+            now
+        ));
+        assert_eq!(confirmation.expires_ns, Some(1799000000000000999));
+        assert!(!confirmed_host_channel(
+            &channels,
+            "live-b",
+            &mut confirmation,
+            now
+        ));
+        assert!(!confirmed_host_channel(
+            &channels,
+            "live-a",
+            &mut confirmation,
+            now + 899
+        ));
+        channels["live"]["simulated"] = json!(true);
+        assert!(!confirmed_host_channel(
+            &channels,
+            "live-a",
+            &mut confirmation,
+            now
+        ));
+        channels["live"]["simulated"] = json!(false);
+        channels["live"]["liveGrant"]["reference"] = json!("grant-live-replaced");
+        assert!(!confirmed_host_channel(
+            &channels,
+            "live-a",
+            &mut confirmation,
+            now
+        ));
+        confirmation.environment = "paper".to_owned();
+        confirmation.masked_account_id = "paper-a".to_owned();
+        confirmation.live_grant_ref = None;
+        confirmation.expires_ns = None;
+        channels["paper"] =
+            json!({"configured":true,"armed":true,"simulated":false,"targetAccountId":"paper-a"});
+        assert!(confirmed_host_channel(
+            &channels,
+            "paper-a",
+            &mut confirmation,
+            now
+        ));
+        channels["paper"]["armed"] = json!(false);
+        assert!(!confirmed_host_channel(
+            &channels,
+            "paper-a",
+            &mut confirmation,
+            now
+        ));
     }
 
     #[test]

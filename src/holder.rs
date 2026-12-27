@@ -227,3 +227,16 @@ async fn action(
         None => offline(),
     }
 }
+
+/// Re-read the host under this holder's session. No grant is created here.
+pub(crate) async fn current_channels(s: &AppState, headers: &HeaderMap) -> Option<Value> {
+    let binding = s.write_access.holder_session(headers, true).ok()?;
+    let dir = s.config.ops.production_dir.as_deref()?;
+    let payload = serde_json::to_vec(&json!({
+        "binding": binding, "action": "status", "args": {}, "revision": "", "confirmation": null
+    }))
+    .ok()?;
+    let mut result = exchange(dir, &payload).await?;
+    s.write_access.holder_session(headers, true).ok()?;
+    Some(result.get_mut("status")?.get_mut("channels")?.take())
+}

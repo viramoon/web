@@ -586,3 +586,9 @@ PUT 提交含 `until` 与 `reason` 的 JSON。截止时间使用带时区的 RFC
 生产机启用 `WEB_PRODUCTION_DIR` 和规范 HTTPS `WEB_PUBLIC_ORIGIN` 后，持有者从「接口设置」进入同站 `/manage/production/`。该页面和固定的样式、脚本来自当前发布的 `fertile/deploy/setup`。只接受有效的同站管理会话，不接受裸 Bearer，不使用公开的 8091 代理。页面专用的 `POST /manage/production/action` 要求 Origin、会话 Cookie、CSRF 和 JSON，正文包含 `action`、`args`、`revision` 与敏感变更的 `confirmation`。Web 只接受列明的操作，服务端生成本次会话的绑定摘要。主机再次检查绑定、版本及敏感动作的管理密钥，处理凭据、存储、备份恢复与启停。页面及操作结果均不缓存。
 
 Web 与主机服务同一运行用户。目录须为 0700，`holder.sock` 须为 0600。主机停用、旧版未接入或权限不符时拒绝操作。出现超时先回读状态及配置版本，禁止自动重交写入。登录本身不授予实盘权限。配套主机安装和本机维护见 [Fertile 操作手册](https://github.com/viramoon/fertile/blob/main/ops/host-setup.md)。
+
+### 受管生产机的通道许可核对
+
+启用 `WEB_PRODUCTION_DIR` 后，Paper 与 Live 从 `/manage/production/` 独立授权。Web 仅在持有者会话下向主机读取本次选定的通道和实体账户。目标不符、模拟状态、已撤销、过期或未得到主机回执都会拒绝开启。降级及停止新单仍保持可用。
+
+受管模式拒绝浏览器提供的 `live_grant` 签发载荷。Live 在确认中回传本机许可引用 `live_grant_ref`，`expires_ns` 可留空，若传入必须精确一致。网关使用主机的整数纳秒期限与 Finance 已登记的有效许可再次核对，保留计划版本、资金、父子风控和审计检查。刷新状态后才能确认生效。回执未知时先查询原目标，用原幂等键对账，不能换账户重发。其他部署的原有接口契约保持不变。
