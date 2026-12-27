@@ -11,6 +11,7 @@ mod decisions;
 mod delivery_attempt;
 mod events;
 pub mod finance;
+mod holder;
 mod integrations;
 mod market;
 mod market_calendar;
@@ -348,6 +349,10 @@ async fn check_access(State(s): State<AppState>, req: Request, next: Next) -> Re
     let path = matched_path(&req).unwrap_or_default();
     let headers = req.headers();
     let access = match (req.method(), path) {
+        (method, path) if path.starts_with("/manage/production/") => s
+            .write_access
+            .holder_session(headers, method == Method::POST)
+            .map(|_| ()),
         (&Method::GET | &Method::HEAD, path) if is_stream(path) => s.write_access.authorize_stream(
             headers,
             matches!(path, market_stream::MARKET_STREAM | option_flow_stream::WS),
@@ -423,6 +428,9 @@ async fn request_controls(State(s): State<AppState>, mut req: Request, next: Nex
         .unwrap_or_else(Uuid::new_v4);
     let path = matched_path(&req).unwrap_or("<unmatched>");
     let write_timeout_hint = match (req.method(), path) {
+        (&Method::POST, holder::ACTION) => {
+            Some("Configuration outcome unknown. Read the current state before retrying")
+        }
         (&Method::POST, research::STRATEGIES | research::PAPER) => {
             Some(research::REGISTER_TIMEOUT_HINT)
         }
@@ -467,7 +475,8 @@ async fn request_controls(State(s): State<AppState>, mut req: Request, next: Nex
         }
         _ => None,
     };
-    let no_store = is_integration_route(path)
+    let no_store = path.starts_with("/manage/production/")
+        || is_integration_route(path)
         || ops::is_private(path)
         || subaccounts::is_private(path)
         || notification_http::is_private(path)
@@ -607,6 +616,7 @@ fn router_with_market_preferences(
         .merge(integrations::routes())
         .merge(notification_http::routes())
         .merge(ops::routes())
+        .merge(holder::routes())
         .merge(watchlists::routes())
         .merge(market_options::routes())
         .merge(market_preferences::routes())

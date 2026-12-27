@@ -580,3 +580,9 @@ PUT 提交含 `until` 与 `reason` 的 JSON。截止时间使用带时区的 RFC
 `checked_at` 标记这轮检查完成的 UTC 时间。`checks` 中每项含 `dependency`、`method`、`state`、`latency_ms` 和 `http_status`。HTTP 计时到收到响应头，包括新连接所需的解析和握手。TCP 计时到连接建立，随后关闭且不发送业务数据。成功低于 500 毫秒为 `reachable`，达到 500 毫秒为 `slow`。非 2xx 为 `http_error`，保留状态码与耗时。未配置、连接失败、超时分别为 `unconfigured`、`unreachable`、`timeout`，延迟为空。
 
 每次管理员读取时并行检查，10 秒内复用同一轮结果。单项时限为 2 秒和 web 请求时限一半中的较小者。不重试、不跟随重定向、不转发用户凭据。单项故障不阻塞其它结果，也不改变进程就绪或交易状态。网络可达性与行情新鲜度、交易登录、产品权限及 Drive 备份水位分别核对。
+
+### 受管生产机配置页
+
+生产机启用 `WEB_PRODUCTION_DIR` 和规范 HTTPS `WEB_PUBLIC_ORIGIN` 后，持有者从「接口设置」进入同站 `/manage/production/`。该页面和固定的样式、脚本来自当前发布的 `fertile/deploy/setup`。只接受有效的同站管理会话，不接受裸 Bearer，不使用公开的 8091 代理。页面专用的 `POST /manage/production/action` 要求 Origin、会话 Cookie、CSRF 和 JSON，正文包含 `action`、`args`、`revision` 与敏感变更的 `confirmation`。Web 只接受列明的操作，服务端生成本次会话的绑定摘要。主机再次检查绑定、版本及敏感动作的管理密钥，处理凭据、存储、备份恢复与启停。页面及操作结果均不缓存。
+
+Web 与主机服务同一运行用户。目录须为 0700，`holder.sock` 须为 0600。主机停用、旧版未接入或权限不符时拒绝操作。出现超时先回读状态及配置版本，禁止自动重交写入。登录本身不授予实盘权限。配套主机安装和本机维护见 [Fertile 操作手册](https://github.com/viramoon/fertile/blob/main/ops/host-setup.md)。

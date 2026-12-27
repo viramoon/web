@@ -886,3 +886,101 @@ async fn production_trace_omits_request_and_panic_payloads() {
         "internal_error"
     );
 }
+
+#[tokio::test]
+async fn holder_pages_and_actions_require_the_same_https_session() {
+    use std::os::unix::fs::PermissionsExt;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    const ACTION: &str = "/manage/production/action";
+    const PAGE: &str = "/manage/production/";
+    let (mut state, admin, dir) = test_state(None);
+    let setup = dir.path().join("fertile/deploy/setup");
+    std::fs::create_dir_all(&setup).unwrap();
+    std::fs::write(setup.join("index.html"), "<p>setup</p>").unwrap();
+    let run = dir.path().join("private");
+    std::fs::create_dir(&run).unwrap();
+    std::fs::set_permissions(&run, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let socket = run.join("holder.sock");
+    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600)).unwrap();
+    Arc::make_mut(&mut state.config).ops.production_dir = Some(run);
+    let app = router(state);
+    for request in [
+        Request::get(PAGE),
+        Request::post(ACTION),
+        Request::get(PAGE).header(header::AUTHORIZATION, admin.clone()),
+    ] {
+        let response = send(&app, request, Body::empty()).await;
+        assert!(response.status().is_client_error());
+        assert_no_store(&response);
+    }
+    let response = send(
+        &app,
+        Request::post(ADMIN_SESSION)
+            .header(header::AUTHORIZATION, admin)
+            .header(header::ORIGIN, ORIGIN),
+        Body::empty(),
+    )
+    .await;
+    let cookie = response.headers()[header::SET_COOKIE]
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_owned();
+    let session = response_json(response).await;
+    let csrf = session["csrf_token"].as_str().unwrap();
+    let get = || Request::get(PAGE).header(header::COOKIE, &cookie);
+    let response = send(&app, get(), Body::empty()).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_no_store(&response);
+    let post = || {
+        Request::post(ACTION)
+            .header(header::COOKIE, &cookie)
+            .header(header::ORIGIN, ORIGIN)
+            .header(header::CONTENT_TYPE, "application/json")
+    };
+    let payload = |action: &str| json!({"action":action,"args":{},"revision":""}).to_string();
+    assert_eq!(
+        send(&app, post(), payload("status")).await.status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        send(&app, post().header(CSRF_HEADER, csrf), payload("login"))
+            .await
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+    let server = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut input = String::new();
+        socket.read_to_string(&mut input).await.unwrap();
+        let body: Value = serde_json::from_str(&input).unwrap();
+        assert_eq!(body["action"], "status");
+        assert_eq!(body["binding"].as_str().unwrap().len(), 64);
+        socket
+            .write_all(br#"{"status":{"theta":false}}"#)
+            .await
+            .unwrap();
+        input
+    });
+    let response = send(&app, post().header(CSRF_HEADER, csrf), payload("status")).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_no_store(&response);
+    let payload = server.await.unwrap();
+    assert!(!payload.contains(csrf) && !payload.contains(&cookie));
+    assert_eq!(response_json(response).await["status"]["theta"], false);
+    let logout = Request::delete(ADMIN_SESSION)
+        .header(header::COOKIE, &cookie)
+        .header(header::ORIGIN, ORIGIN)
+        .header(CSRF_HEADER, csrf);
+    assert_eq!(
+        send(&app, logout, Body::empty()).await.status(),
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        send(&app, get(), Body::empty()).await.status(),
+        StatusCode::UNAUTHORIZED
+    );
+}
