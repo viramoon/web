@@ -1,10 +1,10 @@
 # 研究任务状态与历史报告
 
-研究任务仅通过 Google Drive 的 `research-in` 下发。Web 不接受计划提交、预览或控制。管理员从 `/strategies?library=studies` 查看补数、云端同步、Colab 阶段和结果摘要。状态查询不依赖本机[获准的资料副本](library.md)，阅读资料与因子评价分别在 `/research-library` 和 `/factors?view=screener`。详见[接口](api.md#研究计划)、[排障](../RUNBOOK.md#研究计划与证据)和[设计决策](adr/ADR-0006-drive-study-status.md)。
+先按[总仓研究流程](https://github.com/viramoon/fertile/blob/main/docs/research-workflow.md)确认任务协议、执行者和授权。本页的 `colab-task.v1` 任务包仅通过 Google Drive 的 `research-in` 下发。Web 不接受计划提交、预览或控制。管理员从 `/strategies?library=studies` 查看补数、云端同步、Colab 阶段和结果摘要。状态查询不依赖本机[获准的资料副本](library.md)，阅读资料与因子评价分别在 `/research-library` 和 `/factors?view=screener`。详见[接口](api.md#研究计划)、[排障](../RUNBOOK.md#研究计划与证据)和[设计决策](adr/ADR-0006-drive-study-status.md)。
 
 ## 核对 Drive 任务
 
-用管理员身份查询 `GET /api/v1/research/plans`，先按 `plan.canonical` 中的 `schema` 区分 `colab-task.v1` 和历史研究。上游尚未提供 Drive 摘要时，列表可能只含历史记录。页面刷新不会发起任务或改变优先级。
+用管理员身份查询 `GET /api/v1/research/plans`，先按 `plan.canonical` 中的 `schema` 区分 `colab-task.v1` 和历史研究。上游尚未提供 Drive 摘要时，列表可能只含历史记录。页面刷新不会发起任务或改变优先级。SDK 的 `published` 只说明已登记到本地队列。核对 Drive 投递、认领、实际执行地点、结果核验和会话释放时，各自查对应回执。
 
 1. 核对 `plan.research_id` 与 `task_id`。任务名不得形似券商账号。同名时用 `manifest_sha256` 区分原始任务。`plan.digest` 只校验本次规范摘要。摘要的 12 个字段仅含版本标记、任务名、原始任务摘要、日期上下界、频率、硬件、到期秒、超时秒、是否允许部分标的、证券与期权数量。脚本、明细、账户、Drive 标识及其他自由文本留在上游。
 2. 按 `progress.synced_at` 的 UTC 秒判断新鲜度。`coverage` 的三个整数依次是云端已读回验证的分区数、实际需要的分区数和排除标的数，以斜杠分隔。例如 `2/5/1` 表示还差三个分区，另有一个标的已排除。刚发现时的 `0/0/0` 不代表可以启动。`READY_FOR_COLAB`、`RUNNING_COLAB`、`COMPLETED` 三种状态必须满足所需分区数大于零且全部已验证，否则网关返回 502。
@@ -13,12 +13,15 @@
 | 阶段 | 说明 |
 | --- | --- |
 | `DISCOVERED`、`CHECKING_DATA` | 上游发现任务并核对所需分区。已有云端或本地数据可复用 |
-| `PULLING_IBKR`、`PULLING_THETADATA`、`PULLING_BOTH` | 正股、ETF 与指数等历史数据由 IBKR 补齐，期权历史只由 ThetaData 补齐。IBKR OPRA 仅预留给引擎内部复查。宏观数据由 Google Drive 单独维护 |
+| `PULLING_IBKR`、`PULLING_THETADATA`、`PULLING_DATABENTO` | 分别表示上游报告 IBKR、ThetaData 或 Databento 正在补数。核对任务版本、产品和许可，保留历史来源 |
+| `PULLING_BOTH` | 多来源补数中。具体组合以同一任务的来源清单为准，缺少清单时组合未知 |
 | `SYNCING_CLOUD`、`READY_FOR_COLAB`、`RUNNING_COLAB` | 核对云端上传与回读、等待执行、已开始执行。放行和回收由生产调度端负责 |
 | `COMPLETED`、`BLOCKED`、`FAILED`、`CONFLICT`、`CANCELLED` | 核对回执摘要和受限原因代码。冲突按原始任务摘要定位，不重投同名任务 |
 | 未识别的阶段代码 | 只按未知阶段处理，检查上下游版本。网关仅接受大写字母开头、由大写字母和下划线组成且不超过 32 位的代码 |
 
-`GET /api/v1/system/production` 仍从受限生产快照读取 `research` 服务和可选调度状态。其观察时刻和每个任务的同步时刻分开核对。
+本仓[契约来源](../openapi/finance.commit)是 [Finance 45b776a0](https://github.com/viramoon/finance/blob/45b776a05f850c0abcea62c21ee3244b9173617a/docs/colab-research.md)。该版有 IBKR、ThetaData 和多来源三种补数标记。采用 [ADR-0298 的 Finance 版本](https://github.com/viramoon/finance/blob/8874ae49488b55cd4a85b77ba4891b8fcd45c24a/docs/adr/ADR-0298-three-source-l1.md)新增 Databento 标记，美股与 ETF 由 Databento 提供，期权由 ThetaData 提供，IBKR 仅承担获准静态参考合约。网关能读该标记，实际供数还要核对总仓锁定版本和生产端授权。不得据此更换或重标旧任务输入。宏观数据由 Google Drive 单独维护。
+
+`GET /api/v1/system/production` 从受限生产快照读取 `research` 服务和可选调度摘要。`GET /api/v1/research/capacity` 从 Finance 读取独立研究快照。主机显示运行时，研究页仍可能没有快照。遇到 `unconfigured` 先核实数据来源，不能断定主机未配置。超过 300 秒的记录只作历史参考。`available_tiers` 表示策略允许申请的档位，实时库存须另行核验。两份快照的观察时刻和每个任务的同步时刻分开核对。
 
 下面各节只适用于已存档的日线和事件研究。Drive 任务的实验载荷和训练、验证、留出切分由研究方自行管理。
 
