@@ -1,6 +1,6 @@
 # 编码 agent 工作规范
 
-涉及订阅、Web 权限、研究或装机时，先读配套的 `fertile/AGENTS.md`，核对[用户操作共识](https://github.com/viramoon/fertile/blob/main/AGENTS.md#先核对用户怎样操作)与开发部署约定。单一 Web 入口只分游客和生产机 Token 持有者。按总仓清单在服务端单独生成游客只读响应。账户金额只允许公开所选匿名账户的原币净值与近几日每日盈亏。逐笔交易完全平仓后才成对公布开平仓日期和收益率。禁止返回真实账户身份、持仓、逐笔金额、标的、内部标识、因子、策略、研究计划或配置。覆盖页面、接口、事件流、下载、错误与缓存。持有者可查缺口和管理配置，凭据不回传。交易检查通道、账户和授权，区分研究调度、计算回执与课题结论。
+涉及订阅、Web 权限、研究或装机时，先读配套的 `fertile/AGENTS.md`，核对[用户操作共识](https://github.com/viramoon/fertile/blob/main/AGENTS.md#先核对用户怎样操作)与开发部署约定。单一 Web 入口只分游客和生产机 Token 持有者。按总仓清单在服务端单独生成游客只读响应。账户金额只允许公开所选匿名账户的原币净值与近几日每日盈亏。逐笔交易完全平仓后才成对公布开平仓日期和收益率。禁止返回真实账户身份、持仓、逐笔金额、交易对应标的、内部标识、因子、策略、研究计划或配置。行情看板仅按持有者单独维护的公开标的清单和展示许可提供只读数据，不关联交易记录。游客不能改清单、焦点或生产订阅。覆盖页面、接口、事件流、下载、错误与缓存。持有者可查缺口和管理配置，凭据不回传。交易检查通道、账户和授权，区分研究调度、计算回执与课题结论。
 
 [Fertile 总览](https://github.com/viramoon/fertile/blob/main/docs/agent-map.md) · [Web 模块与验证](docs/agent-map.md) · [Finance 数学索引](https://github.com/viramoon/finance/blob/main/docs/math-index.md) · [研究资料导入](docs/library.md) · [从卡片到报告](docs/studies.md)
 
