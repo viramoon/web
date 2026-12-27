@@ -20,6 +20,7 @@ jobs:
       - name: 获取文档
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
+          fetch-depth: 2
           persist-credentials: false
           submodules: false
       - name: 准备 Python
@@ -30,6 +31,8 @@ jobs:
         run: python3 -m pip install --disable-pip-version-check PyYAML==6.0.3
       - name: 检查 Web service 工作流结构
         run: sh scripts/ci-check.sh workflow-structure python3 -B -m unittest discover -s tests -p test_ci_workflow.py -v
+      - name: 检查初始化范围和 PR 说明的回归用例
+        run: sh scripts/ci-check.sh docs-pr python3 -B -m unittest discover -s tests -p test_docs_pr.py -v
       - name: 检查新增迁移的发布回退
         run: sh scripts/ci-check.sh runbook-rollback python3 -B -m unittest discover -s tests -p test_runbook_rollback.py -v
       - name: 检查受保护阅读库的合成导入、回读与撤权
@@ -46,9 +49,11 @@ jobs:
 
           import yaml
 
+          from scripts.check_docs_pr import check_pr
+
           # The runner can print step environment values. Read PR fields from the event file.
           event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text(encoding="utf-8"))
-          pr = event["pull_request"]
+          check_pr(event["pull_request"])
           root = Path.cwd()
           required = [
               ".agents/skills/README.md",
@@ -110,12 +115,5 @@ jobs:
                           destination = (path.parent / relative).resolve()
                           assert destination.is_relative_to(root.resolve()), f"链接越界: {name}: {target}"
                           assert destination.exists(), f"链接不存在: {name}: {target}"
-              if pr["head"]["ref"] == "issue-1-init":
-                  allowed = set()
-                  assert path.suffix in {".md", ".yaml", ".yml"} or name in allowed, f"初始化范围外文件: {name}"
-
-          body = pr.get("body") or ""
-          assert re.search(r"\bCloses\s+#\d+\b", body, re.IGNORECASE), "PR 描述缺少 Closes #<号>"
-          assert "测试结果" in body, "PR 描述缺少测试结果"
           print(f"通过：{len(required)} 个必需文件，文档非空、相对链接、YAML、初始化范围与 PR 描述")
           PY
