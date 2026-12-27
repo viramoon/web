@@ -764,6 +764,13 @@ mod tests {
     use super::*;
 
     #[test]
+    fn browser_contract_matches_the_checked_in_snapshot() {
+        let mut bytes = serde_json::to_vec(&browser_contract()).unwrap();
+        bytes.push(b'\n');
+        assert!(bytes == include_bytes!("../openapi/web.openapi.json").as_slice());
+    }
+
+    #[test]
     fn frequent_error_references_preserve_the_complete_response_and_its_description() {
         let mut prior = openapi();
         share_generic_openapi_errors(&mut prior);

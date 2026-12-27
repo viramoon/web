@@ -65,6 +65,7 @@ jobs:
             mv -- "$candidate" "$OPENAPI_GENERATOR_JAR"
           fi
       - name: Cache the Finance exporter for the recorded commit
+        if: github.event_name == 'workflow_dispatch'
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
         with:
           path: |
@@ -72,7 +73,7 @@ jobs:
             ~/.cargo/git
             target/finance-api
           key: web-finance-export-${{ runner.os }}-${{ hashFiles('openapi/finance.commit', 'rust-toolchain.toml') }}
-      - name: Check provenance, export both contracts and regenerate the client
+      - name: Check provenance and regenerate the client, exporting upstream on dispatch
         env:
           OPENAPI_GENERATOR_JAR: ${{ steps.generator-pin.outputs.jar }}
         run: |
