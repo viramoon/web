@@ -40,7 +40,7 @@ WAL 与投影 REST 保留 W6 的 1.0 与 2.0 `Event`、`Message` 和 `SchemaVers
 
 既有三个 1.0 读流产物与 W6 逐字节一致。F16 为期权观察新增独立的 1.0 流产物。[市场 WS schema](../openapi/finance.market-ws.schema.json) · [行情状态 SSE schema](../openapi/finance.market-status-sse.schema.json) · [原合成回放样本](../openapi/finance.read-stream-examples.json) · [W16 期权流契约](#w16-期权流推送与续传)
 
-W2b 使用 F10b 提供的策略校验、版本注册与选择、因子评价和回测接口。作业取消、worker 状态和决策信号保留在 finance 的内部契约中。
+W2b 使用 F10b 提供的策略校验、版本注册与选择、因子评价和回测接口。作业取消、worker 状态和决策信号由当前锁定的 finance 契约提供，web 以管理员接口对外开放，见[作业治理与决策信号](#作业治理与决策信号)。
 
 web 合并后，frontend 用已合并的 web SHA 更新 `openapi/web.commit`、快照及生成客户端。frontend 合并后，fertile 更新相应 gitlinks 和契约快照，用配套的 finance、web 和 frontend 提交运行 T3 契约比对与隔离复测。[生成及校验流程](../src/finance_client/README.md)
 
@@ -74,7 +74,18 @@ GET /api/v1/backtests/sample 使用锁定版本的 finance 客户端转发回测
 - `POST /api/v1/execution/subaccounts/{account_id}/strategy-switch`（必填 `Idempotency-Key`）：执行安全策略切换状态机（`begin`、`complete`、`abort`）。`begin` 立即暂停旧绑定新单并返回 `in_flight_orders`、`residual_positions` 及保留中的当日风控占用；在途单未结清前 `complete` 返回 `409 in_flight_orders_pending`；结清后按显式 `handoff_mode`（`retain_legacy` 隔离保留旧仓或 `transfer_to_new_binding` 移交新绑定）递增 `binding_revision` 并落入 `signal_only`（`execution_enabled: false`），不静默平仓、不重复开仓、不重放旧信号、不重置当日风控配额。
 - `POST /api/v1/execution/stop-new-orders`（`Idempotency-Key` 可选，紧急一键触发省略时由网关自动生成）：随时可用的三级 `stop_new_orders` 停发新单围栏（`sub_account`、`entity`、`global`，支持 `trigger` / `clear` 与 `allow_close_only`），响应同时返回生效围栏、当前仍在途未结订单 `in_flight_open_orders` 与残余持仓 `remaining_positions`（明确区分停发新单与撤单/平仓）。
 
+- `GET /api/v1/accounts/subaccounts/audit`：只读执行控制审计台账，见下文[审计台账读取](#审计台账读取)。路径段 `audit` 为保留字，不能作为 `{account_id}` 读取。
+
 每次受控写请求先在 PostgreSQL `app.subaccount_execution_audit` 追加 `intent`，结算后追加最终状态、版本与确认元数据。相同 `Idempotency-Key` 与相同载荷在已成功结算后重放原结果而不重复调用上游；不同目标或载荷复用同一幂等键返回 `409 idempotency_key_conflict`。若上游写超时，网关记录 `timeout_unknown` 并返回 `504 finance_timeout` 与明确回读路径；调用方应先读取 `GET /api/v1/accounts/subaccounts/{account_id}`（或总览）核实状态，且同键重试时网关也会先回读上游实际状态，若上游已落账则追加 `reconciled` 直接返回 `200`，绝不盲目二次提交。
+
+#### 审计台账读取
+
+`GET /api/v1/accounts/subaccounts/audit` 需要管理员 Bearer 或同源会话，返回 `Cache-Control: no-store`，与其他子账户接口共用 `FERTILE_ENABLE_ACCOUNTS=1` 开关（未启用时 `403 subaccounts_disabled`）。它只读本机 PostgreSQL，不调用 finance。
+
+- 查询参数：`account_id`、`sub_account_id`（均为脱敏别名，规则同账户别名）、`action`（`allocate`、`bind_dry_run`、`bind`、`set_execution_mode`、`strategy_switch`、`stop_new_orders`）、`limit`（1～100，默认 50）和 `before`（正整数）。未知参数或不合规值返回 `400 invalid_audit_query`；数据库不可用返回 `503 database_unavailable`。
+- 台账按阶段逐行追加。读取时把同一 `Idempotency-Key`、请求摘要、动作和目标的各行合并为一次操作，按 `audit_id` 降序返回 `{items, next_before}`。`audit_id` 为该操作首行的编号；下一页把 `next_before` 原样传给 `before`，末页为 `null`。
+- 每项只含 `audit_id`、`action`、`target_account_id`、`target_sub_account_id`、`idempotency_key`、`request_sha256`、`outcome_status`、`http_status`、`error_code`、`created_at` 和 `completed_at`。`outcome_status` 取最近一条非 `replayed` 行的阶段：`intent` 表示尚无结果，其余为 `succeeded`、`rejected`、`timeout_unknown` 或 `reconciled`。`error_code` 仅在 `rejected`、`timeout_unknown` 时给出稳定结果码，其余为 `null`。`completed_at` 为该结果行的时间，仍处于 `intent` 时为 `null`。
+- 操作员、请求 ID、认证方式、确认元数据、版本标签和响应快照均不返回。全局围栏的 `target_account_id` 为空字符串，未指定子账户时 `target_sub_account_id` 为空字符串。
 
 ### finance 路由组熔断
 
@@ -82,7 +93,7 @@ GET /api/v1/backtests/sample 使用锁定版本的 finance 客户端转发回测
 
 W8 期权链、敞口、历史、场所深度、券商预算与覆盖，W9 期权流观察与核验，以及 W16 恢复快照可能尚未接入对应读源。若 finance 返回 HTTP 503 且错误正文符合契约，错误码为 `market_read_source_unavailable`，web 仍向客户端返回 `503 finance_unavailable`。此时 web 确认 finance 可达，停止重试并清零行情组连续失败次数。半开试探收到该响应也会关闭熔断器。其他 503、无效错误正文和网络故障沿用原有重试与熔断策略。
 
-`/api/v1/system/status` 的 `finance.circuit` 显示研究组的 `closed`、`open` 或 `half_open`。`/healthz/ready` 的 finance 探测使用研究组且只尝试一次。系统状态中的 `market` 在探测可达后读取行情组。行情组不可用时，`market.state` 为 `unavailable`。仍可读取 web 和数据库状态。
+`/api/v1/system/status` 的 `finance.circuit` 显示研究组的 `closed`、`open` 或 `half_open`，为兼容旧客户端保留。`finance.circuits` 同时给出四路熔断器的快照：`research`、`market`、`accounts` 和 `radar`，每路包含 `phase`（`closed`、`open`、`half_open`）与 `consecutive_failures`（自上次成功以来连续不可达次数，成功后清零）。`radar.independent` 为 `true` 表示配置了独立 Unix 套接字，雷达读取使用自己的熔断器；为 `false` 时雷达读取与行情组共用熔断器，`radar` 与 `market` 数值相同。快照只读取内存状态，不发起 finance 请求。打开的熔断器在下一次同组请求到达且冷却期已过时才进入 `half_open`，因此快照可能在冷却期结束后仍显示 `open`。`/healthz/ready` 的 finance 探测使用研究组且只尝试一次。系统状态中的 `market` 在探测可达后读取行情组。行情组不可用时，`market.state` 为 `unavailable`。仍可读取 web 和数据库状态。
 
 ## 博客
 
@@ -117,6 +128,24 @@ Web 从当前请求的管理员身份决定列表范围。匿名请求和无效�
 提交、按键恢复、详情和列表均保留完整的 `int64`。JavaScript 客户端读取大于 `2^53−1` 的 JSON 整数时应使用无损整数解析，并将原十进制值传回。[分页实现](architecture.md#finance-http-调用)
 
 system/status 的 market 字段包含 state、fresh、source、updated_at、instrument_count 与 stale_count。仅在状态为 ready、存在合约且均未过期时 fresh 才为 true。finance 可回复但尚未 ready 时，web 仍可读取行情以展示过期原因。应用层不可达时，state 为 unavailable，fresh 为 false。
+
+## 作业治理与决策信号
+
+| 方法与路径 | 请求及响应 |
+| --- | --- |
+| `GET /api/v1/backtests/worker-status` | 管理员 Bearer 或同源会话。返回 finance 的 `WorkerStatus`：`queue_present`、`queued`、`running`、`leased_running`、`unleased_running` 和 RFC3339 `as_of`。计数只描述队列与租约，不代表 worker 进程存活 |
+| `POST /api/v1/backtests/{id}/cancel` | 管理员 Bearer 或同源会话，会话须带同源 `Origin` 与 `X-CSRF-Token`，计入写入限流。取消排队或运行中的作业，返回取消后的 `Job` |
+| `GET /api/v1/decisions/signals` | 管理员 Bearer 或同源会话。读取 finance 当前发布计划中的已批准决策信号，返回 `DecisionSignalPage` |
+
+三个接口均返回 `Cache-Control: no-store`，匿名或无效凭据返回 401，不把管理员凭据转发给 finance，都使用研究组熔断器。
+
+worker 状态可按研究组读取策略重试。web 校验 `running = leased_running + unleased_running`、队列不存在时计数为零且 `as_of` 可解析，不满足时返回 `502 finance_invalid_response`。
+
+取消请求的 `id` 必须为正整数，否则在本地返回 `422 invalid_request`，不转发。合法请求只向 finance 发送一次，不自动重试。finance 的 `404 job_not_found`、`409 job_already_finished` 和 `422` 原样返回。取消后的作业沿用 `failed` 状态，`error` 为 `job_cancelled`，以便旧客户端解码；对已取消的作业再次取消返回 200 与同一作业。返回作业的 `id` 与请求不一致时为 502。超时返回 `504`，取消结果未知，应先读取 `GET /api/v1/backtests/{id}` 再决定是否重试。
+
+决策信号的 `limit` 为 1～100（默认 20），`after` 为 1～256 字节的不透明游标，其他参数或越界值在本地返回 `400 invalid_decision_query`。web 原样保留 `schema_version`、`plan_sha256`、`access`、`items` 和 `next_cursor`。`target_shares` 为精确十进制文本，`replay_offset`、`seq`、`epoch` 与各纳秒时间戳为无符号整数文本，均不转为数值。终页的 `next_cursor` 为 `null`；下一页把 `next_cursor` 原样传给 `after`。游标以 `<plan_sha256>@` 开头，计划变更后旧游标由 finance 返回 400。
+
+finance 未发布已批准计划（缺少 `read-v1.json` 或许可不满足本机记录要求）时返回 `404 decision_not_published`，web 原样返回，客户端应显示「尚未发布」。其他 404 视为契约不符，返回 502。web 还校验响应的 `schema_version` 为 1、`plan_sha256` 为小写十六进制、`access` 允许本机记录和派生且禁止再分发、条目数不超过 `limit`、同页信号种类一致、游标前缀匹配当前计划，以及十进制与整数文本格式，任一不符返回 `502 finance_invalid_response`。
 
 ## 历史回测
 
@@ -468,6 +497,7 @@ WS 与 SSE 共享 16 条并发连接及每分钟 120 次建立请求的限额。
 `GET /api/v1/backup/status` 和 `GET /api/v1/quality/gaps` 需要管理员权限，返回 `Cache-Control: no-store`。两个查询从部署提供的本机文件读取，独立于公开系统状态和就绪探测。
 
 - 备份响应包含 `state`、`observed_at`、`last_recoverable_point`、`last_recoverable_at`、`last_full_at`、`last_hourly_at`、`age_seconds`、`alert`、`degraded` 及 `last_isolated_restore`。未配置时状态为 `disabled`。缺失或不合格的文件显示 `unavailable`。有效状态的 `observed_at` 取自 T2b 文件发布时间，`last_recoverable_at` 取自已验证恢复点的数据截点。降级观测可以保留原截点。备份已启用时，水位缺失、时钟倒置、点龄超过 3600 秒或生产者降级均使 `alert` 为真。隔离恢复凭据包括同一远端实际恢复的 `point`、`recoverable_at` 和 `restored_at`，可为空。
+- 有效观测还返回新增的 `coverage` 和 `disaster_recovery`，原有字段与语义不变；未配置或文件不可用时两者均为 `null`。`coverage.status` 为 `observed`（当前实例的全量点可用）、`legacy`（旧格式文件，或缺少小时链父节点）或 `missing`（新格式但没有可用的全量点）。仅 `observed` 时填写 `current_recoverable_point`、`current_recoverable_at`、`current_full_at`、`current_hourly_at`、`age_seconds` 和 `hourly_chain_length`（小时点及其严格递增的父节点数，无小时点为 0）。`disaster_recovery` 摘要异地副本已验证的 `point`、`recoverable_at`、`verified_at`、`age_seconds` 和 `chain_records`。只有当副本范围与生产者配置一致、实例与当前覆盖一致、`point ≤ verified_at ≤ 当前时间`，且发布记录含该点的摘要键时才返回，否则为 `null`。两个摘要在点龄超过 3600 秒、时钟倒置或生产者降级时令各自的 `alert` 为真。网关只做与生产者一致的结构校验，不读取日志文件，因此 `observed` 表示观测而非独立验证。响应不返回远端、实例、副本、配置或范围标识，也不返回路径。状态文件上限为 256 KiB，隔离恢复凭据仍为 16 KiB。
 - 缺口响应包含 `state`、`as_of`、`coverage`、`items` 和 `next_offset`。`unavailable` 表示暂无有效观测，`available` 可返回空结果。支持 `source`、`product`、`from`、`to` 筛选，与记录的 UTC 半开区间相交即匹配。列表按起始时间倒序，同一时刻开始的缺口按快照中的流顺序和流内报告顺序排列。`limit` 范围 1–100，默认 20，`offset` 默认为 0。翻页比较 `as_of`，快照变化后从首屏重新读取。每段含源、产品、标的、频道、原因、恢复类别和可选计数。恢复类别为 `tick_backfilled`、`bar_backfilled`、`book_restored_from_snapshot`、`history_unrecoverable`，`null` 表示待恢复。覆盖项包含许可和可选的源最新、本机持久、投影和远端已验证水位。WAL 位置、纳秒时间和计数使用精确十进制字符串。
 
 在 web OpenAPI 中，`QualityCoverage.watermarks` 为 `null` 或 `QualityWatermarks`，后者直接包含 `local_durable`、`projected`、`remote_verified` 和 `source_latest`。非空 `source_latest` 使用 `QualitySourceObservation`。行情端点 `GET /api/v1/market/watermarks` 使用 finance 的 `MarketWatermarks` 包装和 `SourceObservation`。缺口接口的响应字段与运行时行为保持原状。

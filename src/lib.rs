@@ -7,6 +7,7 @@ mod circuit;
 pub mod config;
 pub mod credentials;
 pub mod database;
+mod decisions;
 mod delivery_attempt;
 mod events;
 pub mod finance;
@@ -222,6 +223,7 @@ async fn status(
         None
     };
     finance.circuit = s.finance.circuit_state().into();
+    finance.circuits = s.finance.circuits();
     let (database, notifications) = backend_snapshot(&s.db, notification_health);
     Json(SystemStatus {
         web: WebStatus {
@@ -355,7 +357,11 @@ async fn check_access(State(s): State<AppState>, req: Request, next: Next) -> Re
         }
         (
             &Method::GET | &Method::HEAD,
-            portfolio::PATH | accounts::OVERVIEW | accounts::ACTIVITY,
+            portfolio::PATH
+            | accounts::OVERVIEW
+            | accounts::ACTIVITY
+            | backtests::WORKER_STATUS
+            | decisions::SIGNALS,
         ) => s.write_access.authorize_stream(headers, false),
         (&Method::GET | &Method::HEAD, path) if subaccounts::is_read_route(path) => {
             s.write_access.authorize_stream(headers, false)
@@ -369,7 +375,11 @@ async fn check_access(State(s): State<AppState>, req: Request, next: Next) -> Re
         (&Method::POST, "/api/v1/backtests") => s.write_access.authorize(headers),
         (
             &Method::POST,
-            research::STRATEGIES | research::VALIDATE | research::PAPER | research::PAPER_VALIDATE,
+            research::STRATEGIES
+            | research::VALIDATE
+            | research::PAPER
+            | research::PAPER_VALIDATE
+            | backtests::CANCEL,
         ) => s.write_access.authorize_same_origin(headers),
         (&Method::POST, "/api/v1/admin/session") => s.write_access.check_session_creation(headers),
         (&Method::DELETE, "/api/v1/admin/session") => {
@@ -416,6 +426,7 @@ async fn request_controls(State(s): State<AppState>, mut req: Request, next: Nex
         (&Method::POST, research::STRATEGIES | research::PAPER) => {
             Some(research::REGISTER_TIMEOUT_HINT)
         }
+        (&Method::POST, backtests::CANCEL) => Some(backtests::CANCEL_TIMEOUT_HINT),
         (&Method::PUT, watchlists::WATCHLIST) => {
             Some("Watchlist update outcome unknown. Read the current revision before retrying")
         }
@@ -468,6 +479,9 @@ async fn request_controls(State(s): State<AppState>, mut req: Request, next: Nex
             "/api/v1/backtests"
                 | "/api/v1/backtests/{id}"
                 | "/api/v1/backtests/by-key"
+                | backtests::WORKER_STATUS
+                | backtests::CANCEL
+                | decisions::SIGNALS
                 | backtests::review::SERIES
                 | backtests::review::FILLS
                 | backtests::review::BLOCKED
@@ -571,6 +585,9 @@ fn router_with_market_preferences(
         )
         .route("/api/v1/backtests/{id}", get(backtests::detail))
         .route("/api/v1/backtests/by-key", get(backtests::by_key))
+        .route(backtests::WORKER_STATUS, get(backtests::worker_status))
+        .route(backtests::CANCEL, post(backtests::cancel))
+        .merge(decisions::routes())
         .route("/api/v1/backtests/datasets", get(backtests::datasets))
         .route(backtests::review::SERIES, get(backtests::review::series))
         .route(backtests::review::FILLS, get(backtests::review::fills))
@@ -650,6 +667,9 @@ fn with_controls(routes: Router<AppState>, s: AppState) -> Router {
         backtests::list,
         backtests::by_key,
         backtests::datasets,
+        backtests::worker_status,
+        backtests::cancel,
+        decisions::signals,
         market::status,
         auth::create_session,
         auth::delete_session,
@@ -698,6 +718,10 @@ fn with_controls(routes: Router<AppState>, s: AppState) -> Router {
         SystemStatus,
         DbStatus,
         FinanceStatus,
+        finance::FinanceCircuits,
+        finance::CircuitStatus,
+        finance::CircuitPhase,
+        finance::RadarCircuitStatus,
         market::MarketSummary,
         worker::NotificationHealth
     )),
@@ -783,6 +807,12 @@ pub fn openapi() -> serde_json::Value {
         "ExecutionAudit",
         "Fill",
         "BlockedOrder",
+        "WorkerStatus",
+        "DecisionSignalPage",
+        "DecisionAccess",
+        "DecisionSignal",
+        "SmaSignal",
+        "BundleSignal",
     ] {
         web_schemas.insert(name.into(), schemas[name].clone());
     }
@@ -868,6 +898,15 @@ mod tests {
         let bytes = to_bytes(response.into_body(), 4096).await.unwrap();
         let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(body["finance"]["circuit"], "half_open");
+        let circuits = &body["finance"]["circuits"];
+        assert_eq!(circuits["research"]["phase"], "half_open");
+        assert_eq!(circuits["research"]["consecutive_failures"], 1);
+        for group in ["market", "accounts"] {
+            assert_eq!(circuits[group]["phase"], "closed", "{group}");
+            assert_eq!(circuits[group]["consecutive_failures"], 0, "{group}");
+        }
+        assert_eq!(circuits["radar"]["phase"], "closed");
+        assert_eq!(circuits["radar"]["independent"], false);
         assert_eq!(body["finance"]["ok"], false);
         assert_eq!(body["database"]["ok"], false);
         assert_eq!(body["notifications"]["state"], "unavailable");

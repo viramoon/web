@@ -261,6 +261,71 @@ fn detail_response(job: models::Job, administrator: bool) -> Response {
     Json(job).into_response()
 }
 
+pub(crate) const WORKER_STATUS: &str = "/api/v1/backtests/worker-status";
+pub(crate) const CANCEL: &str = "/api/v1/backtests/{id}/cancel";
+pub(crate) const CANCEL_TIMEOUT_HINT: &str =
+    "Cancellation outcome unknown; read GET /api/v1/backtests/{id} before retrying";
+
+fn worker_status_response(status: models::WorkerStatus) -> Result<models::WorkerStatus, Fault> {
+    let counts_consistent = status
+        .leased_running
+        .checked_add(status.unleased_running)
+        .is_some_and(|sum| sum == status.running);
+    let idle_without_queue = status.queue_present || (status.queued == 0 && status.running == 0);
+    if !counts_consistent
+        || !idle_without_queue
+        || chrono::DateTime::parse_from_rfc3339(&status.as_of).is_err()
+    {
+        return Err(Fault::invalid_response());
+    }
+    Ok(status)
+}
+
+#[utoipa::path(get, path = "/api/v1/backtests/worker-status",
+    description = "Administrator-only queue and lease counts. Counts do not report worker process liveness; `running` equals `leased_running + unleased_running`.",
+    security(("adminBearer" = []), ("adminSession" = [])),
+    responses((status=200,body=ref("#/components/schemas/WorkerStatus")),(status=401,body=ErrorBody),
+    (status=403,body=ErrorBody),(status=502,body=ErrorBody),(status=503,body=ErrorBody),(status=504,body=ErrorBody)))]
+pub(crate) async fn worker_status(State(s): State<AppState>) -> Response {
+    s.finance
+        .read(|cfg| async move { jobs_api::backtest_worker_status(&cfg).await })
+        .await
+        .and_then(worker_status_response)
+        .map(Json)
+        .into_response()
+}
+
+#[utoipa::path(post, path = "/api/v1/backtests/{id}/cancel", params(("id" = i64, Path, description = "Positive job id"),
+        ("Origin" = Option<String>, Header, description="Required with the session cookie: configured HTTPS origin or matching HTTP loopback origin"),
+        ("X-CSRF-Token" = Option<String>, Header, description="Required with the session cookie")),
+    description = "Cancel one queued or running job. The request is forwarded to finance exactly once. A cancelled job keeps the legacy `failed` status with a distinct error code. After 504, read GET /api/v1/backtests/{id} before retrying.",
+    security(("adminBearer" = []), ("adminSession" = [])),
+    responses((status=200,body=ref("#/components/schemas/Job")),(status=401,body=ErrorBody),
+    (status=403,body=ErrorBody),(status=404,body=ErrorBody),(status=409,body=ErrorBody),
+    (status=422,body=ErrorBody),(status=429,body=ErrorBody),(status=502,body=ErrorBody),
+    (status=503,body=ErrorBody),(status=504,body=ErrorBody)))]
+pub(crate) async fn cancel(
+    State(s): State<AppState>,
+    path: Result<Path<i64>, PathRejection>,
+) -> Response {
+    let id = match path {
+        Ok(Path(id)) if id > 0 => id,
+        _ => return invalid("Invalid backtest id"),
+    };
+    s.finance
+        .post_once(|cfg| async move { jobs_api::cancel_backtest(&cfg, id).await })
+        .await
+        .map_err(|fault| fault.with_timeout_hint(CANCEL_TIMEOUT_HINT))
+        .and_then(|job| {
+            if job.id == id {
+                Ok(Json(job))
+            } else {
+                Err(Fault::invalid_response())
+            }
+        })
+        .into_response()
+}
+
 #[utoipa::path(get, path = "/api/v1/backtests",
     description = "Anonymous readers see DemoStrategy and SmaCrossover jobs. Administrators can read the full queue. A non-null next_cursor is the last returned job id and indicates another visible job.",
     security((), ("adminBearer" = []), ("adminSession" = [])),

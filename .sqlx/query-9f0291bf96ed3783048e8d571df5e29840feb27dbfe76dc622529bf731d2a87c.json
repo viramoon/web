@@ -1,0 +1,86 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH operations AS (\n               SELECT min(audit_id) AS audit_id,\n                      action_kind,\n                      target_account_id,\n                      target_sub_account_id,\n                      idempotency_key,\n                      request_sha256,\n                      min(occurred_at) AS created_at,\n                      max(audit_id) FILTER (WHERE phase <> 'replayed') AS outcome_id\n               FROM app.subaccount_execution_audit\n               WHERE ($1::text IS NULL OR target_account_id = $1)\n                 AND ($2::text IS NULL OR target_sub_account_id = $2)\n                 AND ($3::text IS NULL OR action_kind = $3)\n               GROUP BY idempotency_key, request_sha256, action_kind,\n                        target_account_id, target_sub_account_id\n               HAVING ($4::bigint IS NULL OR min(audit_id) < $4)\n           )\n           SELECT operations.audit_id AS \"audit_id!\",\n                  operations.action_kind AS \"action!\",\n                  operations.target_account_id AS \"target_account_id!\",\n                  operations.target_sub_account_id AS \"target_sub_account_id!\",\n                  operations.idempotency_key AS \"idempotency_key!\",\n                  operations.request_sha256 AS \"request_sha256!\",\n                  COALESCE(outcome.phase, 'intent') AS \"outcome_status!\",\n                  outcome.http_status AS \"http_status?\",\n                  CASE WHEN outcome.phase IN ('rejected', 'timeout_unknown')\n                       THEN outcome.outcome_code END AS \"error_code?\",\n                  operations.created_at AS \"created_at!\",\n                  CASE WHEN outcome.phase <> 'intent'\n                       THEN outcome.occurred_at END AS \"completed_at?\"\n           FROM operations\n           LEFT JOIN app.subaccount_execution_audit AS outcome\n                  ON outcome.audit_id = operations.outcome_id\n           ORDER BY operations.audit_id DESC\n           LIMIT $5",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "audit_id!",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 1,
+        "name": "action!",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 2,
+        "name": "target_account_id!",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 3,
+        "name": "target_sub_account_id!",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 4,
+        "name": "idempotency_key!",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 5,
+        "name": "request_sha256!",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 6,
+        "name": "outcome_status!",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 7,
+        "name": "http_status?",
+        "type_info": "Int4"
+      },
+      {
+        "ordinal": 8,
+        "name": "error_code?",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 9,
+        "name": "created_at!",
+        "type_info": "Timestamptz"
+      },
+      {
+        "ordinal": 10,
+        "name": "completed_at?",
+        "type_info": "Timestamptz"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Text",
+        "Int8",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      null,
+      false,
+      false,
+      false,
+      false,
+      false,
+      null,
+      true,
+      null,
+      null,
+      null
+    ]
+  },
+  "hash": "9f0291bf96ed3783048e8d571df5e29840feb27dbfe76dc622529bf731d2a87c"
+}

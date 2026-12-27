@@ -30,7 +30,58 @@ use utoipa::ToSchema;
 pub struct FinanceStatus {
     pub ok: bool,
     pub latency_ms: u64,
+    /// Research circuit label kept for existing clients; equals `circuits.research.phase`.
     pub circuit: String,
+    pub circuits: FinanceCircuits,
+}
+
+/// Phase of one finance route-group circuit breaker.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum CircuitPhase {
+    Closed,
+    Open,
+    HalfOpen,
+}
+
+/// Snapshot of one circuit: phase plus consecutive unreachable outcomes since the last success.
+#[derive(Clone, Debug, Serialize, ToSchema)]
+pub struct CircuitStatus {
+    pub phase: CircuitPhase,
+    pub consecutive_failures: u32,
+}
+
+impl From<&Circuit> for CircuitStatus {
+    fn from(circuit: &Circuit) -> Self {
+        let (label, consecutive_failures) = circuit.snapshot();
+        let phase = match label {
+            "open" => CircuitPhase::Open,
+            "half_open" => CircuitPhase::HalfOpen,
+            _ => CircuitPhase::Closed,
+        };
+        Self {
+            phase,
+            consecutive_failures,
+        }
+    }
+}
+
+/// Independent circuits for research jobs, market reads, private accounts and the live radar.
+#[derive(Clone, Debug, Serialize, ToSchema)]
+pub struct FinanceCircuits {
+    pub research: CircuitStatus,
+    pub market: CircuitStatus,
+    pub accounts: CircuitStatus,
+    pub radar: RadarCircuitStatus,
+}
+
+/// Radar circuit. Without a dedicated radar socket radar reads share the market circuit.
+#[derive(Clone, Debug, Serialize, ToSchema)]
+pub struct RadarCircuitStatus {
+    pub phase: CircuitPhase,
+    pub consecutive_failures: u32,
+    /// True when radar reads use a dedicated Unix socket and their own circuit.
+    pub independent: bool,
 }
 
 pub struct Fault {
@@ -93,7 +144,7 @@ impl Fault {
         }
     }
 
-    fn upstream<E>(err: Error<E>) -> Self {
+    pub(crate) fn upstream<E>(err: Error<E>) -> Self {
         match err {
             Error::Reqwest(e) if e.is_timeout() => Self::timeout(),
             Error::Reqwest(e) if e.is_connect() => Self::unavailable(),
@@ -753,6 +804,21 @@ impl Finance {
         self.research_circuit.label()
     }
 
+    /// Snapshot the four route-group circuits without performing any I/O.
+    pub fn circuits(&self) -> FinanceCircuits {
+        let radar = CircuitStatus::from(&self.radar().market_circuit);
+        FinanceCircuits {
+            research: (&self.research_circuit).into(),
+            market: (&self.market_circuit).into(),
+            accounts: (&self.accounts_circuit).into(),
+            radar: RadarCircuitStatus {
+                phase: radar.phase,
+                consecutive_failures: radar.consecutive_failures,
+                independent: self.radar_client.is_some(),
+            },
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn market_circuit_state(&self) -> &'static str {
         self.market_circuit.label()
@@ -783,6 +849,7 @@ impl Finance {
                 ok: response.unwrap_or(false),
                 latency_ms: start.elapsed().as_millis() as u64,
                 circuit: self.circuit_state().into(),
+                circuits: self.circuits(),
             },
             reachable,
         )

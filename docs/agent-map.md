@@ -18,9 +18,10 @@
 | 需配置 · `database.rs::Database::{monitor,migrate}`、`database/` | `web migrate` 或启动自动迁移。SQLx 连接 `DATABASE_URL` 指向的专用 PostgreSQL。时间戳 [migrations](../migrations/README.md) 单向增加，`.sqlx/` 为离线元数据 | 迁移失败保留审计。升级前保全一致备份，回退迁移需切换已恢复的独立实例 | `database` |
 | 需配置 · `spa.rs::{serve,available}` | Web 托管 `WEB_STATIC_ROOT` 下的前端发布文件。浏览器导航读 `index.html`，静态资源与接口分开 | 入口缺失检查构建与当前发布指针。私有文件始终放树外 | `spa` |
 | 需配置 · `auth.rs::{create_session,delete_session,capabilities}`、`sse_session.rs::supervise` | 0600 管理秘密文件。会话、写额度仅内存，默认 TTL 900 秒。`GET /me/capabilities` 区分匿名和管理身份，登出撤销。受保护长连接复查会话 | 401 重新鉴权，403 核对 Origin 与站点，429 等待限额恢复。重启需重新登录 | `session` |
-| 需配置 · `finance.rs::Finance::{probe,read,write}`、`circuit.rs` | 路由经生成客户端访问 `FINANCE_BASE_URL`，默认回环。研究、行情和账户熔断边界分开。`GET /system/status` 先查依赖。幂等读按配置重试，写入单次转发 | 502 核契约，503 查熔断和读源，504 先回查再决定重试。不上送未知认证材料 | `finance` |
+| 需配置 · `finance.rs::Finance::{probe,read,write}`、`circuit.rs` | 路由经生成客户端访问 `FINANCE_BASE_URL`，默认回环。研究、行情和账户熔断边界分开，雷达可独立。`GET /system/status` 先查依赖，`finance.circuits` 给出四路阶段与连续失败数。幂等读按配置重试，写入单次转发 | 502 核契约，503 查熔断和读源，504 先回查再决定重试。不上送未知认证材料 | `finance` |
 | 可用 · `blog/mod.rs::routes` | 公开 `GET /blog/posts?limit=1`、按 slug 读正文。受控数据库角色维护已发布、定时或撤下文章，UTC 发布时点，纯文本 | 404 核状态与发布时间，503 恢复数据库 | `blog` |
 | 需配置 · `accounts.rs::read`、`portfolio.rs::portfolio` | 组合与账户页管理员只读 `/accounts` 和组合快照。双方 `FERTILE_ENABLE_ACCOUNTS=1` 才启用，要求回环。上游负责采集、币种、估值、账户日和持仓 | 断开状态也可返回 200。核对双端开关、账户范围、最后可用余额与时间，禁止推导实时交易能力 | `account` |
+| 需配置 · `subaccounts.rs::account_routes`、`subaccounts/audit.rs::audit` | 管理员读 `GET /accounts/subaccounts/audit`，按幂等键聚合 `app.subaccount_execution_audit` 并只返回白名单字段，支持账户、子账户、动作筛选与 `before` 游标。编译期 SQLx 查询登记在 `.sqlx/` | 403 核对双端开关，400 核对筛选，503 恢复数据库。读取不改台账 | `subaccounts::audit` |
 
 ## 行情、期权与消息
 
@@ -42,8 +43,9 @@
 | 需配置 · `research/studies.rs::index`、`research/studies/{drive,v4}.rs` | Google Drive 唯一下发研究任务。管理员经 `GET /research/plans` 查看补数、云端同步、Colab 和报告摘要。Web 不接受计划提交、预览或控制 | 按任务原始摘要核对同名冲突。旧写入口返回 404 或 405。状态异常时查上游和[生产快照](api.md#生产机状态) | `studies::drive` |
 | 需配置 · `research.rs::{validate,register,validate_paper,register_paper}` | 策略和 Paper 页面由管理员发送受限 JSON/YAML 文档。上游编译、登记和按版本读取。单独的 Paper 策略不授予账户执行权限 | 先用合成文档验证，按错误位置修改。登记超时核对版本与内容摘要 | `research` |
 | 需配置 · `research.rs::{factors,evaluations,evaluation}` | 因子页 `/factors?view=screener` 经 `GET /factors` 及评估接口读 Finance 许可快照。公式、时点、显著性、审批归上游 | 缺分区或未发布则查上游状态和证据。事件报告不生成伪截面指标 | `factor` |
-| 需配置 · `backtests.rs::{submit,by_key,datasets,list,detail}`、`backtests/` | 回测与复盘读取 Finance 作业和 `backtest-review/v1`。原有可公开作业按可见性读取，策略包及按键查询限管理员。`POST /backtests` 带幂等键 | 超时先按原键查作业。复盘不可用查数据范围、可见性及旧作业字段 | `backtest` |
+| 需配置 · `backtests.rs::{submit,by_key,datasets,list,detail}`、`backtests/` | 回测与复盘读取 Finance 作业和 `backtest-review/v1`。原有可公开作业按可见性读取，策略包及按键查询限管理员。`POST /backtests` 带幂等键。管理员读 `GET /backtests/worker-status`，同源写 `POST /backtests/{id}/cancel` 单次转发 | 超时先按原键查作业，取消超时先读作业详情。复盘不可用查数据范围、可见性及旧作业字段 | `backtest` |
 | 需配置 · `research/study_scope.rs`、`research/library/evidence.rs::bind_permissions` | [历史模板](studies.md)按代号、卡版本、摘要、截止纳秒和费用定位。发布工具在密封索引内维护 `derivable` | 资料不可用时核对发布与读取凭据。无卡仍可查独立任务摘要 | `studies::evidence` |
+| 需配置 · `decisions.rs::signals` | 管理员读 `GET /decisions/signals`（`limit`、`after`），透传 Finance 已发布决策包的信号页，十进制、整数与日期保留原文 | 404 `decision_not_published` 等待发布，502 核对许可、游标和契约 | `decisions` |
 | 可用 · `research/studies.rs::checked_key`、`research/studies/events.rs`、`research/factors.rs` | 生成客户端读取同修订摘要。分开日线、配对事件与无评分诊断。已出版的日线报告按 `study:<摘要>` 关联因子审核史 | 502 核对上游版本、许可、流水和计数。无评分时按阶段补证，不能推断审核或晋级 | `factor_evidence`、`studies` |
 
 ~~~mermaid
@@ -79,7 +81,7 @@ sequenceDiagram
 | 需配置 · `notifications.rs`、`notifications/{http,business,store,model}.rs` | 管理员告警页按规则、实例、静默和确认读取。业务条件见[告警来源](business-alerts.md)。事件、规则、静默、审计、待投递记录落 PostgreSQL | 核对来源、时间、目标、静默及幂等状态，写超时先回读 | `notifications` |
 | 需配置 · `bin/web-notifier.rs`、`notifications/{worker,channel}.rs`、`delivery_attempt.rs` | 独立邮件进程消费 outbox，通过受控 SMTP 配置投递。与 Web 共用数据库。使用测试替身验证，禁止无授权发信 | 查队列、快照、超时与不确定投递，回退后先对账再恢复发送 | `notifier` |
 | 需配置 · `ops/production.rs`、`finance.rs::radar` | [生产机状态](api.md#生产机状态)只读主机汇总，雷达单独走 Unix 套接字。配置由总仓提供 | 检查本机目录权限和快照时间 | `cargo test --lib production`、`cargo test --lib supervised_radar` |
-| 需配置 · `ops.rs::routes`、`ops/{publish,quality,connections,backup}.rs` | 运维页按许可读取独立备份状态、采集质量与探测结果。`web publish-quality INPUTS` 从核准清单产出本机质量快照。路径默认未设 | 区分未配置、缺失、过期、超限和失败，复核生产者及时间后原子重发。状态文件不能替代备份 | `quality` |
+| 需配置 · `ops.rs::routes`、`ops/{publish,quality,connections,backup}.rs` | 运维页按许可读取独立备份状态（含当前覆盖与异地灾备点摘要）、采集质量与探测结果。`web publish-quality INPUTS` 从核准清单产出本机质量快照。路径默认未设 | 区分未配置、缺失、过期、超限和失败，复核生产者及时间后原子重发。状态文件不能替代备份 | `quality` |
 | 实验性 · [站点 watchdog](../ops/site-watchdog/README.md) | `watchdog.py`、`watchdog_host.py`、`watchdog_notify.py` 独立候选，使用合成配置测试，凭据与正式接管配置隔离 | 未按手册交接不启用。核对进程归属，避免重复通知 | `test_site_watchdog*.py` |
 
 ## 契约、构建与验证

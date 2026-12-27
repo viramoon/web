@@ -149,6 +149,155 @@ fn backup_disabled_missing_overdue_and_invalid_are_distinguishable() {
     assert_eq!(value(&config)["state"], "unavailable");
 }
 
+const PARENT: &str = "20261127T033000.000001Z";
+
+fn sha_key(point: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(b"fertile-age-point-v1\0");
+    hasher.update(point.as_bytes());
+    format!("{:x}", hasher.finalize())
+}
+
+fn covered_fixture() -> Value {
+    // Synthetic profile, target and copy identities use repeated hexadecimal digits.
+    let mut state = backup_fixture(false);
+    state["profile"] = json!("d".repeat(64));
+    state["coverage"] = json!({
+        "instance_id": "e".repeat(64), "full": FULL, "hourly": HOURLY,
+        "hourly_parents": [PARENT]
+    });
+    state["disaster"] = json!({
+        "point": HOURLY, "copy_id": "f".repeat(64), "instance_id": "e".repeat(64),
+        "scope": "d".repeat(64), "verified_at": "20261127T041000.000000Z",
+        "records": {
+            sha_key(FULL): "1".repeat(64), sha_key(PARENT): "2".repeat(64),
+            sha_key(HOURLY): "3".repeat(64)
+        }
+    });
+    state
+}
+
+#[test]
+fn backup_status_reports_coverage_and_disaster_point_without_identities() {
+    let directory = tempfile::tempdir_in("/tmp").unwrap();
+    let state = directory.path().join("backup-remote-status.json");
+    let config = OpsConfig {
+        backup_status_file: Some(state.clone()),
+        ..Default::default()
+    };
+    let now = utc("2026-11-27T04:35:00Z");
+    let read = || serde_json::to_value(backup::BackupStatus::read(&config, now)).unwrap();
+
+    write(&state, covered_fixture());
+    let status = read();
+    assert_eq!(status["state"], "healthy");
+    assert_eq!(
+        status["coverage"],
+        json!({
+            "status": "observed", "current_recoverable_point": HOURLY,
+            "current_recoverable_at": "2026-11-27T04:00:00.123456Z",
+            "current_full_at": "2026-11-27T03:00:00.000002Z",
+            "current_hourly_at": "2026-11-27T04:00:00.123456Z",
+            "hourly_chain_length": 2, "age_seconds": 2099, "alert": false
+        })
+    );
+    assert_eq!(
+        status["disaster_recovery"],
+        json!({
+            "point": HOURLY, "recoverable_at": "2026-11-27T04:00:00.123456Z",
+            "verified_at": "2026-11-27T04:10:00Z", "age_seconds": 2099,
+            "chain_records": 3, "alert": false
+        })
+    );
+    let serialized = status.to_string();
+    for identity in ["a", "d", "e", "f", "1", "2", "3"] {
+        assert!(!serialized.contains(&identity.repeat(64)), "{identity}");
+    }
+    assert!(!serialized.contains(&sha_key(HOURLY)));
+
+    // Overdue and degraded producer observations raise both alerts.
+    let late = serde_json::to_value(backup::BackupStatus::read(
+        &config,
+        utc("2026-11-27T05:30:00Z"),
+    ))
+    .unwrap();
+    assert_eq!(late["coverage"]["alert"], true);
+    assert_eq!(late["disaster_recovery"]["alert"], true);
+    let mut degraded = covered_fixture();
+    degraded["degraded"] = json!(true);
+    write(&state, degraded);
+    assert_eq!(read()["disaster_recovery"]["alert"], true);
+    assert_eq!(read()["coverage"]["alert"], true);
+
+    // An older producer without a target binding reports legacy coverage and no disaster point.
+    write(&state, backup_fixture(false));
+    let legacy = read();
+    assert_eq!(legacy["state"], "healthy");
+    assert_eq!(legacy["coverage"]["status"], "legacy");
+    assert!(legacy["coverage"]["current_recoverable_point"].is_null());
+    assert_eq!(legacy["coverage"]["alert"], true);
+    assert!(legacy["disaster_recovery"].is_null());
+    let mut unbound = covered_fixture();
+    unbound["coverage"]
+        .as_object_mut()
+        .unwrap()
+        .remove("hourly_parents");
+    write(&state, unbound);
+    assert_eq!(read()["coverage"]["status"], "legacy");
+    write(
+        &state,
+        json!({ "remote_id": "a".repeat(64), "profile": "d".repeat(64) }),
+    );
+    assert_eq!(read()["coverage"]["status"], "missing");
+
+    // Inconsistent disaster observations are hidden without hiding the recovery status.
+    let mut cases = Vec::new();
+    for (field, value) in [
+        ("instance_id", json!("9".repeat(64))),
+        ("scope", json!("9".repeat(64))),
+        ("copy_id", json!("not-a-digest")),
+        ("verified_at", json!("20261127T035959.000000Z")),
+        ("verified_at", json!("20261127T050000.000000Z")),
+        ("point", json!("2026-11-27T04:00:00Z")),
+        ("records", json!({ sha_key(FULL): "1".repeat(64) })),
+        ("records", json!({ sha_key(HOURLY): "NOT-HEX" })),
+    ] {
+        let mut state = covered_fixture();
+        state["disaster"][field] = value;
+        cases.push(state);
+    }
+    let mut parents = covered_fixture();
+    parents["coverage"]["hourly_parents"] = json!([HOURLY]);
+    cases.push(parents);
+    for (index, case) in cases.into_iter().enumerate() {
+        write(&state, case);
+        let status = read();
+        assert_eq!(status["state"], "healthy", "case {index}");
+        assert!(status["disaster_recovery"].is_null(), "case {index}");
+    }
+
+    // A long hourly chain beyond the former 16 KiB limit stays readable.
+    let mut long = covered_fixture();
+    let parents = (0..400)
+        .map(|minute| format!("20261126T{:02}{:02}00.000000Z", minute / 60, minute % 60))
+        .collect::<Vec<_>>();
+    let records = parents
+        .iter()
+        .map(String::as_str)
+        .chain([FULL, HOURLY])
+        .map(|point| (sha_key(point), json!("4".repeat(64))))
+        .collect::<serde_json::Map<_, _>>();
+    long["coverage"]["hourly_parents"] = json!(parents);
+    long["disaster"]["records"] = Value::Object(records);
+    let bytes = serde_json::to_vec(&long).unwrap();
+    assert!(bytes.len() > 16 * 1024);
+    write(&state, long);
+    let status = read();
+    assert_eq!(status["coverage"]["hourly_chain_length"], 401);
+    assert_eq!(status["disaster_recovery"]["chain_records"], 402);
+}
+
 fn quality_fixture() -> Value {
     // Take a fixed UTC-nanosecond boundary and offset it by one tick. Every source, symbol,
     // recovery category and position below is generated for this test, without market payloads.

@@ -74,10 +74,10 @@
       "source": "运行 cargo test --locked --offline --test api market_demand_，由随机回环端口的 F15 替身按测试请求生成接收或关闭状态。自选列表及测试凭据在临时目录或临时数据库生成。 替身也用合法的合成状态正文模拟 302 和 201。 使用同一组固定标的验证无效标的隔离、超时后同步、恢复空列表和关闭的采集器。"
     },
     "src/finance.rs": {
-      "sha256": "bf72edf3c72be4ec54b8a5faa9d70e24b6fab39a7e22794f369c0aa849c790e1",
+      "sha256": "8ccae5836e2b79b42c7e61a4be5a8b63f65b4d69c9215ecff8cc07db9aa17fa3",
       "generator": "tests/api/subscription_demand_fixture.rs",
       "seed": "固定的合成错误包络和 HTTP 状态",
-      "source": "运行 cargo test --locked --offline --lib subscription_demand_errors。共享 F15 替身生成固定错误正文，测试验证状态映射和错误字段脱敏。运行 cargo test --locked --offline --lib finance::tests::w17_，源码用固定的 503 和进程内 I/O 错误验证路由组隔离。运行 cargo test --locked --offline --lib optional_market_source，使用暂停的时钟和固定错误正文检查两种配置的请求次数及熔断恢复。账户查询与虚拟子账户受控调用使用独立熔断器和脱敏错误映射，离线验证见 cargo test --locked --lib accounts:: 与 subaccounts::。"
+      "source": "运行 cargo test --locked --offline --lib subscription_demand_errors。共享 F15 替身生成固定错误正文，测试验证状态映射和错误字段脱敏。运行 cargo test --locked --offline --lib finance::tests::w17_，源码用固定的 503 和进程内 I/O 错误验证路由组隔离。运行 cargo test --locked --offline --lib optional_market_source，使用暂停的时钟和固定错误正文检查两种配置的请求次数及熔断恢复。账户查询与虚拟子账户受控调用使用独立熔断器和脱敏错误映射，离线验证见 cargo test --locked --lib accounts:: 与 subaccounts::。 系统状态的四路熔断快照只读取研究、行情、账户和雷达熔断器的阶段与连续失败数，离线验证见 cargo test --locked --lib system_status 与 circuit::。"
     },
     "src/notifications/business/tests.rs": {
       "sha256": "ed21b5a51e4a3278b1bef7b97ff63ca1cdefecf3ed4cd89d7bc2ed1a6d023152",
