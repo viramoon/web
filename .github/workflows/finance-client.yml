@@ -1,18 +1,16 @@
 name: Finance client generation
 on:
-  pull_request:
-  push:
-    branches: [main, ha-runthrough]
+  workflow_call:
 permissions:
   contents: read
 jobs:
-  data-guard:
-    name: Finance client data guard
-    uses: ./.github/workflows/data-guard.yml
   regenerate:
-    needs: data-guard
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 30
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_INCREMENTAL: "0"
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target/finance-api
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
@@ -66,8 +64,16 @@ jobs:
           if [[ $CACHE_HIT != true ]]; then
             mv -- "$candidate" "$OPENAPI_GENERATOR_JAR"
           fi
-      - name: Regenerate from the recorded finance contract
+      - name: Cache the Finance exporter for the recorded commit
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target/finance-api
+          key: web-finance-export-${{ runner.os }}-${{ hashFiles('openapi/finance.commit', 'rust-toolchain.toml') }}
+      - name: Check provenance, export both contracts and regenerate the client
         env:
           OPENAPI_GENERATOR_JAR: ${{ steps.generator-pin.outputs.jar }}
         run: |
-          sh scripts/ci-check.sh finance-client-generation scripts/gen-finance-client.sh --check
+          sh scripts/ci-check.sh finance-client-generation bash scripts/ci-finance-source.sh

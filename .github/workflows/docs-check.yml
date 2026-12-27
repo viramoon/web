@@ -1,18 +1,13 @@
 name: 文档检查
 
 on:
-  pull_request:
-    types: [opened, synchronize, reopened, edited, ready_for_review]
+  workflow_call:
 
 permissions:
   contents: read
 
 jobs:
-  data-guard:
-    name: Documentation data guard
-    uses: ./.github/workflows/data-guard.yml
   docs:
-    needs: data-guard
     name: 文档检查
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -30,13 +25,11 @@ jobs:
       - name: 准备 YAML 解析器
         run: python3 -m pip install --disable-pip-version-check PyYAML==6.0.3
       - name: 检查 Web service 工作流结构
-        run: sh scripts/ci-check.sh workflow-structure python3 -B -m unittest discover -s tests -p test_ci_workflow.py -v
+        run: sh scripts/ci-check.sh workflow-structure python3 -B -m unittest discover -s tests -p 'test_ci_*.py' -v
       - name: 检查初始化范围和 PR 说明的回归用例
         run: sh scripts/ci-check.sh docs-pr python3 -B -m unittest discover -s tests -p test_docs_pr.py -v
       - name: 检查新增迁移的发布回退
         run: sh scripts/ci-check.sh runbook-rollback python3 -B -m unittest discover -s tests -p test_runbook_rollback.py -v
-      - name: 检查受保护阅读库的合成导入、回读与撤权
-        run: sh scripts/ci-check.sh library python3 -B -m unittest discover -s tests -p 'test_research_library*.py' -v
       - name: 检查文档与 PR 描述
         run: |
           sh scripts/ci-check.sh documentation python3 - <<'PY'
@@ -53,7 +46,8 @@ jobs:
 
           # The runner can print step environment values. Read PR fields from the event file.
           event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text(encoding="utf-8"))
-          check_pr(event["pull_request"])
+          if os.environ["GITHUB_EVENT_NAME"] == "pull_request":
+              check_pr(event["pull_request"])
           root = Path.cwd()
           required = [
               ".agents/skills/README.md",
@@ -104,8 +98,12 @@ jobs:
               if path.suffix == ".md":
                   content = path.read_text(encoding="utf-8")
                   assert content.strip(), f"空文档: {name}"
+                  metadata = {}
                   if content.startswith("---\n"):
-                      yaml.safe_load(content.split("---", 2)[1])
+                      metadata = yaml.safe_load(content.split("---", 2)[1])
+                  if path.match(".agents/skills/*/SKILL.md"):
+                      for key in ("name", "description"):
+                          assert isinstance(metadata.get(key), str) and metadata[key].strip(), f"Skill 缺少 {key}: {name}"
                   for target in re.findall(r"\[[^\]]*\]\(([^)]+)\)", content):
                       target = target.strip().strip("<>")
                       if urlsplit(target).scheme or target.startswith("#"):

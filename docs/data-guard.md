@@ -20,7 +20,26 @@ web 对标准错误输出 JSON。请求完成事件只记录 UUID 请求 ID、�
 
 基线早于规则文件引入时，例如本 PR 的 W3 main，检查器从固定的已审查提交 `e663bbd3fe64abf75f62925f2170e2cb58506e4f` 读取初始 v1 规则。缺少该提交时返回 `missing-trusted-rules`。pre-push 缺少远端跟踪默认分支时返回 `missing-remote-default`，只删除 ref 的推送不需要读取规则。
 
-Web service 的 data-guard 作业在完整检出后执行[共享检查入口](../scripts/ci-data-guard.sh)，通过后才运行 core。文档和客户端工作流通过可复用的 data-guard 作业调用同一入口。core 的 PostgreSQL 容器沿用 main 的密码认证和 `5432:5432` 映射，迁移和 SQLx 校验使用作业内的回环地址。可使用文档工作流已有的 PyYAML 运行 `python3 -B -m unittest discover -s tests -p test_ci_workflow.py -v`，检查作业结构和检查顺序。
+[Web service](../.github/workflows/service.yml) 统一接收 PR、`main` 和 `ha-runthrough` 推送。原三个入口的防护合并为一次，完整检出后先执行[共享检查入口](../scripts/ci-data-guard.sh)，再按[实际树差异](../scripts/ci_plan.py)调用[文档](../.github/workflows/docs-check.yml)、离线检查、服务套件和[客户端验证](../.github/workflows/finance-client.yml)。所有作业只有读取仓库的权限。
+
+### 变更与验证范围
+
+下表逐行累加。PR 核对合并提交的双亲，比较第一父与待测树。推送比较事件的前后提交。Git 以 NUL 分隔文件名，重命名拆为删除和新增，混合改动取并集。非普通文件、带执行位的文档、空差异、新分支及未知路径均走全量。基准缺失、检出不符或差异不完整时，只要防护通过就尝试全量，汇总仍失败。历史扫描或分类自身失败时直接阻断。
+
+| 范围 | 变更 | 新增检查 |
+| --- | --- | --- |
+| L0 `docs` | 说明文档、AGENTS、Skill 说明、PR 标题或正文编辑 | 数据防护、隔离替身、文档与链接、Skill 元数据、工作流回归、迁移回退手册和 PR 关联 |
+| L1 `offline` | 资料库、站点巡检、文档检查脚本及对应测试 | Python 语法、合成导入与撤权、巡检和通知单测 |
+| L2 `service` | SQL 迁移、SQLx 元数据、数据库、遥测和博客模块 | `core` 使用 PostgreSQL 17 的密码认证和本机端口，保留迁移、格式、Clippy、全工作区测试、SQLx、HTTP、断连与写入、研究证据及两次 OpenAPI 导出比对 |
+| L2/L3 `full` | 网关 API、流协议、客户端、权限、交易、工作流、分类器及其余路径 | `client / regenerate` 核验生成器摘要、Finance 主线祖先关系，从记录的完整提交重导 OpenAPI 和读流，重生成并比对客户端 |
+
+仅修改标题、正文或转为可审阅时单独汇总为 `Web PR metadata`，更换基分支仍比较代码。按仓库、工作流、PR 和事件类别隔离并发。只有首次运行的新提交会取消同一 PR 的旧代码检查，主线和重跑按运行号隔离。推送也检查文档，但不要求 PR 字段。Web 无独立发版，正式组件锁和安装证据仍由 Fertile 在最终合入提交核对。
+
+### 验证与回退
+
+安装 PyYAML 6.0.3 后运行 `python3 -B -m unittest discover -s tests -p 'test_ci_*.py' -v` 与 `actionlint`。选中作业必须成功，未选中作业必须明确跳过。取消、缺失、未知范围或防护失败都不能通过 `Web CI`。如启用必检，先用文档与全量 PR 核实 `Web CI` 和 `docs / 文档检查`，保留文档检查以覆盖后续正文编辑。再由管理员迁移原 `core`、`regenerate`、文档及重复防护的上下文。回退时先核对必检名称，通过 PR 一并还原此次工作流、脚本、回归和文档，再验证原三个入口。
+
+测量按范围、提交、运行号和尝试号分组，保留取消次数和缓存命中数。记录各作业排队和执行耗时，逐次累计实际执行分钟。按触发至汇总结束统计完成样本数、中位数和 P95。历史耗时与预算不能作为改造后的实测值。
 
 [安装脚本](../scripts/install-data-guard-hooks.sh)可重复运行并保留现有钩子。如需把检查接入自定义钩子，分别调用 [.githooks/pre-commit](../.githooks/pre-commit) 和 [.githooks/pre-push](../.githooks/pre-push)。pre-push 须接收 Git 传来的参数和完整 stdin ref 列表，原钩子有需要时也须收到同一输入。浅克隆或缺少已知基准对象时，补齐本地历史和跟踪 ref 后再检查。
 
