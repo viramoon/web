@@ -105,6 +105,8 @@ fn supported(action: &str) -> bool {
             | "stop-new-orders"
             | "production"
             | "theta"
+            | "databento"
+            | "market-availability"
             | "drive"
             | "library"
             | "remove-credential"
@@ -191,8 +193,10 @@ async fn action(
         Ok(binding) => binding,
         Err(denied) => return denied.into_response(),
     };
-    if !matches!(command.action.as_str(), "status" | "research-status")
-        && let Err(denied) = s.write_access.authorize_same_origin(&headers)
+    if !matches!(
+        command.action.as_str(),
+        "status" | "research-status" | "market-availability"
+    ) && let Err(denied) = s.write_access.authorize_same_origin(&headers)
     {
         return denied.into_response();
     }
