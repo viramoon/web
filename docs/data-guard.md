@@ -20,24 +20,26 @@ web 对标准错误输出 JSON。请求完成事件只记录 UUID 请求 ID、�
 
 基线早于规则文件引入时，例如本 PR 的 W3 main，检查器从固定的已审查提交 `e663bbd3fe64abf75f62925f2170e2cb58506e4f` 读取初始 v1 规则。缺少该提交时返回 `missing-trusted-rules`。pre-push 缺少远端跟踪默认分支时返回 `missing-remote-default`，只删除 ref 的推送不需要读取规则。
 
-[Web service](../.github/workflows/service.yml) 统一接收 PR、`main` 和 `ha-runthrough` 推送。原三个入口的防护合并为一次，完整检出后先执行[共享检查入口](../scripts/ci-data-guard.sh)，再按[实际树差异](../scripts/ci_plan.py)调用[文档](../.github/workflows/docs-check.yml)、离线检查、服务套件和[客户端验证](../.github/workflows/finance-client.yml)。所有作业只有读取仓库的权限。
+[Web service](../.github/workflows/service.yml) 统一接收 PR、`main` 和 `ha-runthrough` 推送以及手动派发。原三个入口的防护合并为一次，完整检出后先执行[共享检查入口](../scripts/ci-data-guard.sh)，再按[实际树差异](../scripts/ci_plan.py)调用[文档](../.github/workflows/docs-check.yml)、离线检查、服务套件和[客户端验证](../.github/workflows/finance-client.yml)。所有作业只有读取仓库的权限。
 
 ### 变更与验证范围
 
-下表逐行累加。PR 核对合并提交的双亲，比较第一父与待测树。推送比较事件的前后提交。Git 以 NUL 分隔文件名，重命名拆为删除和新增，混合改动取并集。非普通文件、带执行位的文档、空差异、新分支及未知路径均走全量。基准缺失、检出不符或差异不完整时，只要防护通过就尝试全量，汇总仍失败。历史扫描或分类自身失败时直接阻断。
+日常检查按下表逐行累加。PR 核对合并提交的双亲，比较第一父与待测树。推送比较事件的前后提交。Git 以 NUL 分隔文件名，重命名拆为删除和新增，混合改动取并集。非普通文件、带执行位的文档、空差异和新分支选择日常 `client` 范围。基准缺失、检出不符、差异不完整或历史扫描失败时阻断合并。
 
 | 范围 | 变更 | 新增检查 |
 | --- | --- | --- |
-| L0 `docs` | 说明文档、AGENTS、Skill 说明、PR 标题或正文编辑 | 数据防护、隔离替身、文档与链接、Skill 元数据、工作流回归、迁移回退手册和 PR 关联 |
-| L1 `offline` | 资料库、站点巡检、文档检查脚本及对应测试 | Python 语法、合成导入与撤权、巡检和通知单测 |
-| L2 `service` | SQL 迁移、SQLx 元数据、数据库、遥测和博客模块 | `core` 使用 PostgreSQL 17 的密码认证和本机端口，保留迁移、格式、Clippy、全工作区测试、SQLx、HTTP、断连与写入、研究证据及两次 OpenAPI 导出比对 |
-| L2/L3 `full` | 网关 API、流协议、客户端、权限、交易、工作流、分类器及其余路径 | `client / regenerate` 核验生成器摘要、Finance 主线祖先关系，从记录的完整提交重导 OpenAPI 和读流，重生成并比对客户端 |
+| `docs` | 说明文档、AGENTS、Skill 说明、PR 标题或正文编辑 | 数据防护、隔离替身、文档与链接、Skill 元数据、工作流回归、迁移回退手册和 PR 关联 |
+| `offline` | 资料库、站点巡检、文档检查脚本及对应测试 | Python 语法、合成导入与撤权、巡检和通知单测 |
+| `service` | Web 代码、权限、交易、数据库、Web OpenAPI、工作流及其余路径 | `quick` 使用 SQLx 离线元数据，检查格式、全目标 Clippy、库与 Web 二进制的单测，逐字节比较浏览器 OpenAPI。部分单测自建隔离数据库，需要本地 PostgreSQL 工具与 rclone |
+| `client` | Finance 契约、生成客户端、生成器及其工作流 | `client / regenerate` 核验生成器摘要和 Finance 主线祖先关系，使用仓库快照执行 `scripts/gen-finance-client.sh --check` |
+
+总仓准备 bumpversion 时，由版本负责人在 Actions 选择 Web service → Run workflow，选取指向待锁定提交的分支或标签。手动派发使用所选提交第一父与主线的合并基准扫描变更，覆盖候选提交本身。仅 `workflow_dispatch` 可选 `full`，保留数据防护、文档和离线检查，用 `core` 替代 `quick`。它在 PostgreSQL 17 上执行迁移，验证格式、Clippy、全工作区测试、SQLx、服务构建、HTTP、断连与写入、研究证据和两次 OpenAPI 导出。客户端检查从记录的 Finance 提交重新导出 HTTP 契约与读流，再重生成比对。核对运行事件、完整 SHA 与候选锁一致，确认 `Web CI` 成功并记录链接。候选提交变更后重新验证。
 
 仅修改标题、正文或转为可审阅时单独汇总为 `Web PR metadata`，更换基分支仍比较代码。按仓库、工作流、PR 和事件类别隔离并发。只有首次运行的新提交会取消同一 PR 的旧代码检查，主线和重跑按运行号隔离。推送也检查文档，但不要求 PR 字段。Web 无独立发版，正式组件锁和安装证据仍由 Fertile 在最终合入提交核对。
 
 ### 验证与回退
 
-安装 PyYAML 6.0.3 后运行 `python3 -B -m unittest discover -s tests -p 'test_ci_*.py' -v` 与 `actionlint`。选中作业必须成功，未选中作业必须明确跳过。取消、缺失、未知范围或防护失败都不能通过 `Web CI`。如启用必检，先用文档与全量 PR 核实 `Web CI` 和 `docs / 文档检查`，保留文档检查以覆盖后续正文编辑。再由管理员迁移原 `core`、`regenerate`、文档及重复防护的上下文。回退时先核对必检名称，通过 PR 一并还原此次工作流、脚本、回归和文档，再验证原三个入口。
+安装 PyYAML 6.0.3 后运行 `python3 -B -m unittest discover -s tests -p 'test_ci_*.py' -v` 与 `actionlint`。选中作业必须成功，未选中作业必须明确跳过。取消、缺失、未知范围或防护失败都不能通过 `Web CI`。如启用必检，先用文档、代码 PR 和手动派发核实 `Web CI` 和 `docs / 文档检查`，保留文档检查以覆盖后续正文编辑。再由管理员迁移原 `core`、`regenerate`、文档及重复防护的上下文。回退时先核对必检名称，通过 PR 一并还原此次工作流、脚本、回归和文档，再验证还原的检查范围。
 
 测量按范围、提交、运行号和尝试号分组，保留取消次数和缓存命中数。记录各作业排队和执行耗时，逐次累计实际执行分钟。按触发至汇总结束统计完成样本数、中位数和 P95。历史耗时与预算不能作为改造后的实测值。
 

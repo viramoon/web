@@ -2,6 +2,10 @@
 set -eu
 
 base_sha=$1
+if [ "${GITHUB_EVENT_NAME:-}" = workflow_dispatch ]; then
+    # Include the selected commit even when it is already the tip of main.
+    base_sha=$(git merge-base HEAD^1 refs/remotes/origin/main)
+fi
 if [ "$base_sha" = 0000000000000000000000000000000000000000 ]; then
     if [ "$GITHUB_REF" != refs/heads/main ] && git rev-parse --verify -q refs/remotes/origin/main >/dev/null; then
         base_sha=refs/remotes/origin/main
