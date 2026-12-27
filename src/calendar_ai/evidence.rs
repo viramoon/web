@@ -1,7 +1,7 @@
 //! Private one-shot macro candidate collection. Nothing here publishes a verified event.
-use super::{book, month_window, openai};
+use super::openai;
 use crate::{
-    config::{CALENDAR_MONTHLY_LIMIT, CalendarProviderSettings, OUTPUT_LIMIT, TOOL_LIMIT},
+    config::{CalendarProviderSettings, OUTPUT_LIMIT, TOOL_LIMIT},
     database::{Database, background_query},
 };
 use chrono::{DateTime, Utc};
@@ -104,8 +104,6 @@ async fn claim(
     job: &Job,
     key: &str,
     now: DateTime<Utc>,
-    ceiling: i64,
-    limit: i64,
 ) -> std::result::Result<Claim, sqlx::Error> {
     let request = digest(job);
     let mut conn = db.transaction_connection().await?;
@@ -136,45 +134,17 @@ async fn claim(
     {
         Claim::Skip("late")
     } else {
-        let low = job.task == "summary";
-        let cap = if low {
-            (limit - CALENDAR_MONTHLY_LIMIT / 5).max(0)
-        } else {
-            limit
-        };
-        if book(&mut tx, month_window(now).0, ceiling, cap)
-            .await?
-            .is_some()
-        {
-            let id = Uuid::new_v4();
-            sqlx::query(
-                "UPDATE app.macro_evidence SET attempt_id=$2, attempts=attempts+1,
-                         retry_after=$3::timestamptz + interval '2 minutes' WHERE snapshot_id=$1",
-            )
-            .bind(key)
-            .bind(id)
-            .bind(now)
-            .execute(&mut *tx)
-            .await?;
-            Claim::Dispatch(id)
-        } else if low {
-            // Distinguish an exhausted budget from a deliberate priority hold,
-            // including the amount reserved for other users of the project.
-            let used: i64 = sqlx::query_scalar(
-                "SELECT reserved_microusd FROM app.market_calendar_budget WHERE month_start=$1",
-            )
-            .bind(month_window(now).0)
-            .fetch_optional(&mut *tx)
-            .await?
-            .unwrap_or_default();
-            if ceiling > limit - used {
-                Claim::Skip("budget_exhausted")
-            } else {
-                Claim::Skip("deferred")
-            }
-        } else {
-            Claim::Skip("budget_exhausted")
-        }
+        let id = Uuid::new_v4();
+        sqlx::query(
+            "UPDATE app.macro_evidence SET attempt_id=$2, attempts=attempts+1,
+                     retry_after=$3::timestamptz + interval '2 minutes' WHERE snapshot_id=$1",
+        )
+        .bind(key)
+        .bind(id)
+        .bind(now)
+        .execute(&mut *tx)
+        .await?;
+        Claim::Dispatch(id)
     };
     tx.commit().await?;
     Ok(outcome)
@@ -235,14 +205,12 @@ async fn collect<F: Future<Output = Result<Value>>>(
     db: &Database,
     job: &Job,
     clock: impl Fn() -> DateTime<Utc>,
-    ceiling: i64,
-    limit: i64,
     send: impl FnOnce() -> F,
 ) -> Result<Outcome> {
     job.validate()?;
     let now = clock();
     let key = job.key(now);
-    let booking = background_query(claim(db, job, &key, now, ceiling, limit))
+    let booking = background_query(claim(db, job, &key, now))
         .await
         .and_then(|v| v)
         .map_err(|_| "ledger_unavailable")?;
@@ -251,11 +219,8 @@ async fn collect<F: Future<Output = Result<Value>>>(
         Claim::Skip(status) => return Ok(Outcome::skip(status)),
         Claim::Dispatch(id) => id,
     };
-    // A timed-out, rate-limited or unaccounted attempt remains fully charged.
     let dispatch = clock();
-    let response = if month_window(dispatch).0 != month_window(now).0 {
-        Err("month_changed")
-    } else if (job.window == "pre_release" || job.task == "expectation")
+    let response = if (job.window == "pre_release" || job.task == "expectation")
         && dispatch >= job.scheduled_at
     {
         Err("late")
@@ -379,53 +344,33 @@ fn publish(path: &Path, package: &Value) -> Result<()> {
         .map_err(|_| "private_output")
 }
 
-async fn report(
-    db: &Database,
-    now: DateTime<Utc>,
-    limit: i64,
-    outcome: &Outcome,
-) -> std::result::Result<Value, sqlx::Error> {
-    let mut conn = db.connection().await?;
-    let reserved: i64 = sqlx::query_scalar(
-        "SELECT reserved_microusd FROM app.market_calendar_budget WHERE month_start=$1",
-    )
-    .bind(month_window(now).0)
-    .fetch_optional(&mut *conn)
-    .await?
-    .unwrap_or_default();
-    Ok(json!({"status":outcome.status,"reason":outcome.reason,
-        "reserved_microusd":reserved,"available_microusd":(limit-reserved).max(0),
-        "warning":limit-reserved<=CALENDAR_MONTHLY_LIMIT/5,
-        "usage":outcome.package.as_ref().and_then(|p|p.get("usage"))}))
-}
-
 /// One local job. No HTTP route or calendar daemon is involved.
 pub async fn run_evidence(job_path: &Path, output: &Path, env_file: Option<&Path>) -> Result<()> {
     let (config, url) = private_config(env_file)?;
     let job: Job = serde_json::from_str(&private_file(job_path)?).map_err(|_| "invalid_job")?;
     job.validate()?;
     output_directory(output)?;
-    let now = Utc::now();
-    let ceiling = config.ceiling(now).ok_or("unknown_cost")?;
-    let limit = CALENDAR_MONTHLY_LIMIT - config.other_reserved;
-    let key_path = config.key_file.ok_or("key_unavailable")?;
-    let provider = openai::OpenAi::new(key_path, config.model.ok_or("unknown_cost")?)
-        .map_err(|_| "provider_unavailable")?;
-    let key = provider.key().await.map_err(|_| "key_unavailable")?;
-    let request = candidates::query(&job, provider.model());
+    if !config.enabled() {
+        return Err("unknown_cost");
+    }
+    let key = openai::read_key(&config)
+        .await
+        .map_err(|_| "key_unavailable")?;
     let db = Database::new(&url, Duration::from_secs(3), Duration::from_secs(3))
         .map_err(|_| "ledger_unavailable")?;
-    let outcome = collect(&db, &job, Utc::now, ceiling, limit, || {
-        provider.send(&key, &request)
+    let provider = openai::OpenAi::new(&config, &db).map_err(|_| "provider_unavailable")?;
+    let request = candidates::query(&job, provider.model());
+    let deadline =
+        (job.window == "pre_release" || job.task == "expectation").then_some(job.scheduled_at);
+    let outcome = collect(&db, &job, Utc::now, || {
+        provider.send(&key, &request, deadline)
     })
     .await?;
     if let Some(package) = &outcome.package {
         publish(output, package)?;
     }
-    let summary = background_query(report(&db, now, limit, &outcome))
-        .await
-        .and_then(|v| v)
-        .map_err(|_| "ledger_unavailable")?;
+    let summary = json!({"status":outcome.status,"reason":outcome.reason,
+        "usage":outcome.package.as_ref().and_then(|p|p.get("usage"))});
     db.close().await;
     println!("{summary}");
     Ok(())

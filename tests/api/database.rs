@@ -249,6 +249,7 @@ async fn postgres_integration_migration_upgrades_existing_schema() {
             20261213000000,
             20261226000000,
             20261226010000,
+            20261228000000,
         ]
     );
     let valid: bool = sqlx::query_scalar(
@@ -275,7 +276,9 @@ async fn postgres_integration_migration_upgrades_existing_schema() {
     let calendar_tables_ready: bool = sqlx::query_scalar(
         "SELECT to_regclass('app.market_calendar_external') IS NOT NULL
            AND to_regclass('app.market_calendar_budget') IS NOT NULL
-           AND to_regclass('app.macro_evidence') IS NOT NULL",
+           AND to_regclass('app.macro_evidence') IS NOT NULL
+           AND to_regclass('app.openai_daily_usage') IS NOT NULL
+           AND to_regclass('app.openai_usage_30d') IS NOT NULL",
     )
     .fetch_one(&pool)
     .await
@@ -341,6 +344,127 @@ async fn postgres_integration_migration_upgrades_existing_schema() {
     assert!(subaccount_audit_table);
     pool.close().await;
     pg.stop();
+}
+
+#[tokio::test]
+async fn postgres_openai_usage_migration_preserves_budget_and_utc_gaps() {
+    let pg = Cluster::create();
+    let pool = sqlx::PgPool::connect(&pg.url()).await.unwrap();
+    let baseline = tempfile::tempdir().unwrap();
+    let migrations = Path::new(env!("CARGO_MANIFEST_DIR")).join("migrations");
+    for file in fs::read_dir(migrations).unwrap() {
+        let file = file.unwrap();
+        let name = file.file_name();
+        let filename = name.to_str().unwrap();
+        if filename.ends_with(".sql") && filename < "20261228000000" {
+            fs::copy(file.path(), baseline.path().join(name)).unwrap();
+        }
+    }
+    sqlx::migrate::Migrator::new(baseline.path())
+        .await
+        .unwrap()
+        .run(&pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO app.market_calendar_budget VALUES ('2026-12-01', 99700000)")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO app.market_calendar_external (outcome, next_pull_at, fetched_at)
+                 VALUES ('budget_exhausted', 'infinity', '2026-12-02T00:00:00Z')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::migrate!().run(&pool).await.unwrap();
+    let resumed: bool = sqlx::query_scalar(
+        "SELECT next_pull_at <= now() AND outcome = 'failed'
+            AND fetched_at = '2026-12-02T00:00:00Z' FROM app.market_calendar_external",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(resumed);
+    let reserved: i64 = sqlx::query_scalar(
+        "SELECT reserved_microusd FROM app.market_calendar_budget WHERE month_start='2026-12-01'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(reserved, 99_700_000);
+
+    let mut tx = pool.begin().await.unwrap();
+    sqlx::query("SET LOCAL TIME ZONE 'Pacific/Kiritimati'")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    let empty: bool = sqlx::query_scalar(
+        "SELECT count(*) = 30 AND count(DISTINCT day) = 30
+           AND min(day) = (now() AT TIME ZONE 'UTC')::date - 30
+           AND max(day) = (now() AT TIME ZONE 'UTC')::date - 1
+           AND bool_and(ROW(attempts, measured, exhausted, unknown_attempts, input_tokens,
+                            cached_input_tokens, output_tokens, search_calls,
+                            estimated_microusd, estimated_usd) IS NULL)
+         FROM app.openai_usage_30d",
+    )
+    .fetch_one(&mut *tx)
+    .await
+    .unwrap();
+    assert!(empty);
+    sqlx::query(
+        "INSERT INTO app.openai_daily_usage (day, attempts, measured, exhausted, estimated_microusd)
+         SELECT (now() AT TIME ZONE 'UTC')::date - n, 4, 2, 1, 1234567
+         FROM unnest(ARRAY[0, 1, 30, 31]) AS days(n)",
+    )
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    let observed: bool = sqlx::query_scalar(
+        "SELECT count(*) = 2 AND bool_and(unknown_attempts = 1 AND estimated_usd = 1.234567
+            AND input_tokens = 0 AND cached_input_tokens = 0 AND output_tokens = 0 AND search_calls = 0)
+         FROM app.openai_usage_30d WHERE attempts IS NOT NULL",
+    )
+    .fetch_one(&mut *tx)
+    .await
+    .unwrap();
+    assert!(observed);
+    tx.rollback().await.unwrap();
+    sqlx::query(
+        "INSERT INTO app.openai_daily_usage(day, attempts, measured, estimated_microusd)
+        VALUES ((now() AT TIME ZONE 'UTC')::date - 1, 1, 1, 123456789)",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let output = checked(
+        Command::new(env!("CARGO_BIN_EXE_web"))
+            .env_clear()
+            .env("DATABASE_URL", pg.url())
+            .arg("openai-usage"),
+    );
+    let values: Vec<serde_json::Value> = serde_json::from_str(&output).unwrap();
+    assert_eq!(values.len(), 30);
+    assert!(values[0]["estimated_usd"].is_null());
+    assert_eq!(values[29]["estimated_usd"], "123.456789");
+    for (exhausted, cached, cost) in [(2_i64, 0_i64, 0_i64), (0, 3, 0), (0, 0, -1)] {
+        let error = sqlx::query(
+            "INSERT INTO app.openai_daily_usage
+                (day, attempts, measured, exhausted, input_tokens, cached_input_tokens, estimated_microusd)
+             VALUES ((now() AT TIME ZONE 'UTC')::date, 2, 1, $1, 2, $2, $3)",
+        )
+        .bind(exhausted)
+        .bind(cached)
+        .bind(cost)
+        .execute(&pool)
+        .await
+        .unwrap_err();
+        assert_eq!(
+            error.as_database_error().unwrap().code().as_deref(),
+            Some("23514")
+        );
+    }
+    pool.close().await;
 }
 
 #[test]

@@ -23,6 +23,7 @@ type Failure = (&'static str, Option<&'static str>);
 enum Command<'a> {
     Serve,
     Migrate,
+    OpenAiUsage,
     PublishQuality(&'a Path),
     MacroEvidence(&'a Path, &'a Path, Option<&'a Path>),
 }
@@ -590,6 +591,7 @@ fn run() -> Result<(), Failure> {
         [] => Command::Serve,
         [command] if command == "serve" => Command::Serve,
         [command] if command == "migrate" => Command::Migrate,
+        [command] if command == "openai-usage" => Command::OpenAiUsage,
         [command, job, output, rest @ ..] if command == "macro-evidence" && rest.len() <= 1 => {
             Command::MacroEvidence(
                 Path::new(job),
@@ -602,7 +604,7 @@ fn run() -> Result<(), Failure> {
         }
         _ => {
             eprintln!(
-                "usage: web [serve|migrate|export-openapi|publish-quality INPUTS|macro-evidence JOB OUT [WEB_ENV]]"
+                "usage: web [serve|migrate|export-openapi|openai-usage|publish-quality INPUTS|macro-evidence JOB OUT [WEB_ENV]]"
             );
             return Err(("command_line", None));
         }
@@ -615,6 +617,17 @@ fn run() -> Result<(), Failure> {
 }
 
 async fn execute(command: Command<'_>) -> Result<(), Failure> {
+    if let Command::OpenAiUsage = command {
+        let url = zeroize::Zeroizing::new(
+            std::env::var("DATABASE_URL")
+                .map_err(|_| ("openai_usage", Some("missing_database")))?,
+        );
+        let report = web::calendar_ai::daily_usage(&url)
+            .await
+            .map_err(|_| ("openai_usage", Some("ledger_unavailable")))?;
+        println!("{report}");
+        return Ok(());
+    }
     if let Command::MacroEvidence(job, output, env_file) = command {
         return web::calendar_ai::run_evidence(job, output, env_file)
             .await

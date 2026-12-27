@@ -61,6 +61,8 @@ export WEB_PROBE_GOOGLE_DRIVE=true
 
 此模式要求 `FINANCE_BASE_URL` 使用 HTTP 回环地址和根路径。已有独立部署保持该目录为空，即可沿用原 Finance 连接。研究机不安装 Web。
 
-## 公告前证据与共享额度
+## 外部日历与公告检索
 
-常驻 Web 的日历和 `web macro-evidence` 使用同一个 `DATABASE_URL`、`WEB_OPENAI_CALENDAR_KEY_FILE`、`WEB_OPENAI_CALENDAR_MODEL` 及 `WEB_OPENAI_CALENDAR_RESERVE_MICROUSD`。升级前补齐获准的 `WEB_OPENAI_RATE_CARD`，缺失或过期时停止付费检索。项目还有其他用途时，设定 `WEB_OPENAI_OTHER_RESERVED_MICROUSD` 预先扣除其月预留。事件命令默认关闭，只有 Web 专用私有配置中的 `WEB_MACRO_EVIDENCE_ENABLED=1` 开启。具体字段和权限见[费率及本机配置](../docs/macro-evidence.md#开启前核对)。
+常驻 Web 和 `web macro-evidence` 使用同一 `DATABASE_URL`、`WEB_OPENAI_CALENDAR_KEY_FILE`、`WEB_OPENAI_CALENDAR_MODEL` 和有效的 `WEB_OPENAI_RATE_CARD`。事件命令另需 `WEB_MACRO_EVIDENCE_ENABLED=1`。费率表可用 `cached_input_per_million_microusd` 指定缓存输入单价，省略时按普通输入单价估算。
+
+Web 已取消月度预留，忽略旧的 `WEB_OPENAI_CALENDAR_RESERVE_MICROUSD` 和 `WEB_OPENAI_OTHER_RESERVED_MICROUSD`。`web openai-usage` 仅需 `DATABASE_URL`。[费率及本机配置](../docs/macro-evidence.md#开启前核对)

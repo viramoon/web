@@ -4,8 +4,6 @@ use chrono::{TimeDelta, TimeZone};
 use std::os::unix::fs::PermissionsExt;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-const LIMIT: i64 = 100_000_000;
-const CHARGE: i64 = 200_000;
 const SOURCE: &str = "https://publisher.invalid/release";
 
 fn now() -> DateTime<Utc> {
@@ -41,93 +39,93 @@ fn connection(pg: &Cluster) -> Database {
     Database::new(&pg.url(), Duration::from_secs(3), Duration::from_secs(3)).unwrap()
 }
 
-async fn reserved(db: &Database, t: DateTime<Utc>) -> i64 {
-    report(db, t, LIMIT, &Outcome::skip("test")).await.unwrap()["reserved_microusd"]
-        .as_i64()
+async fn fill_legacy_budget(db: &Database) {
+    sqlx::query("INSERT INTO app.market_calendar_budget VALUES ('2026-12-01',100000000)")
+        .execute(&mut *db.connection().await.unwrap())
+        .await
+        .unwrap();
+}
+
+async fn assert_legacy_budget_unchanged(db: &Database) {
+    let rows: Vec<(chrono::NaiveDate, i64)> =
+        sqlx::query_as("SELECT month_start, reserved_microusd FROM app.market_calendar_budget")
+            .fetch_all(&mut *db.connection().await.unwrap())
+            .await
+            .unwrap();
+    assert_eq!(
+        rows,
+        [(
+            chrono::NaiveDate::from_ymd_opt(2026, 12, 1).unwrap(),
+            100_000_000
+        )]
+    );
+}
+
+async fn attempts(db: &Database, key: &str) -> i64 {
+    sqlx::query_scalar("SELECT attempts FROM app.macro_evidence WHERE snapshot_id = $1")
+        .bind(key)
+        .fetch_one(&mut *db.connection().await.unwrap())
+        .await
         .unwrap()
 }
 
 #[tokio::test]
-async fn calendar_and_macro_share_the_last_thirty_cents() {
+async fn full_legacy_budget_does_not_block_concurrent_calendar_and_macro_requests() {
     let pg = Cluster::create();
     let db = connection(&pg);
     db.migrate().await.unwrap();
-    let mut conn = db.connection().await.unwrap();
-    sqlx::query("INSERT INTO app.market_calendar_budget VALUES ($1,99700000)")
-        .bind(month_window(now()).0)
-        .execute(&mut *conn)
-        .await
-        .unwrap();
+    fill_legacy_budget(&db).await;
     let calls = AtomicUsize::new(0);
     let task = job();
-    let (a, b) = tokio::join!(
-        reserve(&db, now(), CHARGE, LIMIT),
-        collect(&db, &task, now, CHARGE, LIMIT, || async {
+    let (calendar, evidence) = tokio::join!(
+        reserve(&db, now()),
+        collect(&db, &task, now, || async {
             calls.fetch_add(1, Ordering::Relaxed);
             Ok(mock(json!([])))
         })
     );
-    let calendar = a.unwrap().is_some();
-    let outcome = b.unwrap();
-    assert_eq!(calendar as usize + calls.load(Ordering::Relaxed), 1);
-    assert_eq!(
-        outcome.status,
-        if calendar {
-            "budget_exhausted"
-        } else {
-            "missing"
-        }
-    );
-    assert_eq!(reserved(&db, now()).await, 99_900_000);
+    assert!(calendar.unwrap().is_some());
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
+    assert_eq!(evidence.unwrap().status, "missing");
+    assert_legacy_budget_unchanged(&db).await;
+
     let next = now() + TimeDelta::minutes(11);
-    assert_eq!(reserved(&db, next).await, 0);
+    assert!(reserve(&db, next).await.unwrap().is_none());
     let mut changed = job();
     changed.scheduled_at += TimeDelta::minutes(5);
     assert_eq!(
-        collect(
-            &db,
-            &changed,
-            || next,
-            CHARGE,
-            LIMIT,
-            || async { Ok(mock(json!([]))) }
-        )
-        .await
-        .unwrap()
-        .status,
+        collect(&db, &changed, || next, || async { Ok(mock(json!([]))) })
+            .await
+            .unwrap()
+            .status,
         "missing"
     );
-    assert_eq!(reserved(&db, next).await, CHARGE);
-    assert_eq!(reserved(&db, now()).await, 99_900_000);
-    drop(conn);
+    assert!(
+        reserve(&db, now() + TimeDelta::hours(4))
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert_legacy_budget_unchanged(&db).await;
     db.close().await;
 }
 
 #[tokio::test]
-async fn timeouts_and_rate_limits_remain_charged_and_cached_success_survives_restart() {
+async fn timeouts_and_rate_limits_keep_retry_delay_and_cached_success_survives_restart() {
     let pg = Cluster::create();
     let db = connection(&pg);
     db.migrate().await.unwrap();
     for (offset, reason) in [(0, "timeout"), (1, "rate_limited")] {
         let instant = now() + TimeDelta::minutes(offset);
-        let result = collect(
-            &db,
-            &job(),
-            || instant,
-            CHARGE,
-            LIMIT,
-            || async { Err(reason) },
-        )
-        .await
-        .unwrap();
+        let result = collect(&db, &job(), || instant, || async { Err(reason) })
+            .await
+            .unwrap();
         assert_eq!(result.reason, Some(reason));
         assert_eq!(
             collect(
                 &db,
                 &job(),
                 || instant,
-                CHARGE,
-                LIMIT,
                 || async { panic!("premature retry") }
             )
             .await
@@ -144,8 +142,8 @@ async fn timeouts_and_rate_limits_remain_charged_and_cached_success_survives_res
         Ok(mock(json!([record("1.2300"), record("1.2400")])))
     };
     let (a, b) = tokio::join!(
-        collect(&db, &task, clock, CHARGE, LIMIT, send),
-        collect(&db, &task, clock, CHARGE, LIMIT, send)
+        collect(&db, &task, clock, send),
+        collect(&db, &task, clock, send)
     );
     assert_eq!(calls.load(Ordering::Relaxed), 1);
     let package = a.unwrap().package.or(b.unwrap().package).unwrap();
@@ -155,101 +153,82 @@ async fn timeouts_and_rate_limits_remain_charged_and_cached_success_survives_res
     db.close().await;
     let db = connection(&pg);
     db.migrate().await.unwrap();
-    let restored = collect(&db, &task, clock, CHARGE, LIMIT, || async {
-        panic!("cache miss")
-    })
-    .await
-    .unwrap();
+    let restored = collect(&db, &task, clock, || async { panic!("cache miss") })
+        .await
+        .unwrap();
     assert_eq!(restored.package, Some(package));
-    assert_eq!(reserved(&db, now()).await, 3 * CHARGE);
+    assert_eq!(attempts(&db, &task.key(clock())).await, 3);
     let mut restricted = job();
     restricted.allowed_domains = vec!["other.invalid".into()];
     assert_eq!(
-        collect(&db, &restricted, clock, CHARGE, LIMIT, || async {
-            panic!()
-        })
-        .await
-        .unwrap()
-        .status,
+        collect(&db, &restricted, clock, || async { panic!() })
+            .await
+            .unwrap()
+            .status,
         "binding_conflict"
     );
     db.close().await;
 }
 
 #[tokio::test]
-async fn pause_optional_work_at_eighty_percent_and_recover_abandoned_attempts() {
+async fn weekly_summaries_run_with_full_legacy_budget_and_abandoned_attempts_recover() {
     let pg = Cluster::create();
     let db = connection(&pg);
     db.migrate().await.unwrap();
-    assert!(
-        reserve(&db, now(), 80_000_000, LIMIT)
-            .await
-            .unwrap()
-            .is_some()
-    );
-    let mut low = job();
-    low.task = "summary".into();
-    assert_eq!(
-        collect(&db, &low, now, CHARGE, LIMIT, || async { panic!() })
-            .await
-            .unwrap()
-            .status,
-        "deferred"
-    );
-    let reduced_limit = LIMIT - 20_000_000;
-    assert_eq!(
-        collect(&db, &low, now, CHARGE, reduced_limit, || async { panic!() })
-            .await
-            .unwrap()
-            .status,
-        "budget_exhausted"
-    );
-    assert_eq!(
-        report(&db, now(), reduced_limit, &Outcome::skip("test"))
-            .await
-            .unwrap()["warning"],
-        true
-    );
-    let task = job();
-    let key = task.key(now());
-    let Claim::Dispatch(first) = claim(&db, &task, &key, now(), CHARGE, LIMIT).await.unwrap()
-    else {
-        panic!()
+    fill_legacy_budget(&db).await;
+    let weekly = Job {
+        task: "summary".into(),
+        window: "weekly".into(),
+        ..job()
     };
-    let later = now() + TimeDelta::minutes(3);
-    let retry = collect(
+    let summary = collect(&db, &weekly, now, || async {
+        Ok(mock(json!([record("1.2")])))
+    })
+    .await
+    .unwrap();
+    assert_eq!(summary.status, "ready");
+    let cached = collect(
         &db,
-        &task,
-        || later,
-        CHARGE,
-        LIMIT,
-        || async { Ok(mock(json!([]))) },
+        &weekly,
+        || now() + TimeDelta::days(1),
+        || async { panic!("same New York week after UTC month change must use the cache") },
     )
     .await
     .unwrap();
+    assert_eq!(cached.package, summary.package);
+    assert_eq!(attempts(&db, &weekly.key(now())).await, 1);
+    let task = job();
+    let key = task.key(now());
+    let Claim::Dispatch(first) = claim(&db, &task, &key, now()).await.unwrap() else {
+        panic!()
+    };
+    assert!(matches!(
+        claim(&db, &task, &key, now() + TimeDelta::seconds(119))
+            .await
+            .unwrap(),
+        Claim::Skip("busy")
+    ));
+    let later = now() + TimeDelta::minutes(3);
+    let retry = collect(&db, &task, || later, || async { Ok(mock(json!([]))) })
+        .await
+        .unwrap();
     assert_eq!(retry.status, "missing");
     assert!(
         !finish(&db, &key, first, later, Some(&json!({"overwritten":true})))
             .await
             .unwrap()
     );
-    assert_eq!(reserved(&db, now()).await, 80_400_000);
+    assert_eq!(attempts(&db, &key).await, 2);
+    assert_legacy_budget_unchanged(&db).await;
     let late = Job {
         event_id: "missed".into(),
         ..job()
     };
     assert_eq!(
-        collect(
-            &db,
-            &late,
-            || late.scheduled_at,
-            CHARGE,
-            LIMIT,
-            || async { panic!() }
-        )
-        .await
-        .unwrap()
-        .status,
+        collect(&db, &late, || late.scheduled_at, || async { panic!() })
+            .await
+            .unwrap()
+            .status,
         "late"
     );
     db.close().await;
@@ -292,18 +271,24 @@ fn does_not_promote_inferred_unauthorized_or_late_material() {
 
 #[test]
 fn checked_rates_require_matching_approval_expiry_and_integer_microdollars() {
-    let load = |card: Value| {
+    let load = |card: Value, legacy: Option<&str>| {
         CalendarProviderSettings::load(&|k| match k {
             "WEB_OPENAI_CALENDAR_MODEL" => Some("synthetic".into()),
             "WEB_OPENAI_CALENDAR_KEY_FILE" => Some("/unread".into()),
-            "WEB_OPENAI_CALENDAR_RESERVE_MICROUSD" => Some("1".into()),
+            "WEB_OPENAI_CALENDAR_RESERVE_MICROUSD" | "WEB_OPENAI_OTHER_RESERVED_MICROUSD" => {
+                legacy.map(str::to_owned)
+            }
             "WEB_OPENAI_RATE_CARD" => Some(card.to_string()),
             _ => None,
         })
     };
     let card = json!({"model":"synthetic","valid_until":"2027-01-01T00:00:00Z","max_input_tokens":10001,
         "input_per_million_microusd":100,"output_per_million_microusd":1000,"search_microusd":500});
-    assert_eq!(load(card.clone()).ceiling(now()), Some(1511));
+    for legacy in [None, Some("100000000"), Some("invalid")] {
+        let settings = load(card.clone(), legacy);
+        assert!(settings.valid_at(now()));
+        assert_eq!(settings.estimate(40004, 0, 6000, 3), Some(1511));
+    }
     for (field, val) in [
         ("model", json!("unlisted")),
         ("valid_until", json!(now())),
@@ -312,9 +297,9 @@ fn checked_rates_require_matching_approval_expiry_and_integer_microdollars() {
     ] {
         let mut invalid = card.clone();
         invalid[field] = val;
-        assert_eq!(load(invalid).ceiling(now()), None);
+        assert!(!load(invalid, None).valid_at(now()));
     }
-    assert_eq!(load(Value::Null).ceiling(now()), None);
+    assert!(!load(Value::Null, None).valid_at(now()));
 }
 
 #[tokio::test]
@@ -331,8 +316,16 @@ async fn local_files_are_private_and_no_key_or_disabled_means_no_provider() {
     fs::write(&env, "WEB_MACRO_EVIDENCE_ENABLED=0\n").unwrap();
     fs::set_permissions(&env, fs::Permissions::from_mode(0o600)).unwrap();
     assert_eq!(run_evidence(&out, &out, Some(&env)).await, Err("disabled"));
-    let provider = openai::OpenAi::new(dir.path().join("missing"), "synthetic".into()).unwrap();
+    let settings = CalendarProviderSettings::load(&|name| match name {
+        "WEB_OPENAI_CALENDAR_MODEL" => Some("synthetic".into()),
+        "WEB_OPENAI_CALENDAR_KEY_FILE" => Some(dir.path().join("missing").display().to_string()),
+        _ => None,
+    });
+    let wait = Duration::from_secs(2);
+    let db = Database::new("postgresql://localhost/test", wait, wait).unwrap();
+    let provider = openai::OpenAi::new(&settings, &db).unwrap();
     assert!(provider.key().await.is_err());
+    db.close().await;
 }
 
 #[tokio::test(start_paused = true)]
@@ -342,7 +335,7 @@ async fn stalled_ledger_never_dispatches_macro_retrieval() {
         .unwrap()
         .with_stalled_connections();
     assert!(matches!(
-        collect(&db, &job(), now, CHARGE, LIMIT, || async { panic!() }).await,
+        collect(&db, &job(), now, || async { panic!() }).await,
         Err("ledger_unavailable")
     ));
 }
@@ -352,14 +345,14 @@ fn legacy_calendar_settings_without_approved_prices_disable_both_callers() {
     let get = |name: &str| match name {
         "WEB_OPENAI_CALENDAR_MODEL" => Some("synthetic".into()),
         "WEB_OPENAI_CALENDAR_KEY_FILE" => Some("/unread".into()),
-        "WEB_OPENAI_CALENDAR_RESERVE_MICROUSD" => Some(CHARGE.to_string()),
+        "WEB_OPENAI_CALENDAR_RESERVE_MICROUSD" => Some("200000".into()),
         "WEB_MACRO_EVIDENCE_ENABLED" => Some("1".into()),
         _ => None,
     };
     let settings = CalendarProviderSettings::load(&get);
     assert!(!settings.enabled());
     assert!(settings.evidence_enabled);
-    assert!(settings.ceiling(now()).is_none());
+    assert!(!settings.valid_at(now()));
 }
 
 #[test]
@@ -389,7 +382,7 @@ fn schedule_change_is_unconfirmed_and_weekly_retry_reuses_its_window() {
 }
 
 #[tokio::test]
-async fn crossing_utc_month_or_publication_cutoff_cannot_leak_an_expectation() {
+async fn crossing_utc_month_allows_dispatch_but_publication_cutoff_still_applies() {
     let pg = Cluster::create();
     let db = connection(&pg);
     db.migrate().await.unwrap();
@@ -404,14 +397,36 @@ async fn crossing_utc_month_or_publication_cutoff_cannot_leak_an_expectation() {
                 now() + TimeDelta::minutes(11)
             }
         },
-        CHARGE,
-        LIMIT,
-        || async { panic!("dispatch crossed month") },
+        || async { Ok(mock(json!([record("1.2")]))) },
     )
     .await
     .unwrap();
-    assert_eq!(response.reason, Some("month_changed"));
-    assert_eq!(reserved(&db, now()).await, CHARGE);
+    assert_eq!(response.status, "ready");
+    assert_eq!(
+        response.package.unwrap()["captured_at"],
+        json!(now() + TimeDelta::minutes(11))
+    );
+    let missed = Job {
+        event_id: "late-dispatch".into(),
+        ..job()
+    };
+    let calls = AtomicUsize::new(0);
+    let blocked = collect(
+        &db,
+        &missed,
+        || {
+            if calls.fetch_add(1, Ordering::Relaxed) == 0 {
+                now()
+            } else {
+                missed.scheduled_at
+            }
+        },
+        || async { panic!("dispatch at publication must be blocked") },
+    )
+    .await
+    .unwrap();
+    assert_eq!(blocked.status, "late");
+    assert!(blocked.package.is_none());
     let task = Job {
         event_id: "late-response".into(),
         ..job()
@@ -427,14 +442,17 @@ async fn crossing_utc_month_or_publication_cutoff_cannot_leak_an_expectation() {
                 task.scheduled_at
             }
         },
-        CHARGE,
-        LIMIT,
         || async { Ok(mock(json!([record("1.2")]))) },
     )
     .await
     .unwrap();
     assert_eq!(late.status, "late");
     assert!(late.package.is_none());
-    assert_eq!(reserved(&db, now()).await, 2 * CHARGE);
+    let stored: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM app.macro_evidence WHERE candidates IS NOT NULL")
+            .fetch_one(&mut *db.connection().await.unwrap())
+            .await
+            .unwrap();
+    assert_eq!(stored, 1);
     db.close().await;
 }
