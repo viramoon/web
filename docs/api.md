@@ -218,7 +218,7 @@ finance 返回 `state: unavailable` 和原因时，旧作业、尚无成功结�
 
 | 记录类型 | 身份与状态 |
 | --- | --- |
-| `colab-task.v1` | `plan.research_id` 为任务名。用规范文本内的 `manifest_sha256` 唯一定位原始任务，同名冲突可同时显示。进度必填，`state` 与 `progress.status` 一致。按[阶段与计数](studies.md#核对-drive-任务)核对 IBKR、ThetaData、云端和 Colab 状态。可选回执仅含摘要 |
+| `colab-task.v1` | `plan.research_id` 为任务名。用规范文本内的 `manifest_sha256` 唯一定位原始任务，同名冲突可同时显示。进度必填，`state` 与 `progress.status` 一致。按任务锁定版本和[阶段与计数](studies.md#核对-drive-任务)核对补数来源、云端和 Colab 状态。可选回执仅含摘要 |
 | `research.v2` 和 `research.v3` | 按研究代号和版本定位。保留日线 19 字段以及[七种历史事件模板](studies.md#为真实数据确认映射)的 30 字段。费用、UTC 纳秒和统计小数保留原始十进制文本 |
 | `research.v4` | 四类矩阵或 GPU 研究保留固定版本的 `ObjectRef`，核对可选的 `schema_version`、`task_type`、`request_id`、`lifecycle_stage`。费用、容差和算力额度保留原始十进制文本 |
 
@@ -430,7 +430,9 @@ finance 的 `200` 和合法的部分接纳正文共同确认转发结果。收�
 
 web 校验对应的 `ibkr/opra` 或 `ibkr/opra-history` 展示许可。嵌套观察覆盖需要 OPRA 展示许可，历史证据水位需要 OPRA 历史本机记录许可。成功响应保留 finance 原始 JSON，包含许可标签、明确的 `null`、未知值、十进制价量、金额和大整数字符串。缺少快照或核验窗口时保留上游 404。已取得的空页与带无法回补原因的报告都可返回 200。上游来源未接入时返回 `503 finance_unavailable`，其它错误沿用 W8 的映射。请求读取已取得的结果，历史核验由行情所有者管理。[部署与排查](../RUNBOOK.md#w9-期权流)
 
-**仍待后续接入。** `/market/subscriptions` 的 `finance_lines` 保留 `finance_contract_pending` 兼容字段，需查券商预算时使用 `/market/subscriptions/budget`。仅带旧参数的期权链和未支持的敞口情景仍按 W8 返回 `finance_contract_pending`。向行情所有者提交订阅或深度 focus、浏览器实时显示流和部署侧数据源接线仍待后续交付。F10d 的逐笔核验与水位通过上述 REST 查询。
+**兼容字段与供数范围**
+
+`/market/subscriptions` 的 `finance_lines` 保留 `finance_contract_pending` 兼容字段，需查券商预算时使用 `/market/subscriptions/budget`。仅带旧参数的期权链和未支持的敞口情景仍按 W8 返回 `finance_contract_pending`。[W15 需求转发](#w15-订阅需求转发)和 [W16 期权流](#w16-期权流推送与续传)已在网关接入。需求被接纳或连接已建立，都不能证明上游已供数。按[行情组错误语义](#finance-路由组熔断)区分未接入、故障与缺少快照，另查产品许可和覆盖。F10d 的逐笔核验与水位通过上述 REST 查询。
 
 ## W16 期权流推送与续传
 
@@ -490,7 +492,11 @@ WS 与 SSE 共享 16 条并发连接及每分钟 120 次建立请求的限额。
 
 生产模式下，九个雷达读接口使用同一专用本机套接字（`radar.sock`）及独立熔断器。套接字断开时显示不可用，不回退到回放行情。原有的只读账户组合、成交与 Paper 委托核验（`accounts/activity`）、回测和就绪探测继续使用原回环 Finance 连接。接线说明见[部署配置](../config/README.md)。
 
-部署与交易通道边界：Web 仅部署在生产机或独立网关环境，不在 24 小时离线研究节点（`install.sh research`）运行，不直连研究机，不代理本机配置台（`:8091`），且绝不持有研究节点密钥、研究同步凭据、原始私有交易数据或实盘交易凭据，不暴露任何下单、撤单或交易执行控制接口。上游 IBKR 默认 `IB_ACCOUNT_MODE=paper`；受管行情与账户采集 Gateway（`4001` / `4002`）的 `live` 模式仅用于单账户（`IB_ALLOWED_ACCOUNT`）只读访问，并由 `fertile` 校验 `ReadOnlyApi=yes`；`finance-execute` 仅支持本地模拟和隔离 Paper（拒绝 Live 写入）；独立实盘委托通道 `finance-execute-live`（`127.0.0.1:4004`）默认关闭且禁止开机自启，须由主机管理员经本机私有管道显式授予短期临时授权（最长 8 小时），不自动启用、不复用采集连接，也不经 Finance HTTP API 或 Web 暴露（见 [Finance 目标仓位执行](https://github.com/viramoon/finance/blob/main/docs/target-execution.md#独立-live-执行)）。
+Web 仅部署在生产机或独立网关环境。24 小时离线研究节点（`install.sh research`）不运行 Web。网关不直连研究机，不代理本机配置台（`:8091`），不持有研究节点密钥、研究同步凭据、原始私有交易数据或实盘交易凭据。
+
+网关不接受直接下单或撤单。管理员可按[子账户控制规则](#多账户虚拟子账户父子双层风控与三级停发新单围栏)调整执行模式和停发新单。围栏不会自动撤销在途单或平仓。[回测取消](#作业治理与决策信号)只作用于回测作业，不能用于停止[只读研究计划](#研究计划)。
+
+上游 IBKR 默认 `IB_ACCOUNT_MODE=paper`；受管行情与账户采集 Gateway（`4001` / `4002`）的 `live` 模式仅用于单账户（`IB_ALLOWED_ACCOUNT`）只读访问，并由 `fertile` 校验 `ReadOnlyApi=yes`；`finance-execute` 仅支持本地模拟和隔离 Paper（拒绝 Live 写入）；独立实盘委托通道 `finance-execute-live`（`127.0.0.1:4004`）默认关闭且禁止开机自启，须由主机管理员经本机私有管道显式授予短期临时授权（最长 8 小时），不自动启用、不复用采集连接，也不经 Finance HTTP API 或 Web 暴露（见 [Finance 目标仓位执行](https://github.com/viramoon/finance/blob/main/docs/target-execution.md#独立-live-执行)）。
 
 ## 备份与采集质量
 

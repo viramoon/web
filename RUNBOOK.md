@@ -37,7 +37,7 @@ python3 -B scripts/research_library.py "$EXPORT_DIR/manifest.json" "$PRIVATE_DIR
 ## 研究计划与证据
 
 1. 按[离线验证](docs/studies.md#离线验证)检查 Web 可执行文件、单文件发布工具和匹配的 Finance。整包的阅读工具位于 `web/scripts/research_library.py`，用同包 `runtime/venv/bin/python -I -B` 启动。私人阅读根和临时导出必须在静态根、候选与仓库之外。
-2. 新任务由获授权的投递方放入 Google Drive 的 `research-in`。管理员经 `GET /api/v1/research/plans` 核对任务名、`manifest_sha256`、补数阶段、云端计数与回执摘要。Web 不接受计划提交、预览和控制，旧版页面写请求返回 404 或 405 时请更新整包，禁止重试写入。
+2. 新任务由获授权的投递方放入 Google Drive 的 `research-in`。管理员经 `GET /api/v1/research/plans` 核对任务名、`manifest_sha256`、补数阶段、云端计数与回执摘要。Web 不接受计划提交、预览和控制，旧版页面写请求返回 404 或 405 时请更新整包，禁止重试写入。按[原任务版本和阶段](docs/studies.md#核对-drive-任务)核对来源，不能从多来源状态猜测供应商。
 3. 502 检查 Finance 与 Web 版本、规范摘要和字段范围。503 或 504 先核对 Finance 可达性，再查询列表。用 `GET /api/v1/system/production` 交叉核对生产快照时间和研究服务状态。等待补数、云端核验、冲突或会话释放时，在上游核对同一任务回执，避免重复投递或手动拉起第二个会话。
 4. 历史记录从 `/research-library` 核对同版卡与原表。阅读撤权后应按上游授权流程停止相关任务和数据发布，独立状态查询继续可用。`blocked/no_score` 按[缺口说明](docs/studies.md#结果与退化)复查可见时点、来源、重叠和分区。旧报告留在原评价角色私有目录。回退时保持写入口关闭，核实上游账本和未完成会话。没有新增 SQL 迁移。
 
@@ -241,9 +241,11 @@ W14 引入的 finance 提交 `7b874d7` 包含 F14 公开回测筛选与 FCI2 的
 
 ## W8 期权和场所深度
 
-先部署含 F10c 的 finance，再切换 web。使用现有 `FINANCE_BASE_URL`，由 finance 的已授权 IBKR paper 只读行情所有者接入链和调度器、Nasdaq 深度回调、敞口输入快照及已取得的历史链批次。单独启动 finance API 时，这些来源可能未装配。若新读路径返回 `503 finance_unavailable`，除连通性和熔断外，还应检查该来源是否已接入且具有展示许可。上游已接入但不存在相应快照或历史窗口时，保留 404。
+先核对总仓 gitlink 与 Web [契约来源](openapi/finance.commit)。W8、W9、W15、W16 描述已有的网关接口，能否供数取决于该版 Finance 的装配、许可和覆盖。下文旧行情所有者和扫描器的说明仅适用于原来支持这些功能的版本。采用 [ADR-0298](https://github.com/viramoon/finance/blob/8874ae49488b55cd4a85b77ba4891b8fcd45c24a/docs/adr/ADR-0298-three-source-l1.md) 后，保持股票轮询、动态扫描、OPRA 轮转和深度订阅停用，按原有证据核对历史窗口。勿因空页、`disabled` 或 503 恢复这些采集。
 
-`GET /api/v1/options/open-interest` 返回已确认的股票和到期日。核对 `window.phase`、`started_at`、`retained_from`、`available_dates` 及两日的 `truncated`。采集进程重启或缺少更早日期时，比较为空。0DTE 缺少当日合约时不能代入下一到期日。先恢复 finance 的只读订阅和展示许可，再复查采样，避免反复请求历史成交接口。
+旧版 W8 依赖 F10c。使用现有 `FINANCE_BASE_URL`，由 finance 的已授权 IBKR paper 只读行情所有者接入链和调度器、Nasdaq 深度回调、敞口输入快照及已取得的历史链批次。单独启动 finance API 时，这些来源可能未装配。若新读路径返回 `503 finance_unavailable`，除连通性和熔断外，还应检查该来源是否已接入且具有展示许可。上游已接入但不存在相应快照或历史窗口时，保留 404。
+
+`GET /api/v1/options/open-interest` 返回已确认的股票和到期日。核对 `window.phase`、`started_at`、`retained_from`、`available_dates` 及两日的 `truncated`。采集进程重启或缺少更早日期时，比较为空。0DTE 缺少当日合约时不能代入下一到期日。先核对既有样本和展示许可，避免反复请求历史成交接口。
 
 期权链使用已确认的券商 `underlying_con_id`，仅带旧参数的合法请求仍返回 `503 finance_contract_pending`。敞口使用 F1 `underlying_id`。场所深度请读 `/api/v1/market/depth?symbol=…`，仅当状态为 `receiving` 时展示盘口。历史链查询使用已取得的精确窗口。上述 GET 仅查已接入的数据与状态，供应商会话及采集任务由行情所有者管理。[路径和参数](docs/api.md#w8-期权场所深度与券商线路)
 
@@ -251,23 +253,23 @@ W14 引入的 finance 提交 `7b874d7` 包含 F14 公开回测筛选与 FCI2 的
 
 先升级 finance，再部署锁定同一契约的 web。没有新增 web 端配置、密钥或数据库迁移。仅在 finance 私有配置中显式启用 `api.market_radar` 并逐项确认许可。IBKR 行情线由采集进程独占，不能与它的旧行情所有者同时启用。可仅用本机日线装配盘前名单。Databento 初始化后不发起付费查询。期权逐笔需要支持全市场交易流的权利，OI 读取还需要对应日期的历史权限。首次请求可能涉及两次历史查询，web 给该路径单次十秒上限且不重试，仍受全局请求时限约束。其余读取沿用已有时限。
 
-扫描只在已获许可的 finance 私有配置中设置 `ib.scanner` 后启用。管理员可用 `/api/v1/market/radar?focus=scanned` 核对分榜更新及去重后的实时覆盖。未启用扫描时响应省略 `scanner`，仍可通过 `motion` 观察已覆盖标的的短时涨跌。榜单没有提供成交价、日内交易量或完整实时行情。拒绝、目录不支持、临时离线、超时和空榜各自独立。盘外暂停是预期行为。若只有一榜受限，核对当前会话的参数目录、其它客户端并发数和产品许可。
+旧版扫描状态仅适用于已获许可且配置了 `ib.scanner` 的历史版本。管理员可用 `/api/v1/market/radar?focus=scanned` 核对分榜更新及去重后的实时覆盖。未启用扫描时响应省略 `scanner`，仍可通过 `motion` 观察已覆盖标的的短时涨跌。榜单没有提供成交价、日内交易量或完整实时行情。拒绝、目录不支持、临时离线、超时和空榜各自独立。盘外暂停是预期行为。若只有一榜受限，核对当前会话的参数目录、其它客户端并发数和产品许可。
 
 用管理员会话访问 [雷达接口](docs/api.md#市场雷达)。未启用时 503，缺授权时 403。502 时检查两端版本、上游授权标签、纽约交易日、统计数与精确数值。先核对 `ib`、`theta`、`expirations`、`positions` 和 `history` 各自状态。交易日归档只包含当时收到且达到采集门槛的大单。先核对所选日期的首末时刻与中断次数，跨日会重新开始计数。若订阅少于计划，查看券商额度、其它 TWS 使用和合约确认进度。已订阅但缺少新鲜报价、分钟线不连续或样本不足都可能使指标未就绪。`positions` 来自本机保护名单，无需账户查询。无目录或无逐笔流时，空列表不表示没有 0DTE 或大单。复盘先看完整、部分和未知标的数，再解释漏报，不能用局部结果代表全市场。
 
 ## W9 期权流
 
-先切换至包含 F10d 的 finance，再切换 web。W9 沿用 `FINANCE_BASE_URL`、现有进程和端口，无需迁移、环境变量或数据目录。共享行情所有者需以 IBKR paper 只读模式分别装配 OPRA 观察快照和 OPRA 历史核验报告。独立 finance API 未装配数据源时返回 503。在已装配的实例上，先用管理员会话按合约 `con_id` 与已知窗口查询两条读取路径。404 时核对上游库存窗口和产品展示许可。核验中的局部覆盖和无法回补原因可能随成功响应返回。GET 仅查看已有结果，保持原有订阅和采集流程。[请求与错误语义](docs/api.md#w9-期权流观察与历史核验)
+W9 的历史接口依赖 F10d。W9 沿用 `FINANCE_BASE_URL`、现有进程和端口，无需迁移、环境变量或数据目录。旧版共享行情所有者提供的 OPRA 观察快照与历史核验报告需分别核对。独立 finance API 未装配数据源时返回 503。在已装配的实例上，先用管理员会话按合约 `con_id` 与已知窗口查询两条读取路径。404 时核对上游库存窗口和产品展示许可。核验中的局部覆盖和无法回补原因可能随成功响应返回。GET 仅查看已有结果，保持原有订阅和采集流程。[请求与错误语义](docs/api.md#w9-期权流观察与历史核验)
 
 ## W15 自选与深度订阅需求
 
-先部署支持 F15 `allow_partial` 的 finance，再切换 web。使用现有 `FINANCE_BASE_URL`、进程、端口和自选表。finance 行情所有者默认关闭，合法写入会返回 `X-Finance-Subscription-State: disabled`。采集启用由 finance 部署负责，使用已授权的 IBKR paper 只读账户与产品配置。`enabled` 表示所有者已接收合格需求，实际行情覆盖通过预算和场所深度接口观察。[订阅需求接口](docs/api.md#w15-订阅需求转发)
+W15 转发支持 F15 `allow_partial`。使用现有 `FINANCE_BASE_URL`、进程、端口和自选表。finance 行情所有者默认关闭，合法写入会返回 `X-Finance-Subscription-State: disabled`。上游是否支持采集取决于实际锁定的 Finance 和产品授权。`enabled` 表示所有者已接收合格需求，实际行情覆盖通过预算和场所深度接口观察。[订阅需求接口](docs/api.md#w15-订阅需求转发)
 
 写入报错后先 GET 对应的 web 自选或焦点，核对已保存的自选 revision 与最近确认的焦点。自选中的 `unsupported_instrument_ids` 指出未进入订阅需求的标的。若收到 `400 unsupported_depth_focus`，可检查所选标的的 TotalView 资格。超时后，运维可在受控内网通过 finance 的 `GET /api/v1/market/subscriptions/demand` 核对所有者状态。web 后台定期提交最新需求，可在 finance 恢复或重启后重新同步。web 重启后需重新选定进程内的焦点。[错误和重送语义](docs/api.md#w15-订阅需求转发)
 
 ## W16 期权流推送
 
-先部署含 F16 的 finance main，再升级 web 和 frontend。沿用 `FINANCE_BASE_URL`、web 进程及端口，新路径无需新增环境变量、迁移或数据目录。需展示观察时，由已授权的 IBKR paper 只读行情所有者向 finance 发布观察。独立 finance API 未装配发布器时会发送 `disabled` 状态并保持空闲，恢复快照返回 `503 finance_unavailable`。收到明确的未装配响应时，web 将该结果视为 finance 可达，现有行情接口仍可正常访问。
+W16 依赖 F16 契约。沿用 `FINANCE_BASE_URL`、web 进程及端口，新路径无需新增环境变量、迁移或数据目录。显示观察结果前先核对上游发布器与产品许可。独立 finance API 未装配发布器时会发送 `disabled` 状态并保持空闲，恢复快照返回 `503 finance_unavailable`。收到明确的未装配响应时，web 将该结果视为 finance 可达，现有行情接口仍可正常访问。
 
 入口代理转发 WebSocket 升级头、同源 `Origin` 和 SSE 的 `Last-Event-ID`。SSE 关闭响应缓冲，空闲超时应容纳 finance 的 15 秒保活。请求、流及代理日志只记录必要的路由和状态元数据，勿采集行情正文、游标、查询参数和身份头。
 

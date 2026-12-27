@@ -21,7 +21,8 @@
 | 需配置 · `finance.rs::Finance::{probe,read,write}`、`circuit.rs` | 路由经生成客户端访问 `FINANCE_BASE_URL`，默认回环。研究、行情和账户熔断边界分开，雷达可独立。`GET /system/status` 先查依赖，`finance.circuits` 给出四路阶段与连续失败数。幂等读按配置重试，写入单次转发 | 502 核契约，503 查熔断和读源，504 先回查再决定重试。不上送未知认证材料 | `finance` |
 | 可用 · `blog/mod.rs::routes` | 公开 `GET /blog/posts?limit=1`、按 slug 读正文。受控数据库角色维护已发布、定时或撤下文章，UTC 发布时点，纯文本 | 404 核状态与发布时间，503 恢复数据库 | `blog` |
 | 需配置 · `accounts.rs::read`、`portfolio.rs::portfolio` | 组合与账户页管理员只读 `/accounts` 和组合快照。双方 `FERTILE_ENABLE_ACCOUNTS=1` 才启用，要求回环。上游负责采集、币种、估值、账户日和持仓 | 断开状态也可返回 200。核对双端开关、账户范围、最后可用余额与时间，禁止推导实时交易能力 | `account` |
-| 需配置 · `subaccounts.rs::account_routes`、`subaccounts/audit.rs::audit` | 管理员读 `GET /accounts/subaccounts/audit`，按幂等键聚合 `app.subaccount_execution_audit` 并只返回白名单字段，支持账户、子账户、动作筛选与 `before` 游标。编译期 SQLx 查询登记在 `.sqlx/` | 403 核对双端开关，400 核对筛选，503 恢复数据库。读取不改台账 | `subaccounts::audit` |
+| 需配置 · `subaccounts.rs::account_routes`、`subaccounts.rs::execution_routes` | 双端启用账户后，管理员可[调整分配、绑定、模式与策略或停发新单](api.md#多账户虚拟子账户父子双层风控与三级停发新单围栏)。Live 还需有效授权，网关不直接下单或撤单 | 写入超时先按账户和幂等键查详情与审计，停发后另查在途单和持仓 | `subaccounts` |
+| 需配置 · `subaccounts/audit.rs::audit` | 管理员读 `GET /accounts/subaccounts/audit`，按幂等键聚合 `app.subaccount_execution_audit` 并只返回白名单字段，支持账户、子账户、动作筛选与 `before` 游标。编译期 SQLx 查询登记在 `.sqlx/` | 403 核对双端开关，400 核对筛选，503 恢复数据库。读取不改台账 | `subaccounts::audit` |
 
 ## 行情、期权与消息
 
@@ -60,7 +61,7 @@ sequenceDiagram
     W->>W: 对账、增量发布、回读
     B->>W: 按已支持的版本读取资料
     D-->>F: 读取 research-in 任务
-    F->>F: 核对分区与 IBKR、ThetaData 补数需求
+    F->>F: 按任务锁定版本、分区缺口与授权核对补数来源
     F->>D: 上传并读回验证 research-data
     F->>R: 满足放行条件后启动 Colab
     R-->>D: 回写 research-out
@@ -71,7 +72,7 @@ sequenceDiagram
     W-->>B: 返回经校验的受限摘要
 ~~~
 
-宏观数据由 Google Drive 单独维护。研究历史补数按 IBKR 正股、指数与 ThetaData 期权分工。Web 没有直连研究机、写行情分区、生成审批或向券商下单的接口。端到端部署与回退时序见[总仓地图](https://github.com/viramoon/fertile/blob/main/docs/agent-map.md)。
+宏观数据由 Google Drive 单独维护。按[任务版本与补数阶段](studies.md#核对-drive-任务)核对实际来源，保留旧任务的原始标记。Web 没有直连研究机、写行情分区、生成审批或向券商下单的接口。端到端部署与回退时序见[总仓地图](https://github.com/viramoon/fertile/blob/main/docs/agent-map.md)。
 
 ## 集成、告警与恢复
 
