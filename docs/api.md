@@ -4,6 +4,15 @@
 
 请求日志使用匹配的模板，未匹配时记录 <unmatched>，自定义方法统一记录 OTHER。请求头、查询参数和正文都留在请求处理边界内。上游错误的 HTTP 响应按下文既有转发规则返回，日志只记录状态和固定错误类别。请求处理 panic 返回 500 与 error.code 为 internal_error 的通用错误。参见[日志、样本与 CI 防护](data-guard.md)。
 
+## 生产游客看板
+
+Fertile 在生产 Web 启动时指定 `WEB_GUEST_BOARD_DIR`。目录须为本用户所有的绝对路径（0700），放在静态目录外，不得使用链接。它独立于雷达套接字和行情源。未启用时保留原独立开发环境的访问策略，禁止直接公开该环境。
+
+- 受管模式在首页和深链的 HTML 写入 `<meta name="fertile-guest-board" content="v1">`，用于在挂载工作台之前核对身份。服务端按允许列表独立保护所有业务接口，包括历史回测、系统、行情、下载、流、HEAD 和异常响应。匿名能力返回空产品列表，只开放会话入口、公开博客和独立看板。网关应仅在内部保留健康检查。HTML 与业务响应均禁止缓存。
+- `GET /public/board` 拒绝查询参数。响应含 `accounts`、`strategies`、`kol`、`events`。账户按原币种分别提供 `currency`、`equity`（含持仓市值）、`valued_at` 和截至估值日的 90 个 UTC 日期 `days`。每日字段为 `day`、`percent` 和近七日 `pnl`，沿用 Finance 已扣除净出入金的定点字符串。无值返回 null，零值保留。
+- 匿名策略按独立序列列出 `opened`、`closed` 和 `percent`，只纳入获准策略在该账户最近 100 个交易组中已完整配对平仓的记录。缺少组归属、部分平仓、币种冲突、尚未估值的交易都跳过。KOL 为持有者单独审核的公开纯文本。日历只列未来通用事件的时间和标题。
+- 管理员通过 `GET /manage/publication` 读取 `current` 和可选账户及策略 `choices`，`PUT` 同源携带 CSRF 完整替换 `{"accounts":{},"kol":[]}`。每个账户别名映射到批准的策略名列表，空列表只允许该账户的净值和日收益。选择项仅存在私有的 `guest-publication.json`（0600）中，文件缺失默认不公开。新增项目核对当前候选，Finance 离线时仍可取消。响应发出前复核公开范围，期间更改返回 409。私有配置损坏时停止展示。
+
 | GET | 状态与返回值 |
 | --- | --- |
 | /healthz/live | 200，进程可提供 HTTP，status 为 ok |

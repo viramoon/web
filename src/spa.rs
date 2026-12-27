@@ -99,6 +99,32 @@ pub async fn serve(State(state): State<AppState>, req: Request) -> Response {
     // The configured directory is a trusted build artifact. ServeDir validates request paths.
     let root = &state.config.paths.static_root;
     let method = req.method().clone();
+    // A production SPA must decide its audience before mounting the workspace.
+    // No static validators or byte ranges apply to the derived HTML.
+    if state.config.ops.guest_board_dir.is_some()
+        && (kind == PathKind::Page
+            || (kind == PathKind::Asset
+                && percent_decode_str(&path)
+                    .decode_utf8_lossy()
+                    .ends_with(".html")))
+    {
+        let Ok(html) = tokio::fs::read_to_string(root.join("index.html")).await else {
+            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        };
+        let Some((start, end)) = html.split_once("<head>") else {
+            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        };
+        let content =
+            format!(r#"{start}<head><meta name="fertile-guest-board" content="v1">{end}"#);
+        let mut response = axum::response::Html(content).into_response();
+        response
+            .headers_mut()
+            .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        if method == Method::HEAD {
+            *response.body_mut() = Body::empty();
+        }
+        return response;
+    }
     let mut resp = match kind {
         PathKind::Invalid => StatusCode::NOT_FOUND.into_response(),
         PathKind::RootNotice => ServeFile::new(root.join("third-party/lightweight-charts/NOTICE"))

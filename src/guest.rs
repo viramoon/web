@@ -1,0 +1,474 @@
+//! The public board is an independent, closed projection. No account DTO,
+//! research card, upstream payload, quote or raw trading event is forwarded.
+use crate::{AppState, accounts, market_calendar};
+use axum::{
+    Json, Router,
+    extract::{RawQuery, State},
+    http::StatusCode,
+    response::{IntoResponse, Response},
+    routing::get,
+};
+use chrono::{DateTime, Days, NaiveDate, Utc};
+use finance_client::{
+    apis::accounts_api,
+    models::{AccountEvent, AccountSummary},
+};
+
+use rust_decimal::Decimal;
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    io::Write,
+    os::unix::fs::MetadataExt,
+    path::{Path, PathBuf},
+};
+use tempfile::NamedTempFile;
+
+pub(crate) const BOARD: &str = "/public/board";
+pub(crate) const SETTINGS: &str = "/manage/publication";
+
+pub(crate) fn routes() -> Router<AppState> {
+    Router::new()
+        .route(BOARD, get(board))
+        .route(SETTINGS, get(settings).put(update))
+}
+
+#[derive(Serialize, Deserialize, PartialEq, Eq, Default, Clone)]
+#[serde(deny_unknown_fields)]
+struct Publication {
+    accounts: BTreeMap<String, BTreeSet<String>>,
+    kol: Vec<String>,
+}
+
+impl Publication {
+    fn valid(&self) -> bool {
+        self.accounts.len() <= 24
+            && self.accounts.iter().all(|(key, strategies)| {
+                accounts::alias(key)
+                    && strategies.len() <= 32
+                    && strategies.iter().all(|s| accounts::name(s) && s != "mixed")
+            })
+            && self.kol.len() <= 16
+            && self.kol.iter().all(|line| {
+                !line.trim().is_empty()
+                    && line.chars().count() <= 240
+                    && !line.chars().any(char::is_control)
+                    && !line.contains("://")
+                    && !line.contains(['<', '>'])
+            })
+    }
+}
+
+fn private_file(dir: &Path) -> Option<PathBuf> {
+    let meta = dir.symlink_metadata().ok()?;
+    if !meta.is_dir()
+        || meta.mode() & 0o077 != 0
+        || meta.uid() != rustix::process::geteuid().as_raw()
+        || std::fs::canonicalize(dir).ok()? != dir
+    {
+        return None;
+    }
+    Some(dir.join("guest-publication.json"))
+}
+
+fn load(dir: &Path) -> Option<Publication> {
+    let path = private_file(dir)?;
+    if !path.try_exists().ok()? {
+        return Some(Publication::default());
+    }
+    let (bytes, meta) = crate::ops::read_snapshot_bytes(&path, 131072)?;
+    if meta.uid() != rustix::process::geteuid().as_raw()
+        || meta.mode() & 0o077 != 0
+        || meta.nlink() != 1
+    {
+        return None;
+    }
+    serde_json::from_slice::<Publication>(&bytes)
+        .ok()
+        .filter(Publication::valid)
+}
+
+fn save(dir: &Path, publi: &Publication) -> Option<()> {
+    let path = private_file(dir)?;
+    if !publi.valid() {
+        return None;
+    }
+    let content = serde_json::to_vec(publi).ok()?;
+    if content.len() > 131072 {
+        return None;
+    }
+    let mut file = NamedTempFile::new_in(dir).ok()?;
+    file.write_all(&content).ok()?;
+    file.as_file().sync_all().ok()?;
+    file.persist(path).ok()?;
+    std::fs::File::open(dir).ok()?.sync_all().ok()
+}
+
+fn unavailable() -> Response {
+    StatusCode::SERVICE_UNAVAILABLE.into_response()
+}
+
+fn candidates(accounts: &[AccountSummary]) -> BTreeMap<String, BTreeSet<String>> {
+    accounts
+        .iter()
+        .filter(|a| a.state != "error" && matches!(a.mode.as_str(), "live" | "paper"))
+        .map(|a| {
+            let strategies = a
+                .statistics
+                .iter()
+                .filter(|s| {
+                    s.dimension == "strategy"
+                        && !matches!(s.name.as_str(), "mixed" | "unknown" | "unassigned")
+                        && s.currency == a.currency
+                })
+                .map(|s| s.name.clone())
+                .collect();
+            (a.id.clone(), strategies)
+        })
+        .collect()
+}
+
+async fn settings(State(s): State<AppState>, RawQuery(query): RawQuery) -> Response {
+    if query.is_some() {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    let Some(current) = s.config.ops.guest_board_dir.as_deref().and_then(load) else {
+        return unavailable();
+    };
+    let choices = accounts::read(&s, None)
+        .await
+        .map(|r| candidates(&r.accounts))
+        .unwrap_or_default();
+    Json(json!({"current":current,"choices":choices})).into_response()
+}
+
+async fn update(
+    State(s): State<AppState>,
+    RawQuery(query): RawQuery,
+    body: Result<Json<Publication>, axum::extract::rejection::JsonRejection>,
+) -> Response {
+    let Ok(Json(request)) = body else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    if query.is_some() || !request.valid() {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    let Some(dir) = s.config.ops.guest_board_dir.as_deref() else {
+        return unavailable();
+    };
+    // Removing an existing publication must work even when Finance is down.
+    let previous = load(dir).unwrap_or_default();
+    let adds = request
+        .accounts
+        .iter()
+        .any(|(id, v)| previous.accounts.get(id).is_none_or(|p| !v.is_subset(p)));
+    if adds {
+        let Ok(source) = accounts::read(&s, None).await else {
+            return unavailable();
+        };
+        let choices = candidates(&source.accounts);
+        if request
+            .accounts
+            .iter()
+            .any(|(id, v)| choices.get(id).is_none_or(|p| !v.is_subset(p)))
+        {
+            return StatusCode::CONFLICT.into_response();
+        }
+    }
+    if save(dir, &request).is_none() {
+        return unavailable();
+    }
+    StatusCode::NO_CONTENT.into_response()
+}
+
+#[derive(Serialize)]
+struct Day {
+    day: NaiveDate,
+    pnl: Option<String>,
+    percent: Option<String>,
+}
+#[derive(Serialize)]
+struct Card {
+    currency: String,
+    valued_at: DateTime<Utc>,
+    equity: String,
+    days: Vec<Day>,
+}
+#[derive(Serialize)]
+struct Closed {
+    opened: NaiveDate,
+    closed: NaiveDate,
+    percent: String,
+}
+#[derive(Serialize)]
+struct Board {
+    accounts: Vec<Card>,
+    strategies: Vec<Vec<Closed>>,
+    kol: Vec<String>,
+    events: Vec<(DateTime<Utc>, String)>,
+}
+
+fn card(a: &AccountSummary) -> Option<Card> {
+    if !matches!(a.mode.as_str(), "live" | "paper") || a.state == "error" {
+        return None;
+    }
+    let valued_at = DateTime::from_timestamp_millis(a.as_of_ms.flatten()?)?;
+    let equity = a.equity.clone().flatten()?;
+    let mut history = BTreeMap::new();
+    for record in &a.history {
+        if record.at_ms > valued_at.timestamp_millis() {
+            continue;
+        }
+        let day = DateTime::from_timestamp_millis(record.at_ms)?.date_naive();
+        if day.to_string() != record.day {
+            return None;
+        }
+        history.insert(day, record);
+    }
+    let days = (0..90)
+        .rev()
+        .filter_map(|distance| {
+            let day = valued_at
+                .date_naive()
+                .checked_sub_days(Days::new(distance))?;
+            let sample = history
+                .get(&day)
+                .filter(|r| !r.gap && r.external.as_ref().is_some_and(Option::is_some));
+            // Finance already subtracts deposits and withdrawals before computing P&L.
+            let pnl = sample.and_then(|r| r.pnl.clone().flatten());
+            let percent = pnl
+                .as_ref()
+                .and_then(|_| sample?.return_pct.clone().flatten());
+            Some(Day {
+                day,
+                pnl: if distance < 7 { pnl } else { None },
+                percent,
+            })
+        })
+        .collect();
+    Some(Card {
+        currency: a.currency.clone(),
+        valued_at,
+        equity,
+        days,
+    })
+}
+
+fn closed(group: &AccountEvent, as_of: i64, currency: &str) -> Option<Closed> {
+    // Finance only marks a complete, conflict-free group as matched after
+    // every leg is flat. A matched FIFO trade alone can still be a partial close.
+    if group.kind != "group"
+        || group.currency != currency
+        || group.at_ms > as_of
+        || group.check.as_ref()?.as_deref()? != "matched"
+        || group.group_id.as_ref()?.as_ref()?.is_empty()
+    {
+        return None;
+    }
+    let start = group.opened_ms.flatten()?;
+    if start > group.at_ms || start < 0 {
+        return None;
+    }
+    let percent = group.return_pct.clone().flatten()?;
+    Decimal::from_str_exact(&percent).ok()?;
+    Some(Closed {
+        opened: DateTime::from_timestamp_millis(start)?.date_naive(),
+        closed: DateTime::from_timestamp_millis(group.at_ms)?.date_naive(),
+        percent,
+    })
+}
+
+async fn completed(
+    s: &AppState,
+    a: &AccountSummary,
+    selected: &BTreeSet<String>,
+) -> Vec<Vec<Closed>> {
+    if selected.is_empty() {
+        return Vec::new();
+    }
+    let id = &a.id;
+    let Ok(page) = s
+        .finance
+        .read_accounts(|cfg| async move {
+            accounts_api::account_activity(
+                &cfg,
+                id,
+                "group",
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some(100),
+                None,
+            )
+            .await
+        })
+        .await
+    else {
+        return vec![];
+    };
+    if page.account != a.id || page.state != "ready" || page.items.len() > 100 {
+        return vec![];
+    }
+    let mut results = BTreeMap::<String, Vec<Closed>>::new();
+    for group in page.items {
+        if let Some(strategy) = group.strategy.as_ref().and_then(Option::as_ref)
+            && selected.contains(strategy)
+            && strategy != "mixed"
+            && let Some(point) = closed(&group, a.as_of_ms.flatten().unwrap_or(0), &a.currency)
+        {
+            results.entry(strategy.clone()).or_default().push(point)
+        }
+    }
+    results
+        .into_values()
+        .map(|mut series| {
+            series.sort_by_key(|p| p.closed);
+            series
+        })
+        .collect()
+}
+
+async fn board(State(s): State<AppState>, RawQuery(query): RawQuery) -> Response {
+    if query.is_some() {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    let Some(dir) = s.config.ops.guest_board_dir.as_deref() else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let Some(policy) = load(dir) else {
+        return unavailable();
+    };
+    let mut result = Board {
+        accounts: vec![],
+        strategies: vec![],
+        kol: policy.kol.clone(),
+        events: market_calendar::public_events(Utc::now()),
+    };
+    if !policy.accounts.is_empty()
+        && let Ok(source) = accounts::read(&s, None).await
+    {
+        let mut pending = Vec::new();
+        for a in &source.accounts {
+            if let Some(strategies) = policy.accounts.get(&a.id)
+                && let Some(card) = card(a)
+            {
+                result.accounts.push(card);
+                pending.push(completed(&s, a, strategies));
+                if pending.len() == 3 {
+                    result.strategies.extend(
+                        futures_util::future::join_all(pending.drain(..))
+                            .await
+                            .into_iter()
+                            .flatten(),
+                    );
+                }
+            }
+        }
+        result.strategies.extend(
+            futures_util::future::join_all(pending)
+                .await
+                .into_iter()
+                .flatten(),
+        );
+    }
+    // An opt-out during downstream reads invalidates this whole response.
+    if load(dir).as_ref() != Some(&policy) {
+        return StatusCode::CONFLICT.into_response();
+    }
+    Json(result).into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use finance_client::models::AccountDay;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn guest_disclosure_is_opt_in_and_removable() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(load(dir.path()).unwrap().accounts.is_empty());
+        let mut policy = Publication::default();
+        policy.accounts.insert("approved".into(), BTreeSet::new());
+        save(dir.path(), &policy).unwrap();
+        assert_eq!(load(dir.path()).unwrap().accounts.len(), 1);
+        save(dir.path(), &Publication::default()).unwrap();
+        assert!(load(dir.path()).unwrap().accounts.is_empty());
+        policy.kol.push("https://private.invalid".into());
+        assert!(save(dir.path(), &policy).is_none());
+    }
+
+    #[test]
+    fn guest_daily_equity_is_not_cash_and_disclosures_never_mix_accounts() {
+        let mut a = AccountSummary {
+            mode: "live".into(),
+            state: "ready".into(),
+            currency: "USD".into(),
+            id: "private-account".into(),
+            equity: Some(Some("1125.00".into())),
+            cash: Some(Some("750".into())),
+            as_of_ms: Some(Some(172800000)),
+            ..Default::default()
+        };
+        let mut day = AccountDay::new(172800000, "1970-01-03".into(), false);
+        day.pnl = Some(Some("0".into()));
+        day.return_pct = Some(Some("0".into()));
+        day.external = Some(Some("125.00".into()));
+        a.history.push(day);
+        let data = serde_json::to_value(card(&a).unwrap()).unwrap();
+        assert_eq!(data["equity"], "1125.00");
+        assert_eq!(data["days"][89]["percent"], "0");
+        assert_eq!(data["days"][89]["pnl"], "0");
+        assert!(data["days"][88]["percent"].is_null());
+        for key in [
+            "external",
+            "private-account",
+            "positions",
+            "cash",
+            "strategy",
+            "source",
+            "account_id",
+        ] {
+            assert!(!data.to_string().contains(key));
+        }
+        a.currency = "EUR".into();
+        a.history[0].gap = true;
+        let next = card(&a).unwrap();
+        assert_eq!(next.currency, "EUR");
+        assert!(next.days[89].pnl.is_none());
+        a.mode = "backtest".into();
+        assert!(card(&a).is_none());
+    }
+
+    #[test]
+    fn guest_trade_requires_complete_group_and_never_reveals_price_or_symbol() {
+        let mut g = AccountEvent::new(
+            "group".into(),
+            172800000,
+            "USD".into(),
+            "private-event".into(),
+            "group".into(),
+        );
+        g.group_id = Some(Some("private-group".into()));
+        g.symbol = Some(Some("private-symbol".into()));
+        g.opened_ms = Some(Some(86400000));
+        g.return_pct = Some(Some("1.25".into()));
+        for state in ["open", "incomplete", "group_conflict"] {
+            g.check = Some(Some(state.into()));
+            assert!(closed(&g, 172800000, "USD").is_none());
+        }
+        g.check = Some(Some("matched".into()));
+        assert!(closed(&g, 172800000, "EUR").is_none());
+        assert!(closed(&g, 172799999, "USD").is_none());
+        assert_eq!(
+            serde_json::to_value(closed(&g, 172800000, "USD")).unwrap(),
+            json!({"opened":"1970-01-02","closed":"1970-01-03","percent":"1.25"})
+        );
+        g.kind = "trade".into();
+        assert!(closed(&g, 172800000, "USD").is_none());
+    }
+}

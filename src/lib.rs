@@ -11,6 +11,7 @@ mod decisions;
 mod delivery_attempt;
 mod events;
 pub mod finance;
+mod guest;
 mod integrations;
 mod market;
 mod market_calendar;
@@ -347,6 +348,18 @@ fn is_stream(path: &str) -> bool {
 async fn check_access(State(s): State<AppState>, req: Request, next: Next) -> Response {
     let path = matched_path(&req).unwrap_or_default();
     let headers = req.headers();
+    // Production has a positive public list. Even legacy backtests, market
+    // status, HEAD and subscriptions must be checked before their handlers.
+    if s.config.ops.guest_board_dir.is_some()
+        && req.uri().path().starts_with("/api/")
+        && !matches!(
+            path,
+            "/api/v1/me/capabilities" | "/api/v1/admin/session" | blog::POSTS | blog::POST
+        )
+        && let Err(denied) = s.write_access.authorize_stream(headers, false)
+    {
+        return denied.into_response();
+    }
     let access = match (req.method(), path) {
         (&Method::GET | &Method::HEAD, path) if is_stream(path) => s.write_access.authorize_stream(
             headers,
@@ -358,6 +371,7 @@ async fn check_access(State(s): State<AppState>, req: Request, next: Next) -> Re
         (
             &Method::GET | &Method::HEAD,
             portfolio::PATH
+            | guest::SETTINGS
             | accounts::OVERVIEW
             | accounts::ACTIVITY
             | backtests::WORKER_STATUS
@@ -372,6 +386,7 @@ async fn check_access(State(s): State<AppState>, req: Request, next: Next) -> Re
         (&Method::GET | &Method::HEAD, path) => read_product(path).map_or(Ok(()), |product| {
             s.write_access.check_read(headers, product)
         }),
+        (&Method::PUT, guest::SETTINGS) => s.write_access.authorize_same_origin(headers),
         (&Method::POST, "/api/v1/backtests") => s.write_access.authorize(headers),
         (
             &Method::POST,
@@ -471,6 +486,8 @@ async fn request_controls(State(s): State<AppState>, mut req: Request, next: Nex
         || ops::is_private(path)
         || subaccounts::is_private(path)
         || notification_http::is_private(path)
+        || matches!(path, guest::BOARD | guest::SETTINGS)
+        || (s.config.ops.guest_board_dir.is_some() && req.uri().path().starts_with("/api/"))
         || is_market_rest(path)
         || is_stream(path)
         || research::is_private(path)
@@ -594,6 +611,7 @@ fn router_with_market_preferences(
         .route(backtests::review::BLOCKED, get(backtests::review::blocked))
         .route(backtests::review::BARS, get(backtests::review::bars))
         .merge(blog::routes())
+        .merge(guest::routes())
         .merge(research::routes())
         .route("/api/v1/market/status", get(market::status))
         .route(

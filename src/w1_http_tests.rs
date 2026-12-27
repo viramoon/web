@@ -169,6 +169,87 @@ async fn restricted_catalog_and_capabilities_distinguish_anonymous_and_admin() {
 }
 
 #[tokio::test]
+async fn guest_board_is_the_only_anonymous_production_data_besides_public_blog() {
+    use std::os::unix::fs::PermissionsExt;
+    let (mut state, admin, dir) = test_state(None);
+    let run = dir.path().join("production");
+    std::fs::create_dir(&run).unwrap();
+    std::fs::set_permissions(&run, std::fs::Permissions::from_mode(0o700)).unwrap();
+    Arc::make_mut(&mut state.config).ops.guest_board_dir = Some(run);
+    std::fs::write(
+        state.config.paths.static_root.join("index.html"),
+        "<!doctype html><head></head><main></main>",
+    )
+    .unwrap();
+    let app = router(state);
+    for path in [
+        "/",
+        "/market?market=replay",
+        "/index.html",
+        "/%69ndex.html",
+        "/backtests/1",
+    ] {
+        let response = send(&app, Request::get(path), Body::empty()).await;
+        assert_eq!(response.status(), StatusCode::OK, "{path}");
+        assert_no_store(&response);
+        let body = to_bytes(response.into_body(), 2048).await.unwrap();
+        assert!(
+            std::str::from_utf8(&body)
+                .unwrap()
+                .contains("fertile-guest-board"),
+            "{path}"
+        );
+    }
+    for path in [
+        "/api/v1/system/status",
+        "/api/v1/backtests",
+        "/api/v1/backtests/1",
+        "/api/v1/market/status",
+        "/api/v1/accounts",
+        "/manage/publication",
+        "/api/v1/events",
+    ] {
+        for req in [Request::get(path), Request::head(path)] {
+            let response = send(&app, req, Body::empty()).await;
+            assert!(
+                matches!(
+                    response.status(),
+                    StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
+                ),
+                "{path}: {}",
+                response.status()
+            );
+            assert_no_store(&response);
+        }
+    }
+    let caps = response_json(send(&app, Request::get(CAPABILITIES), Body::empty()).await).await;
+    assert_eq!(caps["products"], json!([]));
+    let publish = |value: &str| json!({"accounts":{},"kol":[value]}).to_string();
+    let req =
+        || Request::put("/manage/publication").header(header::CONTENT_TYPE, "application/json");
+    assert!(
+        send(&app, req(), publish("no"))
+            .await
+            .status()
+            .is_client_error()
+    );
+    let response = send(
+        &app,
+        req().header(header::AUTHORIZATION, admin),
+        publish("Public note"),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    let public = send(&app, Request::get("/public/board"), Body::empty()).await;
+    assert_eq!(public.status(), StatusCode::OK);
+    assert_no_store(&public);
+    let data = response_json(public).await;
+    assert_eq!(data["kol"], json!(["Public note"]));
+    assert_eq!(data["accounts"], json!([]));
+    assert_eq!(data.as_object().unwrap().len(), 4);
+}
+
+#[tokio::test]
 async fn authorization_precedes_body_limit_and_deserialization() {
     let (app, admin, _fixture) = test_app();
     let oversized = "x".repeat(MAX_BODY_BYTES + 1);
