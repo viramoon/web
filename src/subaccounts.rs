@@ -7,7 +7,8 @@
 //! and risk bound uses exact decimal text (`PortfolioDecimal` / `MoneyText`) or
 //! exact integers — zero `f32`/`f64`. All write intents and outcomes are
 //! recorded in the append-only `app.subaccount_execution_audit` PostgreSQL
-//! table using runtime `sqlx::query` calls.
+//! table using runtime `sqlx::query` calls. The administrator read of that
+//! ledger (`audit.rs`) uses one compile-time checked query kept in `.sqlx/`.
 
 use crate::{
     AppState, ErrorBody,
@@ -37,6 +38,9 @@ use std::collections::{BTreeMap, HashMap};
 use utoipa::{IntoParams, OpenApi, ToSchema};
 use uuid::Uuid;
 
+mod audit;
+pub(crate) use audit::AUDIT;
+
 pub(crate) const OVERVIEW: &str = "/api/v1/accounts/subaccounts";
 pub(crate) const DETAIL: &str = "/api/v1/accounts/subaccounts/{account_id}";
 pub(crate) const ALLOCATIONS: &str = "/api/v1/accounts/subaccounts/{account_id}/allocations";
@@ -53,7 +57,7 @@ const MAX_SUBACCOUNTS_PER_REQUEST: usize = 64;
 const MAX_LIVE_TTL_NS: i64 = 8 * 3600 * 1_000_000_000;
 
 pub(crate) fn is_read_route(path: &str) -> bool {
-    matches!(path, OVERVIEW | DETAIL)
+    matches!(path, OVERVIEW | DETAIL | AUDIT)
 }
 
 pub(crate) fn is_write_route(path: &str) -> bool {
@@ -70,6 +74,7 @@ pub(crate) fn is_private(path: &str) -> bool {
 pub(crate) fn account_routes() -> Router<AppState> {
     Router::new()
         .route(OVERVIEW, get(overview))
+        .route(AUDIT, get(audit::audit))
         .route(DETAIL, get(detail))
         .route(ALLOCATIONS, post(allocate))
         .route(BINDINGS, post(bind))
@@ -2840,8 +2845,17 @@ pub(crate) async fn stop_new_orders(
 
 #[derive(OpenApi)]
 #[openapi(
-    paths(allocate, bind, set_execution_mode, strategy_switch, stop_new_orders),
+    paths(
+        allocate,
+        bind,
+        set_execution_mode,
+        strategy_switch,
+        stop_new_orders,
+        audit::audit
+    ),
     components(schemas(
+        audit::SubaccountAuditPage,
+        audit::SubaccountAuditEntry,
         GatewayAllocationRequest,
         GatewayRiskProfileSpec,
         GatewayStrategyBindingSpec,

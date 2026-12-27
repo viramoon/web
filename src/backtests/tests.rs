@@ -510,3 +510,63 @@ async fn public_cursor_remains_valid_after_unrelated_pages_and_for_other_readers
         json!({"items":[legacy(309)],"next_cursor":null})
     );
 }
+
+/// Counts are `[queued, running, leased_running, unleased_running]`.
+fn worker(
+    queue_present: bool,
+    [queued, running, leased, unleased]: [u32; 4],
+) -> models::WorkerStatus {
+    models::WorkerStatus::new(
+        "2026-01-02T03:04:05.123456789Z".into(),
+        leased,
+        queue_present,
+        queued,
+        running,
+        unleased,
+    )
+}
+
+#[test]
+fn worker_status_relays_consistent_counts_and_rejects_impossible_ones() {
+    for status in [
+        worker(false, [0, 0, 0, 0]),
+        worker(true, [0, 0, 0, 0]),
+        worker(true, [7, 3, 1, 2]),
+        worker(true, [u32::MAX, u32::MAX, u32::MAX, 0]),
+    ] {
+        assert_eq!(worker_status_response(status.clone()).ok(), Some(status));
+    }
+    let mut bad_time = worker(true, [0, 0, 0, 0]);
+    bad_time.as_of = "yesterday".into();
+    for status in [
+        worker(true, [0, 3, 1, 1]),
+        worker(true, [0, 1, u32::MAX, 2]),
+        worker(false, [1, 0, 0, 0]),
+        worker(false, [0, 1, 0, 1]),
+        bad_time,
+    ] {
+        let fault = worker_status_response(status).unwrap_err();
+        assert_eq!(fault.status, StatusCode::BAD_GATEWAY);
+    }
+}
+
+#[test]
+fn openapi_exposes_admin_worker_status_and_single_forward_cancel() {
+    let spec = crate::openapi();
+    let worker = &spec["paths"][WORKER_STATUS]["get"];
+    assert_eq!(
+        worker["responses"]["200"]["content"]["application/json"]["schema"]["$ref"],
+        "#/components/schemas/WorkerStatus"
+    );
+    assert!(spec["components"]["schemas"]["WorkerStatus"]["required"].is_array());
+    let cancel = &spec["paths"][CANCEL]["post"];
+    assert_eq!(
+        cancel["responses"]["200"]["content"]["application/json"]["schema"]["$ref"],
+        "#/components/schemas/Job"
+    );
+    for status in ["401", "403", "404", "409", "422", "504"] {
+        assert!(cancel["responses"][status].is_object(), "{status}");
+    }
+    assert!(cancel["security"].to_string().contains("adminSession"));
+    assert!(spec["paths"][CANCEL].get("get").is_none());
+}

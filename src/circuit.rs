@@ -63,6 +63,12 @@ impl Circuit {
         self.state().label()
     }
 
+    /// Current phase label and consecutive unreachable outcomes, read under one lock.
+    pub fn snapshot(&self) -> (&'static str, u32) {
+        let state = self.state();
+        (state.label(), state.failures)
+    }
+
     pub fn admit(&self) -> Option<Permit> {
         let mut state = self.state();
         match state.phase {
@@ -143,5 +149,20 @@ mod tests {
         assert_eq!(circuit.label(), "open");
         circuit.admit().unwrap().finish(true);
         assert_eq!(circuit.label(), "closed");
+    }
+
+    #[test]
+    fn snapshot_reports_consecutive_failures_and_resets_on_success() {
+        let circuit = Circuit::new("fixture", 3, Duration::from_secs(60));
+        assert_eq!(circuit.snapshot(), ("closed", 0));
+        circuit.admit().unwrap().finish(false);
+        circuit.admit().unwrap().finish(false);
+        assert_eq!(circuit.snapshot(), ("closed", 2));
+        circuit.admit().unwrap().finish(false);
+        assert_eq!(circuit.snapshot(), ("open", 3));
+        let other = Circuit::new("other", 3, Duration::from_secs(60));
+        other.admit().unwrap().finish(false);
+        other.admit().unwrap().finish(true);
+        assert_eq!(other.snapshot(), ("closed", 0));
     }
 }

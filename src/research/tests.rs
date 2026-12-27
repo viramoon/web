@@ -1205,12 +1205,21 @@ fn research_openapi_has_private_routes_and_no_dangling_schema_references() {
         "#/components/schemas/ExecutionModel"
     );
     let paths = spec["paths"].as_object().unwrap();
-    for path in [
-        "/api/v1/decisions/signals",
-        "/api/v1/backtests/{id}/cancel",
-        "/api/v1/backtests/worker-status",
+    // Issue #180 deliberately exposes these upstream routes; they must stay admin-only.
+    for (path, method) in [
+        ("/api/v1/decisions/signals", "get"),
+        ("/api/v1/backtests/{id}/cancel", "post"),
+        ("/api/v1/backtests/worker-status", "get"),
     ] {
-        assert!(!paths.contains_key(path));
+        let operations = paths[path].as_object().unwrap();
+        assert_eq!(operations.len(), 1, "{path}");
+        let operation = &operations[method];
+        assert_eq!(
+            operation["security"],
+            json!([{"adminBearer":[]},{"adminSession":[]}]),
+            "{path}"
+        );
+        assert!(operation["responses"].get("500").is_none(), "{path}");
     }
     fn check_refs(node: &Value, spec: &Value) {
         match node {

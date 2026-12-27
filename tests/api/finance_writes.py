@@ -7,6 +7,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
+import re
 import secrets
 import subprocess
 import tempfile
@@ -32,6 +33,26 @@ JOB = {
     "created_at": INPUT["start"], "summary": SUMMARY,
 }
 LATER_JOB = {**JOB, "id": JOB_ID + 1}
+WORKER_STATUS = f"{JOBS}/worker-status"
+SIGNALS = "/api/v1/decisions/signals"
+SLOW_CANCEL = 303
+CANCELLED_JOB = {**JOB, "status": "failed", "summary": None, "error": "job_cancelled"}
+WORKER = {
+    "queue_present": True, "queued": 3, "running": 2, "leased_running": 1,
+    "unleased_running": 1, "as_of": "2026-11-02T15:30:00.123456789Z",
+}
+PLAN = "ab" * 32
+# Synthetic signals: an exact decimal beyond binary64 precision and u64 nanosecond text.
+SIGNAL_PAGE = {
+    "schema_version": 1, "plan_sha256": PLAN,
+    "access": {"license": "synthetic", "record_local": True, "derive_non_display": True, "redistribute": False},
+    "items": [{"kind": "strategy_bundle", "signal": {
+        "replay_offset": "7", "session": "2026-11-02", "signal_ts": "18446744073709551615",
+        "recipe": "synthetic.momentum", "instrument_id": "SPY.ARCA",
+        "target_shares": "12.500000000000000001", "reason": None,
+    }}],
+    "next_cursor": f"{PLAN}@7@synthetic.momentum@SPY.ARCA",
+}
 PRIVATE_JOB = {**JOB, "id": JOB_ID - 1, "request": {
     "strategy": "StrategyBundle", "start": INPUT["start"], "end": INPUT["end"],
     "source": {"kind": "registered", "id": "synthetic.momentum", "version": "1.0.0"},
@@ -78,8 +99,26 @@ class Finance(BaseHTTPRequestHandler):
         if "Authorization" in self.headers:
             self.server.auth_forwarded.set()
 
+    def cancel(self, job_id):
+        with self.server.lock:
+            self.server.cancels.append(job_id)
+        if job_id == JOB_ID:
+            self.respond(200, CANCELLED_JOB)
+        elif job_id == JOB_ID + 1:
+            self.respond(409, {"error": {"code": "job_already_finished", "message": "Job already finished"}})
+        elif job_id == SLOW_CANCEL:
+            # The cancellation commits while web times out reading the response.
+            self.server.resume_cancel.wait(8)
+            self.respond(200, {**CANCELLED_JOB, "id": SLOW_CANCEL})
+        else:
+            self.respond(404, {"error": {"code": "job_not_found", "message": "No such job"}})
+
     def do_POST(self):
         self.note_auth()
+        cancel = re.fullmatch(rf"{JOBS}/(\d+)/cancel", self.path)
+        if cancel:
+            self.cancel(int(cancel[1]))
+            return
         key = self.headers.get("Idempotency-Key")
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         with self.server.lock:
@@ -102,6 +141,16 @@ class Finance(BaseHTTPRequestHandler):
             self.respond(200, {"status": "ready", "checks": []})
         elif url.path == MARKET:
             self.respond(200, self.server.market)
+        elif url.path == WORKER_STATUS:
+            self.server.worker_reads += 1
+            self.respond(200, WORKER)
+        elif url.path == SIGNALS:
+            self.server.signal_queries.append(parse_qs(url.query))
+            if self.server.signals is None:
+                self.respond(404, {"error": {"code": "decision_not_published",
+                                             "message": "No approved decision signals are published"}})
+            else:
+                self.respond(200, self.server.signals)
         elif url.path == f"{JOBS}/datasets":
             self.respond(200, {"items": []})
         elif url.path == f"{JOBS}/by-key":
@@ -192,6 +241,11 @@ def read_routes(port, mock):
     assert code == 200 and market == mock.market
     code, _, summary = request(port, STATUS)
     assert code == 200 and summary["finance"]["ok"]
+    circuits = summary["finance"]["circuits"]
+    assert set(circuits) == {"research", "market", "accounts", "radar"}
+    assert summary["finance"]["circuit"] == circuits["research"]["phase"] == "closed"
+    assert all(circuits[group]["consecutive_failures"] == 0 for group in circuits)
+    assert circuits["radar"]["independent"] is False
     market = summary["market"]
     assert market["state"] == "degraded" and market["source"] == "replay"
     assert not market["fresh"] and market["instrument_count"] == 2 and market["stale_count"] == 1
@@ -234,6 +288,55 @@ def web(root, mock, file, max_requests):
                     proc.kill()
                     proc.wait()
     assert proc.returncode == 0, proc.returncode
+
+
+def governance_routes(port, mock, token):
+    auth = {"Authorization": f"Bearer {token}"}
+    for path, method in [(WORKER_STATUS, "GET"), (SIGNALS, "GET"), (f"{JOBS}/{JOB_ID}/cancel", "POST")]:
+        result = request(port, path, method)
+        error(result, 401)
+        assert result[1]["Cache-Control"] == "no-store", path
+    assert not mock.cancels and not mock.signal_queries and mock.worker_reads == 0
+
+    code, headers, body = request(port, WORKER_STATUS, headers=auth)
+    assert (code, body) == (200, WORKER) and headers["Cache-Control"] == "no-store"
+
+    code, headers, body = request(port, f"{JOBS}/{JOB_ID}/cancel", "POST", auth)
+    assert (code, body) == (200, CANCELLED_JOB) and headers["Cache-Control"] == "no-store"
+    finished = request(port, f"{JOBS}/{JOB_ID + 1}/cancel", "POST", auth)
+    error(finished, 409)
+    assert finished[2]["error"]["code"] == "job_already_finished"
+    missing = request(port, f"{JOBS}/999/cancel", "POST", auth)
+    error(missing, 404)
+    assert missing[2]["error"]["code"] == "job_not_found"
+    for invalid in ("0", "-1", "abc"):
+        error(request(port, f"{JOBS}/{invalid}/cancel", "POST", auth), 422)
+    assert mock.cancels == [JOB_ID, JOB_ID + 1, 999], "invalid ids were forwarded"
+    timeout = request(port, f"{JOBS}/{SLOW_CANCEL}/cancel", "POST", auth)
+    error(timeout, 504)
+    assert "GET /api/v1/backtests/" in timeout[2]["error"]["message"]
+    mock.resume_cancel.set()
+    time.sleep(.2)
+    assert mock.cancels.count(SLOW_CANCEL) == 1, "cancel timeout was retried"
+
+    missing = request(port, SIGNALS, headers=auth)
+    error(missing, 404)
+    assert missing[2]["error"]["code"] == "decision_not_published"
+    assert missing[1]["Cache-Control"] == "no-store"
+    mock.signals = SIGNAL_PAGE
+    code, headers, page = request(port, f"{SIGNALS}?limit=2&after={PLAN}@1", headers=auth)
+    assert (code, page) == (200, SIGNAL_PAGE) and headers["Cache-Control"] == "no-store"
+    assert page["items"][0]["signal"]["target_shares"] == "12.500000000000000001"
+    assert mock.signal_queries[-1] == {"limit": ["2"], "after": [f"{PLAN}@1"]}
+    queries = len(mock.signal_queries)
+    for invalid in ("limit=0", "limit=101", "after=", "cursor=x"):
+        result = request(port, f"{SIGNALS}?{invalid}", headers=auth)
+        error(result, 400)
+        assert result[2]["error"]["code"] == "invalid_decision_query"
+    assert len(mock.signal_queries) == queries, "invalid signal query was forwarded"
+    mock.signals = {**SIGNAL_PAGE, "items": SIGNAL_PAGE["items"] * 3}
+    error(request(port, f"{SIGNALS}?limit=2", headers=auth), 502)
+    print("worker status, single-forward cancel and exact decision signals are admin-only and no-store", flush=True)
 
 
 def run(root, mock):
@@ -286,6 +389,9 @@ def run(root, mock):
         assert mock.list_queries[-1] == {"limit": ["1"], "include_summary": ["false"]}
         print("unconfigured 403; empty/wrong bearer 401; timed-out POST sent once; key lookup and research parameters verified", flush=True)
 
+    with web(root, mock, file, 20) as port:
+        governance_routes(port, mock, token)
+
     with web(root, mock, file, 2) as port:
         old = len(mock.submissions)
         with ThreadPoolExecutor(max_workers=6) as pool:
@@ -313,6 +419,11 @@ if __name__ == "__main__":
         mock.resume = threading.Event()
         mock.submissions = []
         mock.list_queries = []
+        mock.cancels = []
+        mock.resume_cancel = threading.Event()
+        mock.worker_reads = 0
+        mock.signals = None
+        mock.signal_queries = []
         mock.summary_rejection = None
         mock.lock = threading.Lock()
         mock.auth_forwarded = threading.Event()
@@ -329,5 +440,6 @@ if __name__ == "__main__":
                 run(Path(folder), mock)
         finally:
             mock.resume.set()
+            mock.resume_cancel.set()
             mock.shutdown()
             worker.join()
