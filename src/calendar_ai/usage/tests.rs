@@ -55,6 +55,17 @@ async fn concurrent_receipts_gaps_rejections_and_window_are_accounted_separately
     .await
     .unwrap();
     let send = || async { Ok(response()) };
+    assert_eq!(
+        track(&db, &config, Some(Utc::now()), || async { panic!("late") }).await,
+        Err("late")
+    );
+    assert_eq!(
+        track(&db, &settings(Some(-1)), None, || async {
+            panic!("invalid price")
+        })
+        .await,
+        Err("unknown_cost")
+    );
     let (a, b) = tokio::join!(
         track(&db, &config, None, send),
         track(&db, &config, None, send)

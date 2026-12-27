@@ -94,11 +94,21 @@ pub(super) async fn track<F: Future<Output = Result<Value, &'static str>>>(
         .map_err(|_| "ledger_unavailable")?;
     // The ledger may have waited for another worker. Never start a late search.
     let now = Utc::now();
-    if deadline.is_some_and(|at| now >= at) {
-        return Err("late");
-    }
-    if !config.valid_at(now) {
-        return Err("unknown_cost");
+    let late = deadline.is_some_and(|at| now >= at);
+    if late || !config.valid_at(now) {
+        // We know that no HTTP request was made. Remove just our increment
+        // without affecting a concurrent request for the same UTC day.
+        background_query(async {
+            let mut conn = db.connection().await?;
+            sqlx::query("UPDATE app.openai_daily_usage SET attempts = attempts - 1 WHERE day = $1")
+                .bind(day)
+                .execute(&mut *conn)
+                .await
+        })
+        .await
+        .and_then(|v| v)
+        .map_err(|_| "ledger_unavailable")?;
+        return Err(if late { "late" } else { "unknown_cost" });
     }
     let response = send().await;
     let measured = match &response {
