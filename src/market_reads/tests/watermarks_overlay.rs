@@ -580,3 +580,46 @@ async fn radar_socket_offline_and_stale_production_snapshot_preserve_core_health
 
     server.abort();
 }
+
+#[tokio::test]
+async fn dated_ib_reference_keeps_exact_gap_sample_and_overnight_receipt() {
+    let symbol = "6E-20251215";
+    let for_future = |data: Value| -> Value {
+        serde_json::from_str(&data.to_string().replace("TEST", symbol)).unwrap()
+    };
+    let mut payload = for_future(synthetic_watermarks_payload());
+    payload["partitions"][0]["settled_sparse_detail"]["expected_minutes"] = 1380.into();
+    let mut coverage = for_future(synthetic_coverage_with_receipts());
+    coverage["asset"] = "future".into();
+    coverage["days"][2]["start_minute"] = 0.into();
+    coverage["days"][2]["minutes"] = format!("a{}", "n".repeat(1139)).into();
+    coverage["days"][2]["receipt"]["settled_sparse_detail"]["expected_minutes"] = 1140.into();
+    let mut corrupted = coverage.clone();
+    corrupted["days"][2]["receipt"]["settled_sparse_detail"]["expected_minutes"] = 1380.into();
+    let wm_path = WATERMARKS_QUERY.replace("TEST", symbol);
+    let cov_path = COVERAGE_EXTENDED.replace("TEST", symbol);
+    let f = Fixture::start(vec![
+        Exchange::ok(wm_path.clone(), payload.clone()),
+        Exchange::ok(cov_path.clone(), coverage.clone()),
+        Exchange::ok(cov_path.clone(), corrupted),
+    ])
+    .await;
+    assert_eq!(f.get_json(&wm_path, StatusCode::OK).await, payload);
+    assert_eq!(f.get_json(&cov_path, StatusCode::OK).await, coverage);
+    f.get_json(&cov_path, StatusCode::BAD_GATEWAY).await;
+    for source in ["options", "tape", "theta", "flow"] {
+        f.get_json(
+            &format!("{WATERMARKS}?source={source}&symbol={symbol}"),
+            StatusCode::BAD_REQUEST,
+        )
+        .await;
+    }
+    for contract in [symbol, "ES-20251219"] {
+        f.get_json(
+            &OVERLAY_QUERY.replace("TEST", contract),
+            StatusCode::BAD_REQUEST,
+        )
+        .await;
+    }
+    f.upstream_expectations_met();
+}

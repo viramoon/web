@@ -329,3 +329,42 @@ async fn scanner_filters_and_empty_unsupported_board_round_trip_on_the_admin_rou
             .await;
     }
 }
+
+#[tokio::test]
+async fn radar_accepts_only_a_dated_euro_contract_with_numeric_prefix() {
+    let path = "/api/v1/market/radar?symbol=6E-20270315";
+    let mut data = page();
+    data["access"][0]["source"] = "ibkr".into();
+    data["access"][0]["product"] = "underlying".into();
+    data["theta"] = "disabled".into();
+    data["ib"] = "connected".into();
+    data["expirations"] = "disabled".into();
+    data["alerts"] = json!([]);
+    data["totals"]["alerts"] = 0.into();
+    data["totals"]["expiring"] = 0.into();
+    data["totals"]["trades"] = "0".into();
+    let row = &mut data["rows"][0];
+    row["symbol"] = "6E-20270315".into();
+    row["expiring"] = false.into();
+    row["series"] = json!([]);
+    row["flow_at"] = Value::Null;
+    row["alert_count"] = 0.into();
+    row["zero_volume"] = "0".into();
+    row["gross_premium"] = "0".into();
+    let f = Fixture::start(vec![Exchange::ok(path.into(), data.clone())]).await;
+    assert_eq!(f.get_json(path, StatusCode::OK).await, data);
+    for malformed in [
+        "6E",
+        "6E-20270229",
+        "6E-202703",
+        "6E-20270315-X",
+        "7E-20270315",
+    ] {
+        f.get_json(
+            &path.replace("6E-20270315", malformed),
+            StatusCode::BAD_REQUEST,
+        )
+        .await;
+    }
+    f.upstream_expectations_met();
+}

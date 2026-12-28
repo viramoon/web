@@ -132,3 +132,154 @@ async fn coverage_needs_a_complete_identity_and_bounded_window_before_reading() 
             .await;
     }
 }
+
+#[tokio::test]
+async fn reference_indexes_use_their_actual_asset_and_only_tick_is_signed() {
+    for symbol in [
+        "INDU",
+        "NDX",
+        "SPX",
+        "VIX",
+        "VVIX",
+        "XSP",
+        "RUT",
+        "TICK-NYSE",
+        "TICK-NASD",
+        "TRIN-NYSE",
+        "TRIN-NASD",
+        "AD-NYSE",
+        "AD-NASD",
+        "VOL-NYSE",
+        "VOL-NASD",
+    ] {
+        let path = STOCK.replace("TEST", symbol);
+        let mut data = page(false);
+        data["symbol"] = symbol.into();
+        data["asset"] = "index".into();
+        data["bars"][0]["volume"] = Value::Null;
+        if symbol.starts_with("TICK-") {
+            data["bars"][0]["open"] = "0".into();
+            data["bars"][0]["low"] = "-125".into();
+            data["bars"][0]["close"] = "-100".into();
+        }
+        let mut bad = data.clone();
+        bad["bars"][0]["low"] = if symbol.starts_with("TICK-") {
+            "-100000001"
+        } else {
+            "0"
+        }
+        .into();
+        let f = Fixture::start(vec![
+            Exchange::ok(path.clone(), data.clone()),
+            Exchange::ok(path.clone(), bad),
+        ])
+        .await;
+        assert_eq!(f.get_json(&path, StatusCode::OK).await, data);
+        f.get_json(&path, StatusCode::BAD_GATEWAY).await;
+        f.upstream_expectations_met();
+    }
+}
+
+fn future_page(symbol: &str, length: usize) -> Value {
+    let mut data = page(false);
+    data["symbol"] = symbol.into();
+    data["asset"] = "future".into();
+    data["as_of"] = "2025-11-28T17:05:00-05:00".into();
+    data["days"][0]["start_minute"] = 0.into();
+    data["days"][1]["start_minute"] = 0.into();
+    data["days"][1]["minutes"] = format!("b{}", "n".repeat(length - 1)).into();
+    data["bars"][0]["minute"] = 0.into();
+    data["bars"][0]["volume"] = "3".into();
+    data
+}
+
+#[tokio::test]
+async fn dated_futures_accept_full_and_short_sessions_and_legacy_cash_history() {
+    for family in [
+        "VX", "VXM", "ES", "NQ", "RTY", "SOFR", "6E", "YM", "ZN", "ZB", "GC", "CL",
+    ] {
+        let symbol = format!("{family}-20251219");
+        let path = STOCK.replace("TEST", &symbol);
+        let data = future_page(&symbol, 1140);
+        let f = Fixture::start(vec![Exchange::ok(path.clone(), data.clone())]).await;
+        assert_eq!(f.get_json(&path, StatusCode::OK).await, data);
+        f.upstream_expectations_met();
+    }
+    let mut old = page(false);
+    old["symbol"] = "VX-20251219".into();
+    old["asset"] = "future".into();
+    let path = STOCK.replace("TEST", "VX-20251219");
+    let f = Fixture::start(vec![Exchange::ok(path.clone(), old.clone())]).await;
+    assert_eq!(f.get_json(&path, StatusCode::OK).await, old);
+    f.upstream_expectations_met();
+}
+
+#[tokio::test]
+async fn overnight_mask_tracks_the_previous_evening_and_two_second_close_delay() {
+    let symbol = "6E-20251215";
+    let path = STOCK
+        .replace("TEST", symbol)
+        .replace("2025-11-27", "2025-11-23")
+        .replace("2025-11-28", "2025-11-24");
+    for (as_of, closed, expected) in [
+        ("2025-11-23T17:59:59-05:00", 0, StatusCode::BAD_GATEWAY),
+        ("2025-11-23T18:00:00-05:00", 0, StatusCode::OK),
+        ("2025-11-23T18:01:01-05:00", 0, StatusCode::OK),
+        ("2025-11-23T18:01:01-05:00", 1, StatusCode::BAD_GATEWAY),
+        ("2025-11-23T18:01:02-05:00", 1, StatusCode::OK),
+        ("2025-11-24T00:00:01-05:00", 359, StatusCode::OK),
+        ("2025-11-24T00:00:02-05:00", 360, StatusCode::OK),
+        ("2025-11-24T00:00:02-05:00", 359, StatusCode::BAD_GATEWAY),
+        ("2025-11-24T17:00:02-05:00", 1380, StatusCode::OK),
+    ] {
+        let mut data = future_page(symbol, 1380);
+        data["as_of"] = as_of.into();
+        data["days"][0]["session_date"] = "2025-11-23".into();
+        data["days"][1]["session_date"] = "2025-11-24".into();
+        data["detail"] = "2025-11-24".into();
+        data["days"][1]["minutes"] = if closed == 0 {
+            data["bars"] = json!([]);
+            "f".repeat(1380)
+        } else {
+            format!("b{}{}", "n".repeat(closed - 1), "f".repeat(1380 - closed))
+        }
+        .into();
+        let f = Fixture::start(vec![Exchange::ok(path.clone(), data.clone())]).await;
+        let result = f.get_json(&path, expected).await;
+        if expected == StatusCode::OK {
+            assert_eq!(result, data);
+        }
+        f.upstream_expectations_met();
+    }
+}
+
+#[tokio::test]
+async fn reject_shortened_overnight_masks_wrong_asset_and_expired_futures() {
+    for (symbol, length) in [("6E-20251215", 1379), ("TEST", 1380), ("VX-20251128", 1140)] {
+        let path = STOCK.replace("TEST", symbol);
+        let mut data = future_page(symbol, length);
+        if symbol == "TEST" {
+            data["asset"] = "equity".into();
+        }
+        let f = Fixture::start(vec![Exchange::ok(path.clone(), data)]).await;
+        f.get_json(&path, StatusCode::BAD_GATEWAY).await;
+        f.upstream_expectations_met();
+    }
+    let gateway = Gateway::new("http://127.0.0.1:1".into());
+    for symbol in [
+        "6E",
+        "6E-20250229",
+        "6E-202512",
+        "7E-20251215",
+        "6E-20251215X",
+    ] {
+        gateway
+            .get_json(&STOCK.replace("TEST", symbol), StatusCode::BAD_REQUEST)
+            .await;
+    }
+    for symbol in ["6E-20251215", "ES-20251219"] {
+        gateway
+            .get_json(&OPTION.replace("TEST", symbol), StatusCode::BAD_REQUEST)
+            .await;
+    }
+}
