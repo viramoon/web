@@ -2,6 +2,7 @@ pub(crate) mod business_alerts;
 mod calendar_provider;
 mod local_probes;
 mod operations;
+mod strategy_lab;
 
 use axum::http::HeaderValue;
 pub use business_alerts::BusinessAlertConfig;
@@ -19,6 +20,7 @@ use std::{
     path::{Path, PathBuf},
     time::Duration,
 };
+pub(crate) use strategy_lab::StrategyLab;
 use url::Url;
 
 pub type ConfigError = Box<dyn Error + Send + Sync>;
@@ -47,6 +49,8 @@ pub struct Settings {
     pub business_alerts: BusinessAlertConfig,
     #[serde(skip)]
     pub calendar_provider: CalendarProviderSettings,
+    #[serde(skip)]
+    pub(crate) strategy_lab: Option<StrategyLab>,
 }
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -217,6 +221,7 @@ impl Settings {
             cfg.holder_enabled = true;
         }
         cfg.calendar_provider = CalendarProviderSettings::load(&get);
+        cfg.strategy_lab = StrategyLab::load(&get, &cfg.paths.static_root)?;
         cfg.validate()?;
         Ok(cfg)
     }

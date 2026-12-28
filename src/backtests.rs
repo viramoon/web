@@ -133,7 +133,7 @@ fn invalid(message: &str) -> Response {
     api_error(StatusCode::UNPROCESSABLE_ENTITY, "invalid_request", message)
 }
 
-fn lookup_key(headers: &HeaderMap) -> Option<&str> {
+pub(crate) fn lookup_key(headers: &HeaderMap) -> Option<&str> {
     let mut keys = headers.get_all("Idempotency-Key").iter();
     keys.next().and_then(|v| v.to_str().ok()).filter(|v| {
         (1..=128).contains(&v.len())

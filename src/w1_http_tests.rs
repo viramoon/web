@@ -1141,3 +1141,5 @@ async fn production_without_publication_enforces_privacy_and_keeps_focus_local()
         assert_eq!(response_json(read).await["instrument_id"], expected);
     }
 }
+
+mod strategy_lab;
