@@ -28,6 +28,40 @@ pub(crate) fn valid_instrument_id(value: &str) -> bool {
     })
 }
 
+pub(crate) fn radar_root(s: &str) -> bool {
+    (1..=24).contains(&s.len())
+        && s.as_bytes()[0].is_ascii_uppercase()
+        && s.bytes()
+            .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || matches!(c, b'.' | b'-'))
+        && !s.contains("..")
+        && !s
+            .strip_prefix("DU")
+            .or_else(|| s.strip_prefix('U'))
+            .is_some_and(|v| !v.is_empty() && v.bytes().all(|c| c.is_ascii_digit()))
+}
+// Keep the dated contracts in sync with finance-ib's market/reference.rs.
+// Only 6E needs a numeric first character. Option roots remain alphabetic.
+pub(crate) fn future_expiry(symbol: &str) -> Option<chrono::NaiveDate> {
+    let (family, date) = symbol.split_once('-')?;
+    if !matches!(
+        family,
+        "VX" | "VXM" | "ES" | "NQ" | "RTY" | "SOFR" | "6E" | "YM" | "ZN" | "ZB" | "GC" | "CL"
+    ) || date.len() != 8
+        || !date.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    chrono::NaiveDate::parse_from_str(date, "%Y%m%d").ok()
+}
+pub(crate) fn radar_symbol(symbol: &str) -> bool {
+    radar_root(symbol) || (symbol.starts_with("6E-") && future_expiry(symbol).is_some())
+}
+pub(crate) fn valid_gap_symbol(symbol: &str, allow_futures: bool) -> bool {
+    radar_symbol(symbol)
+        && !symbol.ends_with(['.', '-'])
+        && (allow_futures || future_expiry(symbol).is_none())
+}
+
 pub(crate) fn valid_token(value: &str) -> bool {
     fn lower_digit(byte: u8) -> bool {
         byte.is_ascii_lowercase() || byte.is_ascii_digit()

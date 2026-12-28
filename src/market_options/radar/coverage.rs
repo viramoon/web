@@ -2,7 +2,8 @@
 //! identity and day before allowing a detail bar through the admin gateway.
 use super::{
     AppState, DateTime, Decimal, Json, NaiveDate, New_York, OptionReadError, Query, QueryRejection,
-    RawValue, State, Timelike, Utc, decimal, grant, invalid, opt, parsed, root, unsigned,
+    RawValue, State, Timelike, Utc, decimal, future_expiry, grant, invalid, opt, parsed,
+    radar_symbol, signed_reference, unsigned,
 };
 use finance_client::{
     apis::radar_coverage_api,
@@ -31,40 +32,47 @@ fn strike(s: &str) -> bool {
         })
 }
 impl Request {
-    fn future(&self) -> Option<NaiveDate> {
-        let s = self.symbol.strip_prefix("VX-")?;
-        if s.len() != 8 || !unsigned(s) {
-            return None;
-        }
-        NaiveDate::parse_from_str(s, "%Y%m%d").ok()
-    }
     fn asset(&self) -> &'static str {
         if self.expiry.is_some() {
             return "option";
         }
-        if self.future().is_some() {
+        if future_expiry(&self.symbol).is_some() {
             return "future";
         }
         match self.symbol.as_str() {
-            "VIX" | "SPX" | "VVIX" | "NDX" | "XSP" | "RUT" => "index",
+            "VIX" | "SPX" | "VVIX" | "NDX" | "XSP" | "RUT" | "INDU" | "TICK-NASD" | "TRIN-NASD"
+            | "AD-NASD" | "VOL-NASD" | "TICK-NYSE" | "TRIN-NYSE" | "AD-NYSE" | "VOL-NYSE" => {
+                "index"
+            }
             _ => "equity",
         }
     }
-    fn valid(&self) -> bool {
+    fn last_day(&self, now: DateTime<chrono_tz::Tz>) -> NaiveDate {
+        let day = now.date_naive();
+        if self.asset() == "future" && now.hour() >= 18 {
+            day.succ_opt().unwrap_or(day)
+        } else {
+            day
+        }
+    }
+    fn valid(&self, now: DateTime<chrono_tz::Tz>) -> bool {
         let first = NaiveDate::from_ymd_opt(2007, 1, 1).unwrap();
         let valid_contract = match (self.expiry, self.strike.as_deref(), self.right.as_deref()) {
-            (None, None, None) => !self.symbol.starts_with("VX-") || self.future().is_some(),
+            (None, None, None) => {
+                !self.symbol.starts_with("VX-") || future_expiry(&self.symbol).is_some()
+            }
             (Some(day), Some(s), Some("C" | "P")) => {
                 !self.symbol.starts_with("VX-")
+                    && future_expiry(&self.symbol).is_none()
                     && strike(s)
                     && (first..=NaiveDate::from_ymd_opt(9999, 12, 31).unwrap()).contains(&day)
             }
             _ => false,
         };
-        root(&self.symbol)
+        radar_symbol(&self.symbol)
             && valid_contract
             && self.start >= first
-            && self.end <= Utc::now().with_timezone(&New_York).date_naive()
+            && self.end <= self.last_day(now)
             && (0..93).contains(&(self.end - self.start).num_days())
             && self
                 .detail
@@ -76,7 +84,7 @@ impl Request {
                 || (date == exp
                     && matches!(self.symbol.as_str(), "SPX" | "VIX" | "VIXW" | "NDX" | "RUT"));
         }
-        self.future().is_some_and(|exp| date >= exp)
+        future_expiry(&self.symbol).is_some_and(|exp| date >= exp)
     }
     fn validate(&self, page: &MinuteCoverage) -> Result<(), OptionReadError> {
         grant(&page.access)?;
@@ -94,7 +102,7 @@ impl Request {
             || opt(&page.strike) != self.strike.as_ref()
             || opt(&page.detail).cloned() != self.detail.map(|d| d.to_string())
             || page.days.len() as i64 != (self.end - self.start).num_days() + 1
-            || now.date_naive() < self.end
+            || self.last_day(now) < self.end
             || now > now_utc + chrono::Duration::seconds(5)
         {
             return Err(invalid());
@@ -107,25 +115,41 @@ impl Request {
             };
             super::watermarks::valid_source_watermark(wm, Some(expected_wm), now_utc)?;
         }
-        let closed = now.num_seconds_from_midnight().saturating_sub(2) / 60;
+        let future = page.asset == "future";
         let mut bars = page.bars.iter();
         for (d, row) in self.start.iter_days().zip(&page.days) {
+            let overnight = future && row.start_minute == 0;
             if row.session_date != d.to_string()
-                || !valid_day(row, option, self.outside(d))
-                || opt(&row.receipt).is_some_and(|r| !super::watermarks::valid_day_receipt(r))
+                || !valid_day(row, option, future, self.outside(d))
+                || opt(&row.receipt).is_some_and(|r| {
+                    !super::watermarks::valid_day_receipt(r, overnight, row.minutes.len())
+                })
             {
                 return Err(invalid());
             }
+            // A futures session is numbered from 18:00 New York on the
+            // previous day. Old cash-session rows keep wall-clock minutes.
+            let elapsed = if d == now.date_naive() {
+                now.num_seconds_from_midnight() + if overnight { 6 * 3600 } else { 0 }
+            } else if d > now.date_naive() {
+                if !overnight && !row.minutes.is_empty() {
+                    return Err(invalid());
+                }
+                now.num_seconds_from_midnight().saturating_sub(18 * 3600)
+            } else {
+                u32::MAX
+            };
+            let closed = elapsed.saturating_sub(2) / 60;
             for (i, code) in row.minutes.bytes().enumerate() {
                 let minute = row.start_minute + i as u32;
-                if (code == b'f') != (d == now.date_naive() && minute >= closed) {
+                if (code == b'f') != (minute >= closed) {
                     return Err(invalid());
                 }
                 if self.detail == Some(d)
                     && matches!(code, b'b' | b'p')
-                    && !bars
-                        .next()
-                        .is_some_and(|b| b.minute == minute && valid_bar(b, &page.asset))
+                    && !bars.next().is_some_and(|b| {
+                        b.minute == minute && valid_bar(b, &page.asset, &page.symbol)
+                    })
                 {
                     return Err(invalid());
                 }
@@ -137,9 +161,9 @@ impl Request {
         Ok(())
     }
 }
-fn valid_day(day: &CoverageDay, option: bool, outside: bool) -> bool {
+fn valid_day(day: &CoverageDay, option: bool, future: bool, outside: bool) -> bool {
     if day.start_minute > 570
-        || (!option && day.start_minute != 570)
+        || (!option && day.start_minute != 570 && !(future && day.start_minute == 0))
         || opt(&day.reason).is_some_and(|s| {
             !matches!(
                 s.as_str(),
@@ -176,7 +200,12 @@ fn valid_day(day: &CoverageDay, option: bool, outside: bool) -> bool {
         return day.minutes.is_empty() && opt(&day.reason).is_none();
     }
     let end = day.start_minute as usize + day.minutes.len();
-    if outside || !(571..=if option { 1439 } else { 960 }).contains(&end) {
+    let valid_end = if future && day.start_minute == 0 {
+        matches!(end, 1140 | 1380)
+    } else {
+        (571..=if option { 1439 } else { 960 }).contains(&end)
+    };
+    if outside || !valid_end {
         return false;
     }
     let allowed: &[u8] = match day.state.as_str() {
@@ -204,13 +233,19 @@ fn valid_day(day: &CoverageDay, option: bool, outside: bool) -> bool {
     };
     day.minutes.bytes().all(|b| allowed.contains(&b))
 }
-fn valid_bar(b: &CoverageBar, asset: &str) -> bool {
+fn valid_bar(b: &CoverageBar, asset: &str, symbol: &str) -> bool {
     let [Some(o), Some(h), Some(l), Some(c)] =
         [&b.open, &b.high, &b.low, &b.close].map(|s| decimal(s))
     else {
         return false;
     };
-    if l <= Decimal::ZERO || h > Decimal::from(100_000_000u32) || l > o.min(c) || h < o.max(c) {
+    let signed = asset == "index" && signed_reference(symbol);
+    if (!signed && l <= Decimal::ZERO)
+        || l < Decimal::from(-100_000_000i32)
+        || h > Decimal::from(100_000_000u32)
+        || l > o.min(c)
+        || h < o.max(c)
+    {
         return false;
     }
     match (asset, opt(&b.volume), opt(&b.trades)) {
@@ -230,7 +265,7 @@ pub(crate) async fn read(
     query: Result<Query<Request>, QueryRejection>,
 ) -> Result<Json<MinuteCoverage>, OptionReadError> {
     let q = parsed(query)?;
-    if !q.valid() {
+    if !q.valid(Utc::now().with_timezone(&New_York)) {
         return Err(OptionReadError::InvalidQuery);
     }
     let req = &q;
@@ -254,4 +289,26 @@ pub(crate) async fn read(
     let page: MinuteCoverage = serde_json::from_str(raw.get()).map_err(|_| invalid())?;
     q.validate(&page)?;
     Ok(Json(page))
+}
+
+#[test]
+fn next_session_opens_only_for_dated_futures_at_new_york_six_pm() {
+    let mut query = Request {
+        symbol: "6E-20251215".into(),
+        start: NaiveDate::from_ymd_opt(2025, 11, 24).unwrap(),
+        end: NaiveDate::from_ymd_opt(2025, 11, 24).unwrap(),
+        expiry: None,
+        strike: None,
+        right: None,
+        detail: None,
+    };
+    let at = |s| {
+        DateTime::parse_from_rfc3339(s)
+            .unwrap()
+            .with_timezone(&New_York)
+    };
+    assert!(!query.valid(at("2025-11-23T22:59:59Z")));
+    assert!(query.valid(at("2025-11-23T23:00:00Z")));
+    query.symbol = "SPX".into();
+    assert!(!query.valid(at("2025-11-23T23:00:00Z")));
 }

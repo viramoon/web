@@ -6,6 +6,7 @@ pub(super) mod options;
 mod scanner;
 pub(super) mod watermarks;
 use super::{AppState, MarketReadError, OptionReadError, parsed, valid_token};
+use crate::market_types::{future_expiry, radar_root as root, radar_symbol};
 use axum::{
     Json,
     extract::{Query, State, rejection::QueryRejection},
@@ -45,16 +46,8 @@ pub(super) struct InterestQuery {
 fn invalid() -> OptionReadError {
     OptionReadError::Market(MarketReadError::InvalidResponse)
 }
-fn root(s: &str) -> bool {
-    (1..=24).contains(&s.len())
-        && s.as_bytes()[0].is_ascii_uppercase()
-        && s.bytes()
-            .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || matches!(c, b'.' | b'-'))
-        && !s.contains("..")
-        && !s
-            .strip_prefix("DU")
-            .or_else(|| s.strip_prefix('U'))
-            .is_some_and(|v| !v.is_empty() && v.bytes().all(|c| c.is_ascii_digit()))
+fn signed_reference(symbol: &str) -> bool {
+    matches!(symbol, "TICK-NYSE" | "TICK-NASD")
 }
 fn decimal(s: &str) -> Option<Decimal> {
     let body = s.strip_prefix('-').unwrap_or(s);
@@ -184,9 +177,12 @@ fn valid_alert(a: &RadarAlert, day: &str) -> bool {
         }
 }
 fn valid_quote(row: &RadarRow, now_ms: u32) -> bool {
-    let price_ok = |value: &str| match row.symbol.as_str() {
-        "TICK-NYSE" | "TICK-NASD" => decimal(value).is_some(),
-        _ => positive(value),
+    let price_ok = |value: &str| {
+        if signed_reference(&row.symbol) {
+            decimal(value).is_some()
+        } else {
+            positive(value)
+        }
     };
     let last_at = opt(&row.quote_ms).copied();
     let price = opt(&row.price);
@@ -244,7 +240,7 @@ fn valid_row(row: &RadarRow, page: &RadarResponse, scope: Option<RadarScope>, no
     let live = row.state == LineState::Live;
     let selected = opt(&row.selected_since).is_some();
     let end = page.minute.min(page.close_minute);
-    if !root(&row.symbol)
+    if !radar_symbol(&row.symbol)
         || !unsigned(&row.zero_volume)
         || !decimal(&row.gross_premium).is_some_and(|p| p >= Decimal::ZERO)
         || row.expiring == row.series.is_empty()
@@ -326,7 +322,7 @@ impl RadarQuery {
         };
         let local = at.with_timezone(&New_York);
         let now_ms = local.num_seconds_from_midnight() * 1000 + local.timestamp_subsec_millis();
-        let symbol = |s: &str| root(s) && self.symbol.as_deref().is_none_or(|v| v == s);
+        let symbol = |s: &str| radar_symbol(s) && self.symbol.as_deref().is_none_or(|v| v == s);
         let mut names = HashSet::new();
         let t = &p.totals;
         let b = &p.budget;
@@ -505,7 +501,7 @@ pub(super) async fn read(
     query: Result<Query<RadarQuery>, QueryRejection>,
 ) -> Result<Json<RadarResponse>, OptionReadError> {
     let q = parsed(query)?;
-    if q.symbol.as_deref().is_some_and(|s| !root(s))
+    if q.symbol.as_deref().is_some_and(|s| !radar_symbol(s))
         || q.offset.unwrap_or(0) > 100_000
         || !(1..=100).contains(&q.limit.unwrap_or(50))
     {

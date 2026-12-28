@@ -1,7 +1,7 @@
 //! Closed, local projection. The gateway never opens the host's credentials,
 //! provider databases, logs, or the Drive archive to answer this request.
 use super::read_snapshot;
-use crate::{AppState, ErrorBody, api_error};
+use crate::{AppState, ErrorBody, api_error, market_types::valid_gap_symbol};
 use axum::{
     Json,
     extract::{RawQuery, State},
@@ -150,20 +150,6 @@ fn valid_cause_slug(key: &str) -> bool {
         )
 }
 
-fn valid_gap_symbol(symbol: &str) -> bool {
-    (1..=24).contains(&symbol.len())
-        && symbol.as_bytes()[0].is_ascii_uppercase()
-        && !symbol.ends_with(['.', '-'])
-        && !symbol.contains("..")
-        && symbol
-            .bytes()
-            .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || matches!(c, b'.' | b'-'))
-        && !symbol
-            .strip_prefix("DU")
-            .or_else(|| symbol.strip_prefix('U'))
-            .is_some_and(|v| !v.is_empty() && v.bytes().all(|c| c.is_ascii_digit()))
-}
-
 impl ProductionDetail {
     fn valid(&self, now: DateTime<Utc>) -> bool {
         let mut services = HashSet::new();
@@ -198,9 +184,10 @@ impl ProductionDetail {
                     && c.sample_gap_symbols.as_ref().is_none_or(|symbols| {
                         let mut seen = HashSet::new();
                         symbols.len() <= 32
-                            && symbols
-                                .iter()
-                                .all(|s| valid_gap_symbol(s) && seen.insert(s.as_str()))
+                            && symbols.iter().all(|s| {
+                                valid_gap_symbol(s, c.product == ProductionProduct::Ibkr)
+                                    && seen.insert(s.as_str())
+                            })
                     })
             })
             && storage.free_mib <= storage.total_mib
@@ -465,7 +452,7 @@ mod tests {
                     "research_snapshot_at":snap_ts,
                     "next_retry_at":retry_ts,
                     "backlog_by_cause":{"rate_limit":2,"settled_sparse":1},
-                    "sample_gap_symbols":["SPY","BRK.B","VX-20260415"]
+                    "sample_gap_symbols":["SPY","BRK.B","VX-20260415","6E-20260416"]
                 },
                 {
                     "product":"options",
@@ -550,6 +537,9 @@ mod tests {
             ("/coverage/0/sample_gap_symbols", json!(["U7654321"])),
             ("/coverage/0/sample_gap_symbols", json!(["Bearer_secret"])),
             ("/coverage/0/sample_gap_symbols", json!(["SPY", "SPY"])),
+            ("/coverage/0/sample_gap_symbols", json!(["6E-20250229"])),
+            ("/coverage/0/sample_gap_symbols", json!(["6E-202502"])),
+            ("/coverage/0/sample_gap_symbols", json!(["7E-20250228"])),
             ("/coverage/0/latest_data_at", json!(future_obs)),
             ("/coverage/0/verified_archive_at", json!(future_obs)),
             ("/coverage/0/research_snapshot_at", json!(future_obs)),

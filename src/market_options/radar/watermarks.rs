@@ -2,9 +2,10 @@
 //! and point-in-time (PIT) underlying + option overlay gateway reads.
 use super::{
     AppState, DateTime, Decimal, HashSet, Json, MarketReadError, NaiveDate, New_York,
-    OptionReadError, ProductPolicy, Query, QueryRejection, State, Utc, grant, invalid, opt, parsed,
-    root,
+    OptionReadError, ProductPolicy, Query, QueryRejection, State, Utc, future_expiry, grant,
+    invalid, opt, parsed,
 };
+use crate::market_types::valid_gap_symbol;
 use chrono::Duration;
 use finance_client::{
     apis::radar_watermarks_api,
@@ -93,10 +94,6 @@ pub(super) fn valid_cause_slug(key: &str) -> bool {
                 | "bearer"
                 | "secret"
         )
-}
-
-pub(super) fn valid_gap_symbol(symbol: &str) -> bool {
-    root(symbol) && !symbol.ends_with(['.', '-'])
 }
 
 fn is_ib_account_token(seg: &str) -> bool {
@@ -195,19 +192,24 @@ fn valid_retry_ts(ts: &str, now: DateTime<Utc>) -> bool {
     utc >= min_dt && utc <= now + Duration::days(366)
 }
 
-fn valid_sparse_detail(settled_sparse: bool, detail: Option<&SettledSparseDrilldown>) -> bool {
+fn valid_sparse_detail(
+    settled_sparse: bool,
+    detail: Option<&SettledSparseDrilldown>,
+    future: bool,
+) -> bool {
     match detail {
         Some(d) => {
             settled_sparse
                 && d.confirmations >= 2
-                && (1..=390).contains(&d.expected_minutes)
+                && ((1..=390).contains(&d.expected_minutes)
+                    || (future && matches!(d.expected_minutes, 1140 | 1380)))
                 && d.observed_minutes < d.expected_minutes
         }
         None => true,
     }
 }
 
-pub(super) fn valid_day_receipt(r: &DayPartitionReceipt) -> bool {
+pub(super) fn valid_day_receipt(r: &DayPartitionReceipt, overnight: bool, minutes: usize) -> bool {
     opt(&r.partition_key).is_none_or(|k| valid_partition_key(k))
         && opt(&r.receipt_sha256).is_none_or(|h| r.archive_replicas_verified && hex64(h))
         && opt(&r.due_ms).is_none_or(|&ms| ms >= 0)
@@ -215,7 +217,10 @@ pub(super) fn valid_day_receipt(r: &DayPartitionReceipt) -> bool {
         && valid_sparse_detail(
             r.settled_sparse,
             opt(&r.settled_sparse_detail).map(Box::as_ref),
+            overnight,
         )
+        && opt(&r.settled_sparse_detail)
+            .is_none_or(|detail| detail.expected_minutes as usize == minutes)
 }
 
 fn valid_source_access(
@@ -286,10 +291,10 @@ pub(super) fn valid_source_watermark(
             .iter()
             .any(|(slug, &count)| !valid_cause_slug(slug) || count == 0 || count > MAX_SAFE_INT)
         || wm.sample_gap_symbols.len() > 32
-        || wm
-            .sample_gap_symbols
-            .iter()
-            .any(|s| !valid_gap_symbol(s) || !seen_symbols.insert(s.as_str()))
+        || wm.sample_gap_symbols.iter().any(|s| {
+            !valid_gap_symbol(s, wm.source == WatermarkSource::Ib)
+                || !seen_symbols.insert(s.as_str())
+        })
     {
         return Err(invalid());
     }
@@ -305,7 +310,12 @@ impl WatermarksQuery {
         let first = NaiveDate::from_ymd_opt(2007, 1, 1).unwrap();
         let limit = self.limit.unwrap_or(DEFAULT_DRILLDOWN_LIMIT);
         (1..=MAX_DRILLDOWN_LIMIT).contains(&limit)
-            && self.symbol.as_deref().is_none_or(valid_gap_symbol)
+            && self.symbol.as_deref().is_none_or(|s| {
+                valid_gap_symbol(
+                    s,
+                    matches!(self.target_source(), None | Some(WatermarkSource::Ib)),
+                )
+            })
             && self.start.is_none_or(|s| s >= first && s <= today)
             && self.end.is_none_or(|e| e >= first && e <= today)
             && match (self.start, self.end) {
@@ -324,7 +334,7 @@ impl WatermarksQuery {
             && day <= today
             && self.start.is_none_or(|s| day >= s)
             && self.end.is_none_or(|e| day <= e)
-            && valid_gap_symbol(&p.symbol)
+            && valid_gap_symbol(&p.symbol, p.source == WatermarkSource::Ib)
             && self.symbol.as_ref().is_none_or(|s| &p.symbol == s)
             && valid_cause_slug(&p.gap_class)
             && valid_cause_slug(&p.state)
@@ -335,6 +345,7 @@ impl WatermarksQuery {
             && valid_sparse_detail(
                 p.settled_sparse,
                 opt(&p.settled_sparse_detail).map(Box::as_ref),
+                future_expiry(&p.symbol).is_some(),
             )
     }
 
@@ -413,7 +424,7 @@ impl OptionOverlayQuery {
     fn valid(&self, today: NaiveDate) -> bool {
         let first = NaiveDate::from_ymd_opt(2012, 1, 1).unwrap();
         let max_contracts = self.max_contracts.unwrap_or(DEFAULT_OVERLAY_CONTRACTS);
-        valid_gap_symbol(&self.symbol)
+        valid_gap_symbol(&self.symbol, false)
             && !self.symbol.starts_with("VX-")
             && (first..=today).contains(&self.session_date)
             && self.expiry.is_none_or(|exp| exp >= self.session_date)
