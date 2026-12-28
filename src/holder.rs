@@ -233,6 +233,9 @@ async fn action(
 
 /// Re-read the host under this holder's session. No grant is created here.
 pub(crate) async fn current_channels(s: &AppState, headers: &HeaderMap) -> Option<Value> {
+    if !s.config.holder_enabled {
+        return None;
+    }
     let binding = s.write_access.holder_session(headers, true).ok()?;
     let dir = s.config.ops.production_dir.as_deref()?;
     let payload = serde_json::to_vec(&json!({

@@ -665,7 +665,7 @@ pub(crate) async fn capabilities(
         products: Product::ALL
             .into_iter()
             .filter(|product| {
-                (s.config.ops.guest_board_dir.is_none() || matches!(subject, Subject::Admin))
+                (!s.config.ops.managed() || matches!(subject, Subject::Admin))
                     && product.readable_by(subject)
             })
             .collect(),

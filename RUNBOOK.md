@@ -263,7 +263,7 @@ W9 的历史接口依赖 F10d。W9 沿用 `FINANCE_BASE_URL`、现有进程和�
 
 ## W15 自选与深度订阅需求
 
-W15 转发支持 F15 `allow_partial`。使用现有 `FINANCE_BASE_URL`、进程、端口和自选表。finance 行情所有者默认关闭，合法写入会返回 `X-Finance-Subscription-State: disabled`。上游是否支持采集取决于实际锁定的 Finance 和产品授权。`enabled` 表示所有者已接收合格需求，实际行情覆盖通过预算和场所深度接口观察。[订阅需求接口](docs/api.md#w15-订阅需求转发)
+受管生产机仅在 Web 保存自选和盘口焦点，返回 `X-Finance-Subscription-State: local-only`。显示偏好不会改变采集范围。独立开发环境的W15 转发支持 F15 `allow_partial`。使用现有 `FINANCE_BASE_URL`、进程、端口和自选表。finance 行情所有者默认关闭，合法写入会返回 `X-Finance-Subscription-State: disabled`。上游是否支持采集取决于实际锁定的 Finance 和产品授权。`enabled` 表示所有者已接收合格需求，实际行情覆盖通过预算和场所深度接口观察。[订阅需求接口](docs/api.md#w15-订阅需求转发)
 
 写入报错后先 GET 对应的 web 自选或焦点，核对已保存的自选 revision 与最近确认的焦点。自选中的 `unsupported_instrument_ids` 指出未进入订阅需求的标的。若收到 `400 unsupported_depth_focus`，可检查所选标的的 TotalView 资格。超时后，运维可在受控内网通过 finance 的 `GET /api/v1/market/subscriptions/demand` 核对所有者状态。web 后台定期提交最新需求，可在 finance 恢复或重启后重新同步。web 重启后需重新选定进程内的焦点。[错误和重送语义](docs/api.md#w15-订阅需求转发)
 

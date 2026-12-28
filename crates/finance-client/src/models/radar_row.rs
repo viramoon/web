@@ -35,6 +35,13 @@ pub struct RadarRow {
     #[serde(rename = "history_stopped")]
     pub history_stopped: bool,
     #[serde(
+        rename = "l1",
+        default,
+        with = "::serde_with::rust::double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub l1: Option<Option<Box<models::RadarL1>>>,
+    #[serde(
         rename = "latest",
         default,
         with = "::serde_with::rust::double_option",
@@ -128,6 +135,7 @@ impl RadarRow {
             gross_premium,
             group,
             history_stopped,
+            l1: None,
             latest: None,
             locked,
             move_3m_pct: None,

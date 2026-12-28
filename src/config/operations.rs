@@ -21,6 +21,12 @@ pub struct OpsConfig {
 }
 
 impl OpsConfig {
+    // A missing publication directory must not restore legacy public access
+    // or permit private display preferences to change collector demand.
+    pub(crate) fn managed(&self) -> bool {
+        self.production_dir.is_some() || self.guest_board_dir.is_some()
+    }
+
     pub(crate) fn overlay(
         &mut self,
         get: &impl Fn(&str) -> Option<String>,

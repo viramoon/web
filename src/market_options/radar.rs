@@ -183,6 +183,63 @@ fn valid_alert(a: &RadarAlert, day: &str) -> bool {
             _ => false,
         }
 }
+fn valid_quote(row: &RadarRow, now_ms: u32) -> bool {
+    let price_ok = |value: &str| match row.symbol.as_str() {
+        "TICK-NYSE" | "TICK-NASD" => decimal(value).is_some(),
+        _ => positive(value),
+    };
+    let last_at = opt(&row.quote_ms).copied();
+    let price = opt(&row.price);
+    if price.is_some_and(|v| !price_ok(v))
+        || price.is_some() != last_at.is_some()
+        || last_at.is_some_and(|ms| !clock(ms))
+    {
+        return false;
+    }
+    let updated = if let Some(book) = opt(&row.l1) {
+        let breadth = matches!(
+            row.symbol.as_str(),
+            "AD-NYSE" | "AD-NASD" | "VOL-NYSE" | "VOL-NASD"
+        );
+        let nonnegative = |v: &String| decimal(v).is_some_and(|n| n >= Decimal::ZERO);
+        let components = [&book.advancing, &book.declining, &book.unchanged];
+        if !clock(book.updated_ms)
+            || opt(&book.last) != price
+            || last_at.is_some_and(|ms| ms > book.updated_ms)
+            || [&book.bid, &book.ask]
+                .into_iter()
+                .filter_map(opt)
+                .any(|v| breadth || !positive(v))
+            || (breadth && opt(&book.bid_size).is_some())
+            || components
+                .into_iter()
+                .filter_map(opt)
+                .any(|v| !breadth || !nonnegative(v))
+            || ![
+                &book.bid_size,
+                &book.ask_size,
+                &book.last_size,
+                &book.cumulative_volume,
+                &book.volume_delta,
+            ]
+            .into_iter()
+            .filter_map(opt)
+            .all(nonnegative)
+            || (opt(&book.volume_delta).is_some() && opt(&book.cumulative_volume).is_none())
+        {
+            return false;
+        }
+        Some(book.updated_ms)
+    } else {
+        // Earlier Finance versions only provided the last trade timestamp.
+        last_at
+    };
+    row.state != LineState::Live
+        || updated
+            .and_then(|ms| now_ms.checked_sub(ms))
+            .is_some_and(|age| age <= 90_000)
+}
+
 fn valid_row(row: &RadarRow, page: &RadarResponse, scope: Option<RadarScope>, now_ms: u32) -> bool {
     let live = row.state == LineState::Live;
     let selected = opt(&row.selected_since).is_some();
@@ -203,15 +260,8 @@ fn valid_row(row: &RadarRow, page: &RadarResponse, scope: Option<RadarScope>, no
         })
         || opt(&row.flow_at).is_some_and(|v| !clock(*v))
         || opt(&row.selected_since).is_some_and(|v| !clock(*v))
-        || opt(&row.quote_ms).is_some_and(|v| !clock(*v))
-        || opt(&row.price).is_some_and(|v| !positive(v))
-        || opt(&row.price).is_some() != opt(&row.quote_ms).is_some()
-        || (live
-            && (!selected
-                || page.ib != FeedState::Connected
-                || !opt(&row.quote_ms)
-                    .and_then(|q| now_ms.checked_sub(*q))
-                    .is_some_and(|age| age <= 90_000)))
+        || !valid_quote(row, now_ms)
+        || (live && (!selected || page.ib != FeedState::Connected))
         || (row.ready
             && (!live
                 || !page.regular
@@ -392,6 +442,7 @@ impl RadarQuery {
                         && r.gross_premium == "0"))
                 && (authorized("ibkr")
                     || (opt(&r.price).is_none()
+                        && opt(&r.l1).is_none()
                         && !r.history_stopped
                         && !matches!(
                             r.state,
@@ -636,4 +687,42 @@ pub(super) async fn interest(
         return Err(invalid());
     }
     Ok(Json(window))
+}
+
+#[cfg(test)]
+mod quote_tests {
+    use super::*;
+    use finance_client::models::RadarL1;
+
+    #[test]
+    fn breadth_uses_its_own_clock_and_signed_ticks_are_not_ordinary_prices() {
+        let now = 120_000;
+        let mut row = RadarRow {
+            state: LineState::Live,
+            symbol: "AD-NASD".into(),
+            l1: Some(Some(Box::new(RadarL1 {
+                updated_ms: now,
+                advancing: Some(Some("0".into())),
+                declining: Some(Some("25".into())),
+                ..Default::default()
+            }))),
+            ..Default::default()
+        };
+        assert!(valid_quote(&row, now));
+        assert!(!valid_quote(&row, now + 90_001));
+        row.symbol = "SYNTH".into();
+        assert!(!valid_quote(&row, now));
+        row.quote_ms = Some(Some(now));
+        row.price = Some(Some("-23".into()));
+        row.l1 = Some(Some(Box::new(RadarL1 {
+            updated_ms: now,
+            last: row.price.clone(),
+            ..Default::default()
+        })));
+        assert!(!valid_quote(&row, now));
+        row.symbol = "TICK-NYSE".into();
+        assert!(valid_quote(&row, now));
+        row.price = Some(Some("0".into()));
+        assert!(!valid_quote(&row, now));
+    }
 }

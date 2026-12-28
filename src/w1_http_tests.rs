@@ -233,13 +233,29 @@ async fn guest_board_is_the_only_anonymous_production_data_besides_public_blog()
             .status()
             .is_client_error()
     );
+    let read = || Request::get("/manage/publication").header(header::AUTHORIZATION, admin.clone());
+    let write = || req().header(header::AUTHORIZATION, admin.clone());
+    let response = send(&app, write(), publish("First note")).await;
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    let current = send(&app, read(), Body::empty()).await;
+    assert_eq!(current.status(), StatusCode::OK);
+    let tag = current.headers()[header::ETAG].clone();
+    assert_eq!(response.headers()[header::ETAG], tag);
     let response = send(
         &app,
-        req().header(header::AUTHORIZATION, admin),
+        write().header(header::IF_MATCH, tag.clone()),
         publish("Public note"),
     )
     .await;
     assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    assert_ne!(response.headers()[header::ETAG], tag);
+    let stale = send(
+        &app,
+        write().header(header::IF_MATCH, tag),
+        publish("Stale note"),
+    )
+    .await;
+    assert_eq!(stale.status(), StatusCode::CONFLICT);
     let public = send(&app, Request::get("/public/board"), Body::empty()).await;
     assert_eq!(public.status(), StatusCode::OK);
     assert_no_store(&public);
@@ -1073,4 +1089,55 @@ async fn holder_pages_and_actions_require_the_same_https_session() {
         send(&app, get(), Body::empty()).await.status(),
         StatusCode::UNAUTHORIZED
     );
+}
+
+#[tokio::test]
+async fn production_without_publication_enforces_privacy_and_keeps_focus_local() {
+    let (mut state, admin, dir) = test_state(None);
+    Arc::make_mut(&mut state.config).ops.production_dir = Some(dir.path().join("production"));
+    let app = router(state);
+    let response = send(&app, Request::get("/api/v1/market/status"), Body::empty()).await;
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    assert_no_store(&response);
+    let caps = response_json(send(&app, Request::get(CAPABILITIES), Body::empty()).await).await;
+    assert_eq!(caps["products"], json!([]));
+    for path in [
+        "/assets/missing.html",
+        "/static/missing.html",
+        "/not-a-page.html",
+    ] {
+        let response = send(&app, Request::get(path), Body::empty()).await;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND, "{path}");
+    }
+    // Local focus does not require Finance or watchlist storage.
+    let focus = "/api/v1/market/depth-focus";
+    for (change, expected) in [
+        (
+            json!({"action":"set","instrument_id":"SYN-A.XTEST"}),
+            json!("SYN-A.XTEST"),
+        ),
+        (json!({"action":"clear"}), Value::Null),
+    ] {
+        let response = send(
+            &app,
+            Request::put(focus)
+                .header(header::AUTHORIZATION, admin.clone())
+                .header(header::CONTENT_TYPE, "application/json"),
+            change.to_string(),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.headers()["x-finance-subscription-state"],
+            "local-only"
+        );
+        assert_no_store(&response);
+        let read = send(
+            &app,
+            Request::get(focus).header(header::AUTHORIZATION, admin.clone()),
+            Body::empty(),
+        )
+        .await;
+        assert_eq!(response_json(read).await["instrument_id"], expected);
+    }
 }

@@ -101,12 +101,14 @@ pub async fn serve(State(state): State<AppState>, req: Request) -> Response {
     let method = req.method().clone();
     // A production SPA must decide its audience before mounting the workspace.
     // No static validators or byte ranges apply to the derived HTML.
-    if state.config.ops.guest_board_dir.is_some()
+    if state.config.ops.managed()
         && (kind == PathKind::Page
             || (kind == PathKind::Asset
                 && percent_decode_str(&path)
                     .decode_utf8_lossy()
-                    .ends_with(".html")))
+                    .split('/')
+                    .filter(|segment| !segment.is_empty() && *segment != ".")
+                    .eq(["index.html"])))
     {
         let Ok(html) = tokio::fs::read_to_string(root.join("index.html")).await else {
             return StatusCode::SERVICE_UNAVAILABLE.into_response();
