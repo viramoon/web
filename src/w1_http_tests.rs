@@ -169,6 +169,87 @@ async fn restricted_catalog_and_capabilities_distinguish_anonymous_and_admin() {
 }
 
 #[tokio::test]
+async fn guest_board_is_the_only_anonymous_production_data_besides_public_blog() {
+    use std::os::unix::fs::PermissionsExt;
+    let (mut state, admin, dir) = test_state(None);
+    let run = dir.path().join("production");
+    std::fs::create_dir(&run).unwrap();
+    std::fs::set_permissions(&run, std::fs::Permissions::from_mode(0o700)).unwrap();
+    Arc::make_mut(&mut state.config).ops.guest_board_dir = Some(run);
+    std::fs::write(
+        state.config.paths.static_root.join("index.html"),
+        "<!doctype html><head></head><main></main>",
+    )
+    .unwrap();
+    let app = router(state);
+    for path in [
+        "/",
+        "/market?market=replay",
+        "/index.html",
+        "/%69ndex.html",
+        "/backtests/1",
+    ] {
+        let response = send(&app, Request::get(path), Body::empty()).await;
+        assert_eq!(response.status(), StatusCode::OK, "{path}");
+        assert_no_store(&response);
+        let body = to_bytes(response.into_body(), 2048).await.unwrap();
+        assert!(
+            std::str::from_utf8(&body)
+                .unwrap()
+                .contains("fertile-guest-board"),
+            "{path}"
+        );
+    }
+    for path in [
+        "/api/v1/system/status",
+        "/api/v1/backtests",
+        "/api/v1/backtests/1",
+        "/api/v1/market/status",
+        "/api/v1/accounts",
+        "/manage/publication",
+        "/api/v1/events",
+    ] {
+        for req in [Request::get(path), Request::head(path)] {
+            let response = send(&app, req, Body::empty()).await;
+            assert!(
+                matches!(
+                    response.status(),
+                    StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
+                ),
+                "{path}: {}",
+                response.status()
+            );
+            assert_no_store(&response);
+        }
+    }
+    let caps = response_json(send(&app, Request::get(CAPABILITIES), Body::empty()).await).await;
+    assert_eq!(caps["products"], json!([]));
+    let publish = |value: &str| json!({"accounts":{},"kol":[value]}).to_string();
+    let req =
+        || Request::put("/manage/publication").header(header::CONTENT_TYPE, "application/json");
+    assert!(
+        send(&app, req(), publish("no"))
+            .await
+            .status()
+            .is_client_error()
+    );
+    let response = send(
+        &app,
+        req().header(header::AUTHORIZATION, admin),
+        publish("Public note"),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    let public = send(&app, Request::get("/public/board"), Body::empty()).await;
+    assert_eq!(public.status(), StatusCode::OK);
+    assert_no_store(&public);
+    let data = response_json(public).await;
+    assert_eq!(data["kol"], json!(["Public note"]));
+    assert_eq!(data["accounts"], json!([]));
+    assert_eq!(data.as_object().unwrap().len(), 4);
+}
+
+#[tokio::test]
 async fn authorization_precedes_body_limit_and_deserialization() {
     let (app, admin, _fixture) = test_app();
     let oversized = "x".repeat(MAX_BODY_BYTES + 1);
@@ -884,5 +965,112 @@ async fn production_trace_omits_request_and_panic_payloads() {
     assert_eq!(
         response_json(response).await["error"]["code"],
         "internal_error"
+    );
+}
+
+#[tokio::test]
+async fn holder_pages_and_actions_require_the_same_https_session() {
+    use std::os::unix::fs::PermissionsExt;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    const ACTION: &str = "/manage/production/action";
+    const PAGE: &str = "/manage/production/";
+    let (mut state, admin, dir) = test_state(None);
+    let setup = dir.path().join("fertile/deploy/setup");
+    std::fs::create_dir_all(&setup).unwrap();
+    std::fs::write(setup.join("index.html"), "<p>setup</p>").unwrap();
+    let run = dir.path().join("private");
+    std::fs::create_dir(&run).unwrap();
+    std::fs::set_permissions(&run, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let socket = run.join("holder.sock");
+    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600)).unwrap();
+    Arc::make_mut(&mut state.config).ops.production_dir = Some(run);
+    Arc::make_mut(&mut state.config).holder_enabled = true;
+    let app = router(state);
+    for request in [
+        Request::get(PAGE),
+        Request::post(ACTION),
+        Request::get(PAGE).header(header::AUTHORIZATION, admin.clone()),
+    ] {
+        let response = send(&app, request, Body::empty()).await;
+        assert!(response.status().is_client_error());
+        assert_no_store(&response);
+    }
+    let response = send(
+        &app,
+        Request::post(ADMIN_SESSION)
+            .header(header::AUTHORIZATION, admin)
+            .header(header::ORIGIN, ORIGIN),
+        Body::empty(),
+    )
+    .await;
+    let cookie = response.headers()[header::SET_COOKIE]
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_owned();
+    let session = response_json(response).await;
+    let csrf = session["csrf_token"].as_str().unwrap();
+    let status = send(
+        &app,
+        Request::get(crate::ops::PRODUCTION).header(header::COOKIE, &cookie),
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(status.status(), StatusCode::OK);
+    assert_eq!(status.headers()["x-fertile-production-console"], "v1");
+    let get = || Request::get(PAGE).header(header::COOKIE, &cookie);
+    let response = send(&app, get(), Body::empty()).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_no_store(&response);
+    let post = || {
+        Request::post(ACTION)
+            .header(header::COOKIE, &cookie)
+            .header(header::ORIGIN, ORIGIN)
+            .header(header::CONTENT_TYPE, "application/json")
+    };
+    let payload = |action: &str| json!({"action":action,"args":{},"revision":""}).to_string();
+    assert_eq!(
+        send(&app, post(), payload("status")).await.status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        send(&app, post().header(CSRF_HEADER, csrf), payload("login"))
+            .await
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+    let server = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut input = String::new();
+        socket.read_to_string(&mut input).await.unwrap();
+        let body: Value = serde_json::from_str(&input).unwrap();
+        assert_eq!(body["action"], "status");
+        assert_eq!(body["binding"].as_str().unwrap().len(), 64);
+        socket
+            .write_all(br#"{"status":{"theta":false}}"#)
+            .await
+            .unwrap();
+        input
+    });
+    let response = send(&app, post().header(CSRF_HEADER, csrf), payload("status")).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_no_store(&response);
+    let payload = server.await.unwrap();
+    assert!(!payload.contains(csrf) && !payload.contains(&cookie));
+    assert_eq!(response_json(response).await["status"]["theta"], false);
+    let logout = Request::delete(ADMIN_SESSION)
+        .header(header::COOKIE, &cookie)
+        .header(header::ORIGIN, ORIGIN)
+        .header(CSRF_HEADER, csrf);
+    assert_eq!(
+        send(&app, logout, Body::empty()).await.status(),
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        send(&app, get(), Body::empty()).await.status(),
+        StatusCode::UNAUTHORIZED
     );
 }

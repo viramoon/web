@@ -180,6 +180,12 @@
       "generator": "tests/test_research_library_studies.py",
       "seed": "fixed",
       "source": "用 mapped_example 构造合成研究卡，并在 drive_status 中按固定时刻、任务名、摘要和虚构分区计数构造 ThetaData 补数状态。设置 WEB_BIN 后运行 python3 -B tests/api/study_evidence.py，核对管理员只读回查、会话到期、撤权和写方法不可达。仅使用临时目录与回环测试服务。 双进程模式由 tests/api/study_history.py 在全新的私有临时目录构造旧版合成账本，检查 Finance CLI 拒绝写入，逐条比对只读列表。"
+    },
+    "src/w1_http_tests.rs": {
+      "sha256": "587eb33dcb000ebad90a8967c34898d3fe6617b47b1c62d31902934be078bcb6",
+      "generator": "src/lib.rs",
+      "seed": "fixed",
+      "source": "运行 cargo test --lib --locked w1_http_tests。用固定的合成 OHLC 探针检查脱敏，临时文件、隔离套接字与内存路由验证管理员会话、游客和主机配置。"
     }
   }
 }

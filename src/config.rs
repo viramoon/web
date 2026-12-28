@@ -31,6 +31,8 @@ pub struct Settings {
     pub finance: FinanceConfig,
     #[serde(skip)]
     pub accounts_enabled: bool,
+    #[serde(skip)]
+    pub(crate) holder_enabled: bool,
     pub paths: Paths,
     pub security: SecurityConfig,
     #[serde(default)]
@@ -204,6 +206,16 @@ impl Settings {
             .production_dir
             .as_ref()
             .map(|dir| dir.join("radar.sock"));
+        // A legacy market reader can locate its own socket. It cannot enable
+        // host administration. Likewise host setup does not re-route quotes.
+        if let Some(dir) = get("WEB_HOST_SETUP_DIR") {
+            let path = PathBuf::from(dir);
+            if cfg.ops.production_dir.as_ref().is_some_and(|p| p != &path) {
+                return Err("inconsistent production directories".into());
+            }
+            cfg.ops.production_dir = Some(path);
+            cfg.holder_enabled = true;
+        }
         cfg.calendar_provider = CalendarProviderSettings::load(&get);
         cfg.validate()?;
         Ok(cfg)
@@ -323,6 +335,28 @@ mod tests {
         ] {
             assert!(validate_session_settings(Some("https://web.example.test"), invalid).is_err());
         }
+    }
+
+    #[test]
+    fn holder_activation_is_independent_of_market_readers() {
+        let config = |host: Option<&str>, radar: Option<&str>| {
+            Settings::load(Path::new("config"), |key| match key {
+                "WEB_PRODUCTION_DIR" => radar.map(str::to_owned),
+                "WEB_HOST_SETUP_DIR" => host.map(str::to_owned),
+                _ => None,
+            })
+        };
+        let path = "/private/run/production";
+        let setup = config(Some(path), None).unwrap();
+        assert!(setup.holder_enabled);
+        assert_eq!(setup.ops.production_dir.as_deref(), Some(Path::new(path)));
+        assert!(setup.finance.radar_socket.is_none());
+        let legacy = config(None, Some(path)).unwrap();
+        assert!(!legacy.holder_enabled);
+        assert!(legacy.finance.radar_socket.is_some());
+        assert!(config(Some(path), Some("/other")).is_err());
+        assert!(config(Some("relative"), None).is_err());
+        assert!(config(Some(path), Some(path)).unwrap().holder_enabled);
     }
 
     #[test]

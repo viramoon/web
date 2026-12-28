@@ -4,6 +4,15 @@
 
 请求日志使用匹配的模板，未匹配时记录 <unmatched>，自定义方法统一记录 OTHER。请求头、查询参数和正文都留在请求处理边界内。上游错误的 HTTP 响应按下文既有转发规则返回，日志只记录状态和固定错误类别。请求处理 panic 返回 500 与 error.code 为 internal_error 的通用错误。参见[日志、样本与 CI 防护](data-guard.md)。
 
+## 生产游客看板
+
+Fertile 在生产 Web 启动时指定 `WEB_GUEST_BOARD_DIR`。目录须为本用户所有的绝对路径（0700），放在静态目录外，不得使用链接。它独立于雷达套接字和行情源。未启用时保留原独立开发环境的访问策略，禁止直接公开该环境。
+
+- 受管模式在首页和深链的 HTML 写入 `<meta name="fertile-guest-board" content="v1">`，用于在挂载工作台之前核对身份。服务端按允许列表独立保护所有业务接口，包括历史回测、系统、行情、下载、流、HEAD 和异常响应。匿名能力返回空产品列表，只开放会话入口、公开博客和独立看板。网关应仅在内部保留健康检查。HTML 与业务响应均禁止缓存。
+- `GET /public/board` 拒绝查询参数。响应含 `accounts`、`strategies`、`kol`、`events`。账户按原币种分别提供 `currency`、`equity`（含持仓市值）、`valued_at` 和截至估值日的 90 个 UTC 日期 `days`。每日字段为 `day`、`percent` 和近七日 `pnl`，沿用 Finance 已扣除净出入金的定点字符串。无值返回 null，零值保留。
+- 匿名策略按独立序列列出 `opened`、`closed` 和 `percent`，只纳入获准策略在该账户最近 100 个交易组中已完整配对平仓的记录。缺少组归属、部分平仓、币种冲突、尚未估值的交易都跳过。KOL 为持有者单独审核的公开纯文本。日历只列未来通用事件的时间和标题。
+- 管理员通过 `GET /manage/publication` 读取 `current` 和可选账户及策略 `choices`，`PUT` 同源携带 CSRF 完整替换 `{"accounts":{},"kol":[]}`。每个账户别名映射到批准的策略名列表，空列表只允许该账户的净值和日收益。选择项仅存在私有的 `guest-publication.json`（0600）中，文件缺失默认不公开。新增项目核对当前候选，Finance 离线时仍可取消。响应发出前复核公开范围，期间更改返回 409。私有配置损坏时停止展示。
+
 | GET | 状态与返回值 |
 | --- | --- |
 | /healthz/live | 200，进程可提供 HTTP，status 为 ok |
@@ -580,3 +589,15 @@ PUT 提交含 `until` 与 `reason` 的 JSON。截止时间使用带时区的 RFC
 `checked_at` 标记这轮检查完成的 UTC 时间。`checks` 中每项含 `dependency`、`method`、`state`、`latency_ms` 和 `http_status`。HTTP 计时到收到响应头，包括新连接所需的解析和握手。TCP 计时到连接建立，随后关闭且不发送业务数据。成功低于 500 毫秒为 `reachable`，达到 500 毫秒为 `slow`。非 2xx 为 `http_error`，保留状态码与耗时。未配置、连接失败、超时分别为 `unconfigured`、`unreachable`、`timeout`，延迟为空。
 
 每次管理员读取时并行检查，10 秒内复用同一轮结果。单项时限为 2 秒和 web 请求时限一半中的较小者。不重试、不跟随重定向、不转发用户凭据。单项故障不阻塞其它结果，也不改变进程就绪或交易状态。网络可达性与行情新鲜度、交易登录、产品权限及 Drive 备份水位分别核对。
+
+### 受管生产机配置页
+
+生产机启动器核验标记后下发 `WEB_HOST_SETUP_DIR`。此目录仅连接主机管理服务，原雷达的 `WEB_PRODUCTION_DIR` 无法单独启用配置权限。两者同时存在时路径须一致。启用规范 HTTPS `WEB_PUBLIC_ORIGIN` 后，生产摘要的成功响应带有 `X-Fertile-Production-Console: v1` 能力标记，持有者从「接口设置」进入同站 `/manage/production/`。该页面和固定的样式、脚本来自当前发布的 `fertile/deploy/setup`。只接受有效的同站管理会话，不接受裸 Bearer，不使用公开的 8091 代理。页面专用的 `POST /manage/production/action` 要求 Origin、会话 Cookie、CSRF 和 JSON，正文包含 `action`、`args`、`revision` 与敏感变更的 `confirmation`。Web 只接受列明的操作，服务端生成本次会话的绑定摘要。主机再次检查绑定、版本及敏感动作的管理密钥，处理凭据、存储、备份恢复与启停。页面及操作结果均不缓存。
+
+Web 与主机服务同一运行用户。目录须为 0700，`holder.sock` 须为 0600。主机停用、旧版未接入或权限不符时拒绝操作。出现超时先回读状态及配置版本，禁止自动重交写入。登录本身不授予实盘权限。配套主机安装和本机维护见 [Fertile 操作手册](https://github.com/viramoon/fertile/blob/main/ops/host-setup.md)。
+
+### 受管生产机的通道许可核对
+
+在启动器校验生产标记并启用同站管理后，Paper 与 Live 从 `/manage/production/` 独立授权。Web 仅在持有者会话下向主机读取本次选定的通道和实体账户。目标不符、模拟状态、已撤销、过期或未得到主机回执都会拒绝开启。降级及停止新单仍保持可用。
+
+受管模式拒绝浏览器提供的 `live_grant` 签发载荷。Live 在确认中回传本机许可引用 `live_grant_ref`（`grant-live-` 后接 32 位小写十六进制），要求主机报告中只有一个对应的实体，`expires_ns` 可留空，若传入必须精确一致。网关使用主机的整数纳秒期限与 Finance 已登记的有效许可再次核对，保留计划版本、资金、父子风控和审计检查。刷新状态后才能确认生效。回执未知时先查询原目标，用原幂等键对账，不能换账户重发。其他部署的原有接口契约保持不变。
