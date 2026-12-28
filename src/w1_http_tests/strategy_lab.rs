@@ -1,5 +1,7 @@
 use super::*;
-use crate::strategy_lab::{ACTIVATE, BACKTEST, CATALOG as LAB, DEACTIVATE, EXECUTION, START, STOP};
+use crate::strategy_lab::{
+    ACTIVATE, BACKTEST, CATALOG as LAB, DEACTIVATE, EXECUTION, START, STOP, STUDIES,
+};
 use std::fs;
 
 // The synthetic executable checks the isolated process ABI independently
@@ -14,7 +16,14 @@ op=sys.argv[5]
 p=json.load(sys.stdin)
 selection={'strategy_id','version','run_id','confirm'}
 change=selection|{'channel','binding_revision'}
-assert set(p)=={'execution':set(),'execution-start':change,'execution-stop':change,'catalog':set(),'backtest':{'strategy_id','version','config'},'deactivate':selection,'activate':selection}[op]
+scope=p.pop('scope',None) if op=='backtest' else None
+if op=='studies' and 'cursor' in p:
+    cursor=p.pop('cursor')
+    if cursor=='f'*64:print('{"error":"conflict"}');sys.exit(2)
+    assert cursor=='e'*64
+    (root/'page').write_text(cursor)
+if scope=='f'*64:print('{"error":"conflict"}');sys.exit(2)
+assert set(p)=={'studies':set(),'execution':set(),'execution-start':change,'execution-stop':change,'catalog':set(),'backtest':{'strategy_id','version','config'},'deactivate':selection,'activate':selection}[op]
 (root/'invoked').write_text(op)
 print('PRIVATE_STDERR',file=sys.stderr)
 mode=(root/'mode').read_text()
@@ -24,6 +33,8 @@ if mode=='wait':time.sleep(4)
 if mode=='oversize':print('x'*4194305);sys.exit()
 if mode=='failure':print('PRIVATE_ERROR');sys.exit(1)
 if mode=='forbidden':print('{"error":"forbidden"}');sys.exit(2)
+if op=='studies':
+    print((root/'studies.json').read_text());sys.exit()
 if op=='catalog':
     out=dict(schema='strategy-lab.v1',documents=[],factors=[],strategies=[],links=[],dataset=None,can_activate=False)
     if mode=='unsafe':out['documents']=[dict(id='d',version='1',title='test',summary='',url='https://docs.google.com@example.test/PRIVATE_URL')]
@@ -103,6 +114,7 @@ fn fixture_for(deadline: Option<u64>, accounts: bool) -> (Router, HeaderValue, t
 }
 
 mod execution;
+mod studies;
 
 fn backtest() -> Value {
     json!({"strategy_id":"s","version":"1","config":{"mode":"linear","weights":["1"],
@@ -127,6 +139,8 @@ async fn admin_only_even_in_unmanaged_development() {
     for req in [
         Request::get(LAB),
         Request::head(LAB),
+        Request::get(STUDIES),
+        Request::head(STUDIES),
         Request::get(EXECUTION),
         Request::head(EXECUTION),
         Request::post(START),
