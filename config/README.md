@@ -26,6 +26,8 @@
 | WEB_BACKUP_STATUS_FILE | ops.backup_status_file | 空 |
 | WEB_BACKUP_RESTORE_FILE | ops.backup_restore_file | 空，需同时配置状态文件 |
 | WEB_QUALITY_STATUS_FILE | ops.quality_status_file | 空 |
+| WEB_STRATEGY_LAB_PYTHON | 仅主机环境 | 已安装 Finance 的专用 Python 解释器绝对路径，默认不启用 |
+| FERTILE_LAB_ROOT | 仅主机环境 | 策略实验室私有数据根目录的绝对路径，须与专用解释器同时配置 |
 | WEB_RESEARCH_LIBRARY_FILE | ops.research_library_file | 空，研究资料库未配置 |
 
 YAML 还配置请求时限 server.request_timeout_ms（默认 15000）、请求体上限 server.max_body_bytes（1 MiB）、退出宽限 server.shutdown_timeout_ms（20000）。数据库连接与连接池获取时限均为 2000ms；finance 就绪探测时限 2000ms。可在 profile 文件仅写需要覆盖的键。
@@ -66,3 +68,13 @@ export WEB_PROBE_GOOGLE_DRIVE=true
 常驻 Web 和 `web macro-evidence` 使用同一 `DATABASE_URL`、`WEB_OPENAI_CALENDAR_KEY_FILE`、`WEB_OPENAI_CALENDAR_MODEL` 和有效的 `WEB_OPENAI_RATE_CARD`。事件命令另需 `WEB_MACRO_EVIDENCE_ENABLED=1`。费率表可用 `cached_input_per_million_microusd` 指定缓存输入单价，省略时按普通输入单价估算。
 
 Web 已取消月度预留，忽略旧的 `WEB_OPENAI_CALENDAR_RESERVE_MICROUSD` 和 `WEB_OPENAI_OTHER_RESERVED_MICROUSD`。`web openai-usage` 仅需 `DATABASE_URL`。[费率及本机配置](../docs/macro-evidence.md#开启前核对)
+
+## 策略实验室
+
+主机维护者在 Web 服务的启动环境中同时设置上述两项路径，重启服务后生效。均未设置时，已登录用户请求[策略实验室](../docs/api.md#策略实验室)会得到 503，其他入口保持原行为。只设置一项、路径相对、包含父目录跳转或与静态资源目录重叠时拒绝启动。使用可信的专用安装，限制解释器、安装目录和数据根的写入权限，禁止从上传目录运行代码。
+
+Web 清空子进程环境，默认只传入 `FERTILE_LAB_ROOT`，在固定目录执行 `python -I -B -m fertile_finance.runtime.strategy_lab` 加白名单动作。请求和应答经标准输入输出传递。浏览器看不到解释器路径、文件路径或子进程错误文本。Finance 负责数据和实验状态的读写。维护者可在配置好的本地环境先用 `printf '{}' | "$WEB_STRATEGY_LAB_PYTHON" -I -B -m fertile_finance.runtime.strategy_lab catalog` 核对私有目录，避免将输出写入公开日志。
+
+执行需要主机独立配置已核准的绑定，并运行 Finance 执行进程。Web 只读取状态、转交对已有绑定的明确确认和展示回执。内部模拟不要求账户读取权限。启动 Paper 时另须主机已设置 `FERTILE_ENABLE_ACCOUNTS=1`，Web 仅在这次启动调用中传递该开关。Finance 仍独立核对策略、账户授权、行情与风控，Web 不接收交易凭据，也不提供实盘启动入口。关闭开关后仍可读回执和停止。
+
+需停用时分别停止执行和本机信号，回读对应状态和最后回执。停止执行不处理已有持仓或未决委托，需独立核实风险。取消两项路径变量后重启 Web 仅关闭实验室入口。

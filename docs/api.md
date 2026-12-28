@@ -156,6 +156,36 @@ worker 状态可按研究组读取策略重试。web 校验 `running = leased_ru
 
 finance 未发布已批准计划（缺少 `read-v1.json` 或许可不满足本机记录要求）时返回 `404 decision_not_published`，web 原样返回，客户端应显示「尚未发布」。其他 404 视为契约不符，返回 502。web 还校验响应的 `schema_version` 为 1、`plan_sha256` 为小写十六进制、`access` 允许本机记录和派生且禁止再分发、条目数不超过 `limit`、同页信号种类一致、游标前缀匹配当前计划，以及十进制与整数文本格式，任一不符返回 `502 finance_invalid_response`。
 
+## 策略实验室
+
+持有者登录管理会话后，在策略实验室查看研究文档、因子及策略的版本关系，修改参数并提交离线回测。所有入口都要求管理员 Bearer 或管理会话。游客不能查询目录。读写响应和错误均带 `Cache-Control: no-store`。
+
+| 方法与路径 | 操作 | 成功后怎样核对 |
+| --- | --- | --- |
+| GET `/api/v1/strategy-lab` | 读取 `strategy-lab.v1` 目录、数据区间、各版策略的参数及可用状态 | 数据缺失时查看 `dataset` 和策略的 `ready`。核对版本、因子顺序及 `best` 与 `active` 对应的运行摘要 |
+| POST `/api/v1/strategy-lab/backtest` | 提交 `strategy_id`、`version` 与完整 `config`，只用主机已配置的数据 | 核对 `run_id`、原参数、指标、因子五分组和验证段夏普。缺失指标为 `null` |
+| POST `/api/v1/strategy-lab/activate` | 对用户选定的版本和 `run_id` 显式确认，启用本机信号 | 返回 `active`，重新读取目录核对当前 `run_id` |
+| POST `/api/v1/strategy-lab/deactivate` | 显式确认停止指定版本的本机信号 | 返回 `inactive`，重新读取目录确认已停用 |
+| GET `/api/v1/strategy-lab/execution` | 查看主机预先绑定的策略、运行、通道、当前状态和最近一次执行回执 | 未绑定时 `status=unbound`，标识和回执为 `null` |
+| POST `/api/v1/strategy-lab/execution/start` | 确认启动主机已核准的绑定 | 检查 `enabled` 与新的 `binding_revision`。等到执行进程生成回执后再核对成交 |
+| POST `/api/v1/strategy-lab/execution/stop` | 确认停止后续执行 | 核对 `enabled=false`，如需对账则由持有者处理未决订单和持仓 |
+
+七个接口成功均为 200，拒绝查询参数。五项写入复用管理写限流，必须提交 JSON 和唯一的 `Idempotency-Key` 请求头（1 至 128 个可见 ASCII 字符）。Cookie 写入还须附同源 `Origin` 与 `X-CSRF-Token`。同一 Web 进程在 10 分钟内将键绑定到动作和规范化请求，改动请求后复用键返回 409。同一版本的本机信号收到新切换确认后，重放已被取代的旧请求键也返回 409。Web 不缓存授权或回测结果，重试仍由 Finance 根据内容核对运行与当前状态。进程重启后先读目录或执行状态再决定是否重试。
+
+本机信号的启用与停用只接受 `strategy_id`、`version`、64 位小写十六进制 `run_id` 和 `confirm: true`。安装方还需允许本机信号。信号与执行分别启停。切换信号不会提交订单、切换账户、申请 Paper 或 Live 权限。接口不接收路径、脚本、模型文件、行情记录或交易凭据。
+
+执行启停还要原样带回 `channel` 和 64 位小写十六进制 `binding_revision`。主机预先选择通道、标的和预算并核验回测。通道仅允许内部模拟 `simulate` 或独立授权的 `paper`，不支持实盘。`ready` 表示当前主机条件允许，`enabled` 表示允许执行进程处理该窗口。窗口已完成时两者都可为假。成功启停会更换确认版本，重复旧确认或运行、版本、通道不匹配返回 409。不能通过修改请求改绑。未授权的 Paper 启动返回 403，撤销权限后仍可停止。
+
+`armed` 和 `waiting` 表示等待执行。读取 `last_receipt` 中的交易日 `date`、阶段 `phase`、状态 `status` 和纳秒时间文本 `at_ns` 核实结果。`executed` 可能表示已入场并仍在持仓，也可能表示该窗口已结束。模拟结果为 `simulated`，实际 Paper 成交为 `filled`。`unchanged` 表示目标未变化，`pending` 需等待核实，`blocked` 表示条件不满足。停用不撤单、不平仓。遇到 `reconcile_required` 需在主机核对持仓或未决委托，不自动重发。
+
+回测的 `metrics` 是全期统计。`validation_metrics` 单独给出验证期收益、夏普、回撤和交易数，保留负值和十进制精度。`validation_sharpe` 与验证期夏普一致。`training_periods`、`validation_periods` 为训练和验证的日线收益期数，两者相加等于日线数减一。旧版缺少这三项拆分字段时不要用全期数据填补验证期。
+
+目录中 `gate_only=true` 的因子只作过滤条件，不决定方向。每个因子可返回 `cutpoints`。四个十进制字符串依次对应训练段的第 20、40、60、80 百分位，按非递减顺序排列。验证段沿用这些边界，等于边界的观测归入左侧分组。重复的边界可能产生空组。旧结果未提供该字段时只显示五组统计，不反推边界。
+
+回测参数的权重、门槛、费用、资金与比例用十进制字符串，最多 18 位整数、16 位小数。线性、顺序及神经网络三种模式均需提交完整参数。向量按所选版本的 `factor_ids` 顺序排列，最多 32 个因子、64 个隐层节点。完整字段见[导出契约](../openapi/web.openapi.json)。
+
+请求体上限 64 KiB，受全站更低上限约束。每个 Web 进程最多并行两个任务，子进程输出上限 4 MiB，最长等待 12 秒，且受 HTTP 请求截止时间约束。身份、来源和许可拒绝返回 401 或 403。未找到版本或运行返回 404，状态冲突返回 409，超限返回 413，格式不正确返回 422，繁忙或限流返回 429。服务未启用或运行条件不具备时返回 503，无法核实响应时返回 502，超时返回 504。写入结果不明时先回读目录或执行状态与最近回执核对运行，不自动重试。
+
 ## 历史回测
 
 GET /api/v1/backtests/datasets 返回标的日历、来源和首尾日期。SmaCrossover 参数和详情的 research 字段复用 finance 的生成契约。GET /api/v1/backtests/by-key 接收管理员 Bearer 或同源会话，以及原请求头 Idempotency-Key，返回已知 ID 或 404。它独立于写入限流，返回 `Cache-Control: no-store`。网页只有查不到原提交后才允许重试同一键与参数。finance 上游只收到幂等键。

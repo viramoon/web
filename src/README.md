@@ -4,6 +4,8 @@
 
 [studies.rs](research/studies.rs) 只读查询研究任务，委托 [drive.rs](research/studies/drive.rs) 核对云端任务进度，并按版本和修订核验历史报告，[study_scope.rs](research/study_scope.rs) 核对资料映射和时点，[factors.rs](research/factors.rs) 校验独立因子目录的许可、审核顺序和受审日线报告引用。见[联动与恢复](../docs/studies.md)。
 
+[策略实验室](strategy_lab.rs) 复用管理会话和管理写防护。[进程适配](strategy_lab/runner.rs) 只调用固定的 Finance 命令，[执行控制](strategy_lab/execution.rs) 校验主机预先绑定的运行、通道、确认版本和回执，[契约](strategy_lab/wire.rs) 校验版本、十进制文本、回测结果和信号状态。配置与恢复见[主机环境](../config/README.md#策略实验室)。运行 `cargo test --locked --lib strategy_lab` 使用合成进程验证接口。
+
 入口 main.rs 装配配置、连接池、信号处理及 HTTP 服务，lib.rs 定义路由和健康响应，spa.rs 处理静态托管。按资源组织 [routes](routes/README.md)，使用 [domain](domain/README.md) 表达精确业务类型；[blog](blog/README.md)、[auth](auth/README.md)、[idempotency](idempotency/README.md) 隔离职责。
 
 [finance_client](finance_client/README.md) 从 finance OpenAPI 生成；[static](static/README.md) 托管 frontend 产物；[openapi](openapi/README.md) 汇总导出。启动组装见 [startup](startup/README.md)，请求日志见 [telemetry](telemetry/README.md)，不在 handler 混入配置和连接池初始化。请求流与依赖方向见 [架构](../docs/architecture.md)。

@@ -32,6 +32,7 @@ mod portfolio;
 mod research;
 mod spa;
 mod sse_session;
+mod strategy_lab;
 mod subaccounts;
 pub mod telemetry;
 #[cfg(test)]
@@ -380,6 +381,8 @@ async fn check_access(State(s): State<AppState>, req: Request, next: Next) -> Re
             | accounts::OVERVIEW
             | accounts::ACTIVITY
             | backtests::WORKER_STATUS
+            | strategy_lab::CATALOG
+            | strategy_lab::EXECUTION
             | decisions::SIGNALS,
         ) => s.write_access.authorize_stream(headers, false),
         (&Method::GET | &Method::HEAD, path) if subaccounts::is_read_route(path) => {
@@ -399,6 +402,11 @@ async fn check_access(State(s): State<AppState>, req: Request, next: Next) -> Re
             | research::VALIDATE
             | research::PAPER
             | research::PAPER_VALIDATE
+            | strategy_lab::BACKTEST
+            | strategy_lab::ACTIVATE
+            | strategy_lab::DEACTIVATE
+            | strategy_lab::START
+            | strategy_lab::STOP
             | backtests::CANCEL,
         ) => s.write_access.authorize_same_origin(headers),
         (&Method::POST, "/api/v1/admin/session") => s.write_access.check_session_creation(headers),
@@ -453,6 +461,13 @@ async fn request_controls(State(s): State<AppState>, mut req: Request, next: Nex
             Some(research::REGISTER_TIMEOUT_HINT)
         }
         (&Method::POST, backtests::CANCEL) => Some(backtests::CANCEL_TIMEOUT_HINT),
+        (
+            &Method::POST,
+            strategy_lab::BACKTEST | strategy_lab::ACTIVATE | strategy_lab::DEACTIVATE,
+        ) => Some(strategy_lab::TIMEOUT_HINT),
+        (&Method::POST, strategy_lab::START | strategy_lab::STOP) => {
+            Some(strategy_lab::EXECUTION_HINT)
+        }
         (&Method::PUT, watchlists::WATCHLIST) => {
             Some("Watchlist update outcome unknown. Read the current revision before retrying")
         }
@@ -510,6 +525,13 @@ async fn request_controls(State(s): State<AppState>, mut req: Request, next: Nex
                 | "/api/v1/backtests/by-key"
                 | backtests::WORKER_STATUS
                 | backtests::CANCEL
+                | strategy_lab::CATALOG
+                | strategy_lab::BACKTEST
+                | strategy_lab::ACTIVATE
+                | strategy_lab::DEACTIVATE
+                | strategy_lab::EXECUTION
+                | strategy_lab::START
+                | strategy_lab::STOP
                 | decisions::SIGNALS
                 | backtests::review::SERIES
                 | backtests::review::FILLS
@@ -626,6 +648,7 @@ fn router_with_market_preferences(
         .route("/api/v1/backtests/by-key", get(backtests::by_key))
         .route(backtests::WORKER_STATUS, get(backtests::worker_status))
         .route(backtests::CANCEL, post(backtests::cancel))
+        .merge(strategy_lab::routes())
         .merge(decisions::routes())
         .route("/api/v1/backtests/datasets", get(backtests::datasets))
         .route(backtests::review::SERIES, get(backtests::review::series))
@@ -781,6 +804,7 @@ pub fn openapi() -> serde_json::Value {
     spec.merge(market_stream::MarketStreamApi::openapi());
     spec.merge(option_flow_stream::OptionFlowStreamApi::openapi());
     spec.merge(events::EventsApi::openapi());
+    spec.merge(strategy_lab::StrategyLabApi::openapi());
     // The repository has no declared license. OpenAPI requires a name if the object exists.
     if spec
         .info
