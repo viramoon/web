@@ -27,7 +27,7 @@ pub(super) fn sha(s: &str) -> bool {
 }
 
 // Check decimal syntax without a floating point round trip.
-fn decimal(s: &str) -> bool {
+pub(super) fn decimal(s: &str) -> bool {
     let unsigned = s.strip_prefix('-').unwrap_or(s);
     let (whole, fraction) = unsigned.split_once('.').unwrap_or((unsigned, "0"));
     !whole.is_empty()
@@ -65,7 +65,7 @@ fn metric(value: &Option<String>) -> bool {
     value.as_deref().is_none_or(decimal)
 }
 
-fn text(s: &str) -> bool {
+pub(super) fn text(s: &str) -> bool {
     !s.chars()
         .any(|x| x.is_control() && !matches!(x, '\n' | '\r' | '\t'))
 }
@@ -162,6 +162,14 @@ impl LabConfig {
 #[derive(Serialize, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub(super) struct LabBacktest {
+    /// Bind this run to the scope returned by the catalog.
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[schema(nullable = false)]
+    scope: Option<String>,
     strategy_id: String,
     version: String,
     config: LabConfig,
@@ -171,6 +179,7 @@ impl LabBacktest {
     pub(super) fn valid(&self) -> bool {
         id(&self.strategy_id)
             && version(&self.version)
+            && self.scope.as_deref().is_none_or(sha)
             && self.config.valid(self.config.weights.len())
     }
 }
@@ -246,8 +255,16 @@ fn present<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
 #[serde(deny_unknown_fields)]
 pub(super) struct LabQuintile {
     bucket: u8,
-    count: u32,
+    pub(super) count: u32,
     mean_return: Option<String>,
+}
+
+impl LabQuintile {
+    pub(super) fn valid_group(&self, i: usize) -> bool {
+        usize::from(self.bucket) == i + 1
+            && metric(&self.mean_return)
+            && (self.count > 0 || self.mean_return.is_none())
+    }
 }
 
 #[derive(Serialize, Deserialize, ToSchema)]
@@ -314,6 +331,37 @@ pub(super) struct LabResult {
 
 impl LabResult {
     pub(super) fn matches(&self, req: &LabBacktest) -> bool {
+        self.strategy_id == req.strategy_id
+            && self.version == req.version
+            && self.config == req.config
+            && self.valid()
+    }
+
+    pub(super) fn recorded(
+        &self,
+        factors: &[super::studies::LabStudyRef],
+        periods: u32,
+        trades: u32,
+    ) -> bool {
+        self.valid()
+            && self.validation_periods == Some(periods)
+            && self
+                .validation_metrics
+                .as_ref()
+                .is_some_and(|v| v.trades == trades)
+            && self.factors.len() == factors.len()
+            && self.factors.iter().zip(factors).all(|(factor, r)| {
+                factor.id == r.id
+                    && factor
+                        .quintiles
+                        .iter()
+                        .map(|q| u64::from(q.count))
+                        .sum::<u64>()
+                        == u64::from(periods)
+            })
+    }
+
+    fn valid(&self) -> bool {
         let split_valid = match (
             &self.validation_metrics,
             self.training_periods,
@@ -325,9 +373,9 @@ impl LabResult {
         };
         let mut ids = HashSet::new();
         sha(&self.run_id)
-            && self.strategy_id == req.strategy_id
-            && self.version == req.version
-            && self.config == req.config
+            && id(&self.strategy_id)
+            && version(&self.version)
+            && self.config.valid(self.factors.len())
             && self.factors.len() == self.config.weights.len()
             && self.metrics.valid()
             && metric(&self.validation_sharpe)
@@ -429,6 +477,8 @@ pub(super) struct LabDataset {
 #[derive(Serialize, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub(super) struct LabCatalog {
+    /// Changes on each new registration, including same-name data.
+    scope: Option<String>,
     schema: String,
     documents: Vec<LabDocument>,
     factors: Vec<LabFactor>,
@@ -451,6 +501,7 @@ impl LabCatalog {
         };
         let factors: HashSet<_> = self.factors.iter().map(|f| &f.id).collect();
         self.schema == "strategy-lab.v1"
+            && self.scope.as_deref().is_none_or(sha)
             && self.dataset.as_ref().is_none_or(|d| {
                 id(&d.id)
                     && version(&d.version)
