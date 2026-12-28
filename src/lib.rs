@@ -382,6 +382,7 @@ async fn check_access(State(s): State<AppState>, req: Request, next: Next) -> Re
             | accounts::ACTIVITY
             | backtests::WORKER_STATUS
             | strategy_lab::STUDIES
+            | strategy_lab::FEEDBACK
             | strategy_lab::CATALOG
             | strategy_lab::EXECUTION
             | decisions::SIGNALS,
@@ -527,6 +528,7 @@ async fn request_controls(State(s): State<AppState>, mut req: Request, next: Nex
                 | backtests::WORKER_STATUS
                 | backtests::CANCEL
                 | strategy_lab::STUDIES
+                | strategy_lab::FEEDBACK
                 | strategy_lab::CATALOG
                 | strategy_lab::BACKTEST
                 | strategy_lab::ACTIVATE

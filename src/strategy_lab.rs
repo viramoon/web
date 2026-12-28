@@ -3,6 +3,7 @@ mod execution;
 pub(crate) use execution::{EXECUTION, EXECUTION_HINT, START, STOP};
 mod keys;
 pub(crate) use keys::RequestKeys;
+mod feedback;
 mod runner;
 mod studies;
 mod wire;
@@ -20,6 +21,7 @@ use serde_json::value::RawValue;
 use utoipa::OpenApi;
 use wire::*;
 
+pub(crate) const FEEDBACK: &str = "/api/v1/strategy-lab/feedback";
 pub(crate) const STUDIES: &str = "/api/v1/strategy-lab/studies";
 pub(crate) const CATALOG: &str = "/api/v1/strategy-lab";
 pub(crate) const BACKTEST: &str = "/api/v1/strategy-lab/backtest";
@@ -32,6 +34,7 @@ pub(crate) fn routes() -> Router<AppState> {
     Router::new()
         .route(CATALOG, get(catalog))
         .route(STUDIES, get(studies::read))
+        .route(FEEDBACK, get(feedback::read))
         .route(BACKTEST, post(backtest))
         .route(ACTIVATE, post(activate))
         .route(DEACTIVATE, post(deactivate))
@@ -46,6 +49,7 @@ pub(crate) fn routes() -> Router<AppState> {
     paths(
         catalog,
         studies::read,
+        feedback::read,
         backtest,
         activate,
         deactivate,
@@ -61,6 +65,7 @@ pub(crate) struct StrategyLabApi;
 enum Action {
     Catalog,
     Studies,
+    Feedback,
     Backtest,
     Activate,
     Deactivate,
@@ -73,6 +78,7 @@ enum Action {
 impl Action {
     fn name(self) -> &'static str {
         match self {
+            Self::Feedback => "feedback",
             Self::Studies => "studies",
             Self::Catalog => "catalog",
             Self::Backtest => "backtest",
