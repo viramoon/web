@@ -1,6 +1,6 @@
 use super::*;
 use crate::strategy_lab::{
-    ACTIVATE, BACKTEST, CATALOG as LAB, DEACTIVATE, EXECUTION, START, STOP, STUDIES,
+    ACTIVATE, BACKTEST, CATALOG as LAB, DEACTIVATE, EXECUTION, FEEDBACK, START, STOP, STUDIES,
 };
 use std::fs;
 
@@ -23,7 +23,7 @@ if op=='studies' and 'cursor' in p:
     assert cursor=='e'*64
     (root/'page').write_text(cursor)
 if scope=='f'*64:print('{"error":"conflict"}');sys.exit(2)
-assert set(p)=={'studies':set(),'execution':set(),'execution-start':change,'execution-stop':change,'catalog':set(),'backtest':{'strategy_id','version','config'},'deactivate':selection,'activate':selection}[op]
+assert set(p)=={'studies':set(),'feedback':set(),'execution':set(),'execution-start':change,'execution-stop':change,'catalog':set(),'backtest':{'strategy_id','version','config'},'deactivate':selection,'activate':selection}[op]
 (root/'invoked').write_text(op)
 print('PRIVATE_STDERR',file=sys.stderr)
 mode=(root/'mode').read_text()
@@ -33,6 +33,9 @@ if mode=='wait':time.sleep(4)
 if mode=='oversize':print('x'*4194305);sys.exit()
 if mode=='failure':print('PRIVATE_ERROR');sys.exit(1)
 if mode=='forbidden':print('{"error":"forbidden"}');sys.exit(2)
+if op=='feedback':
+    assert p=={}
+    print((root/'feedback.json').read_text());sys.exit()
 if op=='studies':
     print((root/'studies.json').read_text());sys.exit()
 if op=='catalog':
@@ -114,6 +117,7 @@ fn fixture_for(deadline: Option<u64>, accounts: bool) -> (Router, HeaderValue, t
 }
 
 mod execution;
+mod feedback;
 mod studies;
 
 fn backtest() -> Value {
@@ -141,6 +145,8 @@ async fn admin_only_even_in_unmanaged_development() {
         Request::head(LAB),
         Request::get(STUDIES),
         Request::head(STUDIES),
+        Request::get(FEEDBACK),
+        Request::head(FEEDBACK),
         Request::get(EXECUTION),
         Request::head(EXECUTION),
         Request::post(START),
