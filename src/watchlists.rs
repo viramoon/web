@@ -120,7 +120,7 @@ async fn read(
         ("X-CSRF-Token" = Option<String>, Header, description = "Required for browser sessions")),
     request_body = UpdateWatchlist, security(("adminSession" = []), ("adminBearer" = [])),
     responses((status = 200, body = Watchlist,
-        headers(("X-Finance-Subscription-State" = String, description = "Finance collection state: enabled or disabled"))),
+        headers(("X-Finance-Subscription-State" = String, description = "Managed deployments return local-only. Standalone Finance collection returns enabled or disabled."))),
         (status = 400, body = ErrorBody),
         (status = 401, body = ErrorBody), (status = 403, body = ErrorBody),
         (status = 409, body = ErrorBody), (status = 413, body = ErrorBody),
@@ -199,10 +199,7 @@ async fn update(
             "Read the current watchlist revision before retrying",
         ));
     }
-    let watchlist = demand_ids(&state.db).await?;
-    let forwarded = preferences
-        .forward_demand(&state, &mut updates, watchlist)
-        .await?;
+    let forwarded = preferences.save_selection(&state, &mut updates).await?;
     Ok((
         forwarded.headers(),
         Json(Watchlist {

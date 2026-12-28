@@ -563,33 +563,20 @@ async fn radar_socket_offline_and_stale_production_snapshot_preserve_core_health
         .unwrap();
     assert_eq!(live_resp.status(), StatusCode::OK);
 
-    let sys_resp = gw
-        .app
-        .clone()
-        .oneshot(
-            Request::get("/api/v1/system/status")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(sys_resp.status(), StatusCode::OK);
-    let sys_json: Value =
-        serde_json::from_slice(&to_bytes(sys_resp.into_body(), 16384).await.unwrap()).unwrap();
+    // Managed deployments keep both endpoints private even without a board.
+    for path in ["/api/v1/system/status", "/api/v1/backtests/sample"] {
+        assert_eq!(
+            gw.request(Method::GET, path, false).await.status(),
+            StatusCode::UNAUTHORIZED
+        );
+    }
+    let sys_json = gw.get_json("/api/v1/system/status", StatusCode::OK).await;
     assert_eq!(sys_json["finance"]["ok"], true);
     assert_eq!(sys_json["finance"]["circuit"], "closed");
-
-    let sample_resp = gw
-        .app
-        .clone()
-        .oneshot(
-            Request::get("/api/v1/backtests/sample")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(sample_resp.status(), StatusCode::OK);
+    let sample = gw
+        .get_json("/api/v1/backtests/sample", StatusCode::OK)
+        .await;
+    assert_eq!(sample["pnl"], "12.5000");
 
     server.abort();
 }

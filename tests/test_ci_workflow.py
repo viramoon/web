@@ -74,6 +74,7 @@ class WorkflowTests(unittest.TestCase):
             "python3 -B tests/api/core_http.py",
             "python3 -B tests/api/finance_resilience.py",
             "python3 -B tests/api/finance_writes.py",
+            "python3 -B tests/api/subaccounts_and_fence.py",
             "target/debug/web export-openapi",
         )
         self.assertEqual(commands.count("target/debug/web export-openapi"), 2)

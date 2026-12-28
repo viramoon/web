@@ -696,6 +696,8 @@ pub mod radar_group;
 pub use self::radar_group::RadarGroup;
 pub mod radar_hit;
 pub use self::radar_hit::RadarHit;
+pub mod radar_l1;
+pub use self::radar_l1::RadarL1;
 pub mod radar_motion;
 pub use self::radar_motion::RadarMotion;
 pub mod radar_move;

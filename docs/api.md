@@ -6,12 +6,12 @@
 
 ## 生产游客看板
 
-Fertile 在生产 Web 启动时指定 `WEB_GUEST_BOARD_DIR`。目录须为本用户所有的绝对路径（0700），放在静态目录外，不得使用链接。它独立于雷达套接字和行情源。未启用时保留原独立开发环境的访问策略，禁止直接公开该环境。
+Fertile 在生产 Web 启动时指定 `WEB_GUEST_BOARD_DIR`。目录须为本用户所有的绝对路径（0700），放在静态目录外，不得使用链接。它独立于雷达套接字和行情源。只要配置了此目录、`WEB_PRODUCTION_DIR` 或 `WEB_HOST_SETUP_DIR` 中任何一项，Web 就按受管模式保护业务数据，即使没有单独配置游客看板。三项均未配置时保留原独立开发环境的访问策略，禁止直接公开该环境。
 
 - 受管模式在首页和深链的 HTML 写入 `<meta name="fertile-guest-board" content="v1">`，用于在挂载工作台之前核对身份。服务端按允许列表独立保护所有业务接口，包括历史回测、系统、行情、下载、流、HEAD 和异常响应。匿名能力返回空产品列表，只开放会话入口、公开博客和独立看板。网关应仅在内部保留健康检查。HTML 与业务响应均禁止缓存。
 - `GET /public/board` 拒绝查询参数。响应含 `accounts`、`strategies`、`kol`、`events`。账户按原币种分别提供 `currency`、`equity`（含持仓市值）、`valued_at` 和截至估值日的 90 个 UTC 日期 `days`。每日字段为 `day`、`percent` 和近七日 `pnl`，沿用 Finance 已扣除净出入金的定点字符串。无值返回 null，零值保留。
 - 匿名策略按独立序列列出 `opened`、`closed` 和 `percent`，只纳入获准策略在该账户最近 100 个交易组中已完整配对平仓的记录。缺少组归属、部分平仓、币种冲突、尚未估值的交易都跳过。KOL 为持有者单独审核的公开纯文本。日历只列未来通用事件的时间和标题。
-- 管理员通过 `GET /manage/publication` 读取 `current` 和可选账户及策略 `choices`，`PUT` 同源携带 CSRF 完整替换 `{"accounts":{},"kol":[]}`。每个账户别名映射到批准的策略名列表，空列表只允许该账户的净值和日收益。选择项仅存在私有的 `guest-publication.json`（0600）中，文件缺失默认不公开。新增项目核对当前候选，Finance 离线时仍可取消。响应发出前复核公开范围，期间更改返回 409。私有配置损坏时停止展示。
+- 管理员通过 `GET /manage/publication` 读取 `current` 和可选账户及策略 `choices`，`PUT` 同源携带 CSRF 完整替换 `{"accounts":{},"kol":[]}`。每个账户别名映射到批准的策略名列表，空列表只允许该账户的净值和日收益。选择项仅存在私有的 `guest-publication.json`（0600）中，文件缺失默认不公开。新增项目核对当前候选，Finance 离线时仍可取消。GET 和 PUT 成功时返回当前公开设置的 `ETag`。编辑时将原值放入 `If-Match`，过期设置返回 409，旧客户端仍可省略。写入和看板响应发出前均复核公开范围，期间更改返回 409。私有配置损坏时停止展示。
 
 | GET | 状态与返回值 |
 | --- | --- |
@@ -85,7 +85,7 @@ GET /api/v1/backtests/sample 使用锁定版本的 finance 客户端转发回测
 
 - `GET /api/v1/accounts/subaccounts/audit`：只读执行控制审计台账，见下文[审计台账读取](#审计台账读取)。路径段 `audit` 为保留字，不能作为 `{account_id}` 读取。
 
-每次受控写请求先在 PostgreSQL `app.subaccount_execution_audit` 追加 `intent`，结算后追加最终状态、版本与确认元数据。相同 `Idempotency-Key` 与相同载荷在已成功结算后重放原结果而不重复调用上游；不同目标或载荷复用同一幂等键返回 `409 idempotency_key_conflict`。若上游写超时，网关记录 `timeout_unknown` 并返回 `504 finance_timeout` 与明确回读路径；调用方应先读取 `GET /api/v1/accounts/subaccounts/{account_id}`（或总览）核实状态，且同键重试时网关也会先回读上游实际状态，若上游已落账则追加 `reconciled` 直接返回 `200`，绝不盲目二次提交。
+每次受控写请求先在 PostgreSQL `app.subaccount_execution_audit` 追加 `intent`，结算后追加最终状态、版本与确认元数据。相同 `Idempotency-Key` 与相同载荷在已成功结算后重放原结果而不重复调用上游；不同目标或载荷复用同一幂等键返回 `409 idempotency_key_conflict`。若上游写超时，网关记录 `timeout_unknown` 并返回 `504 finance_timeout` 与明确回读路径；调用方应先读取 `GET /api/v1/accounts/subaccounts/{account_id}`（或总览）核实状态，且同键重试时网关也会先回读上游实际状态，回读失败不会再次提交，回读成功后由同一幂等键串行决定是否重试。比例分配按 Finance 的资金和最小单位精确向下取整。能核实已落账并恢复完整结果时，追加 `reconciled` 后返回 `200`。若策略切换状态已有变化或已观察到目标围栏状态，缺少原始回执时返回 `409`，应核对详情和在途单。相同键的冲突记录不覆盖原结果。
 
 #### 审计台账读取
 
@@ -350,7 +350,9 @@ Ping 和 Pong 不改变订阅或正在读取的 WAL 页。等待上游时每秒�
 
 ## W15 订阅需求转发
 
-管理员调用 `PUT /api/v1/watchlists/{id}` 或 `PUT /api/v1/market/depth-focus` 时，web 用生成客户端调用 finance `PUT /api/v1/market/subscriptions/demand` 的 `allow_partial` 模式。自选继续以 revision 校验后存入 PostgreSQL。每次转发包含已保存自选的去重排序并集与当前焦点请求。finance 独立校验每个自选标的和深度焦点，并可接纳同一次请求中合格的部分。清空最后一组自选时发送空数组，清除焦点时发送 `null`。PUT 沿用管理员鉴权、浏览器同源与 CSRF 校验及 `Cache-Control: no-store`。
+受管模式下，管理员的自选仅写入 Web 数据库，盘口焦点仅在当前进程中生效。两个 PUT 均返回 `X-Finance-Subscription-State: local-only`。Web 不转发这些偏好，也不会在后台将它们同步到行情采集服务。采集范围由生产机配置决定。
+
+在独立开发环境中，管理员调用 `PUT /api/v1/watchlists/{id}` 或 `PUT /api/v1/market/depth-focus` 时，web 用生成客户端调用 finance `PUT /api/v1/market/subscriptions/demand` 的 `allow_partial` 模式。自选继续以 revision 校验后存入 PostgreSQL。每次转发包含已保存自选的去重排序并集与当前焦点请求。finance 独立校验每个自选标的和深度焦点，并可接纳同一次请求中合格的部分。清空最后一组自选时发送空数组，清除焦点时发送 `null`。PUT 沿用管理员鉴权、浏览器同源与 CSRF 校验及 `Cache-Control: no-store`。
 
 两个 PUT 的 200 响应带 `X-Finance-Subscription-State`。`enabled` 表示 finance 行情所有者已接收合格需求，实际覆盖请查预算和深度。`disabled` 表示采集关闭。未登记标的仍保存供展示和编辑。自选响应的 `unsupported_instrument_ids` 在最近一次注册表判定拒绝该组部分标的时列出这些标的。焦点由注册表确认后才更新，拒绝时返回 `400 unsupported_depth_focus` 并保留已确认焦点。
 
@@ -382,7 +384,7 @@ finance 的 `200` 和合法的部分接纳正文共同确认转发结果。收�
 
 以下读取限管理员，沿用同源检查、行情 REST 每分钟 120 次共享限额、禁止缓存以及行情熔断器。不会由请求启动新的券商订阅或回补任务。实际展示的每一项产品须允许本地记录、计算和实时展示，禁止个人网盘备份。仅接受 `local/ohlcv`、`ibkr/underlying`、`thetadata/options` 对应来源。通过校验后仅返回公开契约中的字段，保留价量、大整数和收益的字符串精度。
 
-- `GET /api/v1/market/radar` 返回纽约时钟、来源状态、全池统计、配额、分页候选、最近的异动、切换、闭合分钟信号和最近一次盘后复盘。可选 `scope=all|selected|live|waiting|expiring|flow|premarket` 过滤候选页，`symbol` 为精确大写底层代码并同时过滤各明细。默认 `offset=0`、`limit=50`，分别允许 0～100000 与 1～100。汇总不随筛选变化。订阅、实时、指标就绪分开统计。`totals.daily_ready` 指可计算日 RSI 数，`quote_ms` 指本机接收最新价的时刻。`history_stopped` 表示 IBKR 当日已停止该标的的历史分钟请求，可与仍有 L1 行情同时存在。主动方与假定对手方张数为报价估计，无法确认做市商身份或总 GEX。0DTE 按最后交易日归组，上午结算系列可能显示次日到期。
+- `GET /api/v1/market/radar` 返回纽约时钟、来源状态、全池统计、配额、分页候选、最近的异动、切换、闭合分钟信号和最近一次盘后复盘。可选 `scope=all|selected|live|waiting|expiring|flow|premarket` 过滤候选页，`symbol` 为精确大写底层代码并同时过滤各明细。默认 `offset=0`、`limit=50`，分别允许 0～100000 与 1～100。汇总不随筛选变化。订阅、实时、指标就绪分开统计。`totals.daily_ready` 指可计算日 RSI 数，`quote_ms` 指本机接收最新价的时刻。`l1.updated_ms` 指本次订阅最近一次有效顶档更新，成交价可缺失。AD 和 VOL 指数的上涨、下跌与持平数由 `advancing`、`declining`、`unchanged` 表示。只有 NYSE 和 NASD 的 TICK 指数允许零或负的最新值。`history_stopped` 表示 IBKR 当日已停止该标的的历史分钟请求，可与仍有 L1 行情同时存在。主动方与假定对手方张数为报价估计，无法确认做市商身份或总 GEX。0DTE 按最后交易日归组，上午结算系列可能显示次日到期。
 - 主查询支持 `board` 和 `focus`。例如 `?board=HOT_BY_VOLUME&scope=waiting` 找异常放量榜上仍在候补的股票，`?focus=multiple&scope=expiring` 找同时上多个榜的 0DTE 标的。两项可与原范围和标的取交集，单榜按绝对名次分页。未知代码或重复参数返回 400。完整代码清单见[采集说明](https://github.com/viramoon/finance/blob/main/docs/integrations/market-radar.md#ibkr-市场扫描)。
 - 启用后 `scanner.boards` 含各榜状态、最近接收时间、命中、入池和实际实时数。汇总 `matched` 是跨榜去重后的上榜数，`seen` 是该日上过榜的股票数。行内 `scan_hits` 给出各榜名次、上一批名次和连续出现次数，`changes[].scan_hit` 保存加入时的主要榜单。复盘 `via_scanner` 按发出信号时的原始入池组计数。历史切换和当前上榜独立。
 - `focus=scanned|multiple` 只看当前在榜或多榜交集。`focus=rapid_up|rapid_down` 使用有实时覆盖和四个连续闭合收盘价的本地列表，阈值为三分钟正负 1%。`motion.measured` 表示可计算范围，`up`、`down` 分方向计数。变化百分比 `move_3m_pct` 以十进制字符串传输。缺失和零变化分开。

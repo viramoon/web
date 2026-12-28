@@ -38,15 +38,16 @@ pub(crate) struct DemandUpdates {
 }
 
 pub(crate) struct ForwardedDemand {
-    state: SubscriptionDemandState,
+    state: Option<SubscriptionDemandState>,
     focus_rejected: bool,
 }
 
 impl ForwardedDemand {
     pub(crate) fn headers(&self) -> [(&'static str, HeaderValue); 1] {
         let value = match self.state {
-            SubscriptionDemandState::Enabled => "enabled",
-            SubscriptionDemandState::Disabled => "disabled",
+            Some(SubscriptionDemandState::Enabled) => "enabled",
+            Some(SubscriptionDemandState::Disabled) => "disabled",
+            None => "local-only",
         };
         [(
             "x-finance-subscription-state",
@@ -100,7 +101,27 @@ impl MarketPreferences {
         Arc::clone(&self.slots).try_acquire_owned().ok()
     }
 
-    pub(crate) async fn forward_demand(
+    pub(crate) async fn save_selection(
+        &self,
+        state: &AppState,
+        updates: &mut DemandUpdates,
+    ) -> Result<ForwardedDemand, Response> {
+        if state.config.ops.managed() {
+            // The host owns the production universe. This preference only
+            // selects a view and never starts or stops an upstream feed.
+            if let Some(focus) = updates.focus_pending.take() {
+                *self.focus.write().unwrap_or_else(|p| p.into_inner()) = focus;
+            }
+            return Ok(ForwardedDemand {
+                state: None,
+                focus_rejected: false,
+            });
+        }
+        let watchlist = watchlists::demand_ids(&state.db).await?;
+        self.forward_demand(state, updates, watchlist).await
+    }
+
+    async fn forward_demand(
         &self,
         state: &AppState,
         updates: &mut DemandUpdates,
@@ -195,12 +216,15 @@ impl MarketPreferences {
         updates.focus_pending = None;
         updates.readback_required = false;
         Ok(ForwardedDemand {
-            state: result.state,
+            state: Some(result.state),
             focus_rejected,
         })
     }
 
     pub(crate) async fn reconcile(&self, state: AppState, mut shutdown: watch::Receiver<bool>) {
+        if state.config.ops.managed() {
+            return;
+        }
         let mut ticks = interval(RECONCILE_EVERY);
         ticks.set_missed_tick_behavior(MissedTickBehavior::Delay);
         loop {
@@ -284,7 +308,7 @@ async fn get_focus(
     params(("X-CSRF-Token" = Option<String>, Header, description = "Required for browser sessions")),
     request_body = DepthFocus, security(("adminSession" = []), ("adminBearer" = [])),
     responses((status = 200, body = FocusSelection,
-        headers(("X-Finance-Subscription-State" = String, description = "Finance collection state: enabled or disabled"))),
+        headers(("X-Finance-Subscription-State" = String, description = "Managed deployments return local-only. Standalone Finance collection returns enabled or disabled."))),
         (status = 400, body = ErrorBody),
         (status = 401, body = ErrorBody), (status = 403, body = ErrorBody),
         (status = 413, body = ErrorBody), (status = 429, body = ErrorBody),
@@ -315,9 +339,8 @@ async fn put_focus(
         DepthFocus::Set { instrument_id } => Some(instrument_id),
         DepthFocus::Clear => None,
     });
-    let watchlist = watchlists::demand_ids(&state.db).await?;
     let forwarded = preferences
-        .forward_demand(&state, &mut updates, watchlist)
+        .save_selection(&state, &mut updates)
         .await
         .inspect_err(|response| {
             if response.status() == StatusCode::BAD_REQUEST {

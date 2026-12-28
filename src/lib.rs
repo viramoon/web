@@ -351,7 +351,7 @@ async fn check_access(State(s): State<AppState>, req: Request, next: Next) -> Re
     let headers = req.headers();
     // Production has a positive public list. Even legacy backtests, market
     // status, HEAD and subscriptions must be checked before their handlers.
-    if s.config.ops.guest_board_dir.is_some()
+    if s.config.ops.managed()
         && req.uri().path().starts_with("/api/")
         && !matches!(
             path,
@@ -443,6 +443,9 @@ async fn request_controls(State(s): State<AppState>, mut req: Request, next: Nex
         .unwrap_or_else(Uuid::new_v4);
     let path = matched_path(&req).unwrap_or("<unmatched>");
     let write_timeout_hint = match (req.method(), path) {
+        (&Method::PUT, public_board::SETTINGS) => {
+            Some("Publication outcome unknown. Read the current publication before retrying")
+        }
         (&Method::POST, holder::ACTION) => {
             Some("Configuration outcome unknown. Read the current state before retrying")
         }
@@ -496,7 +499,7 @@ async fn request_controls(State(s): State<AppState>, mut req: Request, next: Nex
         || subaccounts::is_private(path)
         || notification_http::is_private(path)
         || matches!(path, public_board::BOARD | public_board::SETTINGS)
-        || (s.config.ops.guest_board_dir.is_some() && req.uri().path().starts_with("/api/"))
+        || (s.config.ops.managed() && req.uri().path().starts_with("/api/"))
         || is_market_rest(path)
         || is_stream(path)
         || research::is_private(path)

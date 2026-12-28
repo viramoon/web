@@ -4,7 +4,10 @@
 3-tier stop_new_orders fences, read-before-retry 504 handling, and append-only
 PostgreSQL audit trail through the production web executable."""
 
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
+from copy import deepcopy
+from decimal import Decimal, localcontext
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
@@ -99,6 +102,13 @@ class SubaccountFinanceStub(BaseHTTPRequestHandler):
         parsed = urlsplit(self.path)
         path = parsed.path
         query = parse_qs(parsed.query)
+        barrier = self.server.sync_reads
+        if barrier and path == "/api/v1/accounts/subaccounts/paper_main":
+            with self.server.lock:
+                self.server.get_calls.append(self.path)
+                detail = deepcopy(self.server.build_detail("paper_main"))
+            barrier.wait(timeout=3)
+            return self.respond(200, detail)
         with self.server.lock:
             self.server.get_calls.append(self.path)
             if path == "/healthz/ready":
@@ -193,6 +203,7 @@ class StatefulSubaccountEngine(ThreadingHTTPServer):
         self.post_calls = []
         self.leaked_headers = []
         self.corrupt_hypothetical_pnl = False
+        self.sync_reads = None
         self.next_post_timeout_mode = None
         self.global_fence = None
         self.in_flight = {
@@ -442,6 +453,15 @@ class StatefulSubaccountEngine(ThreadingHTTPServer):
                 return 404, {"error": {"code": "unknown_entity_account", "message": "not found"}}
             ent = self.entities[aid]
             allocs = body["allocations"]
+            if body["mode"] == "ratios":
+                with localcontext() as context:
+                    context.prec = 200
+                    quantum = Decimal(body.get("quantum", "0.01"))
+                    capital = Decimal(ent["verified_capital"])
+                    allocs = {
+                        key: format((capital * Decimal(ratio) // quantum) * quantum, "f")
+                        for key, ratio in allocs.items()
+                    }
             if any(k == "over_sub" for k in allocs):
                 return 409, {"error": {"code": "over_allocation", "message": "exceeds verified_capital"}}
             by_id = {s["sub_account_id"]: s for s in ent["sub_accounts"]}
@@ -831,6 +851,16 @@ def run_suite(root, mock, socket_dir):
         )
         assert st == 409 and err["error"]["code"] == "idempotency_key_conflict"
 
+        # Rejected reuse is auditable, but does not replace the successful receipt.
+        st, _, replay_body = call_http(
+            port,
+            "/api/v1/accounts/subaccounts/paper_main/allocations",
+            method="POST",
+            headers={**sess_write_headers, "Idempotency-Key": "idem-alloc-1"},
+            payload=alloc_payload,
+        )
+        assert st == 200 and replay_body == ent_after_alloc and len(mock.post_calls) == posts_count
+
         # Over-allocation rejection (409 over_allocation)
         st, _, err = call_http(
             port,
@@ -945,6 +975,22 @@ def run_suite(root, mock, socket_dir):
         alpha = next(s for s in armed_paper["sub_accounts"] if s["sub_account_id"] == "alpha_sub")
         assert alpha["execution_enabled"] is True and alpha["execution_mode"] == "execution_enabled"
 
+        # An already armed account cannot bypass the confirmation check.
+        posts_before_mismatch = len(mock.post_calls)
+        st, _, err = call_http(
+            port,
+            "/api/v1/execution/subaccounts/paper_main/mode",
+            method="POST",
+            headers={**sess_write_headers, "Idempotency-Key": "idem-mode-already-armed"},
+            payload={
+                "sub_account_id": "alpha_sub",
+                "mode": "execution_enabled",
+                "confirmation": {**paper_conf, "capital": "99999.00"},
+            },
+        )
+        assert st == 409 and err["error"]["code"] == "confirmation_mismatch"
+        assert len(mock.post_calls) == posts_before_mismatch
+
         # Live account requires pre-authorized temporary live_grant_ref + matching expires_ns
         live_conf_base = {
             "environment": "live",
@@ -965,7 +1011,7 @@ def run_suite(root, mock, socket_dir):
         )
         assert st == 403 and err["error"]["code"] == "live_grant_reference_required"
 
-        issued_ns = 1766700000000000000
+        issued_ns = time.time_ns()
         ttl_ns = 3600 * 1_000_000_000
         st, _, armed_live = call_http(
             port,
@@ -1120,6 +1166,19 @@ def run_suite(root, mock, socket_dir):
         )
         assert st == 504 and err["error"]["code"] == "finance_timeout"
         time.sleep(0.5)
+        # A malformed read-back must leave the timeout recoverable without writing.
+        posts_before_retry = len(mock.post_calls)
+        mock.corrupt_hypothetical_pnl = True
+        st, _, err = call_http(
+            port,
+            "/api/v1/accounts/subaccounts/paper_main/allocations",
+            method="POST",
+            headers={**sess_write_headers, "Idempotency-Key": "idem-slow-dropped"},
+            payload=drop_payload,
+        )
+        assert st == 502 and err["error"]["code"] == "finance_invalid_response"
+        assert len(mock.post_calls) == posts_before_retry
+        mock.corrupt_hypothetical_pnl = False
         st, _, recovered = call_http(
             port,
             "/api/v1/accounts/subaccounts/paper_main/allocations",
@@ -1128,6 +1187,84 @@ def run_suite(root, mock, socket_dir):
             payload=drop_payload,
         )
         assert st == 200 and any(s["sub_account_id"] == "delta_sub" for s in recovered["sub_accounts"])
+
+        # Ratio verification must use exact floor-to-quantum, including a
+        # result that differs from rounding to the nearest quantum.
+        mock.next_post_timeout_mode = "commit_then_timeout"
+        ratio_payload = {
+            "mode": "ratios", "merge": True, "quantum": "0.03",
+            "allocations": {"delta_sub": "0.05000000000000000000000000000001"},
+        }
+        posts_before_ratio = len(mock.post_calls)
+        for expected_status in (504, 200):
+            st, _, recovered = call_http(
+                port,
+                "/api/v1/accounts/subaccounts/paper_main/allocations",
+                method="POST",
+                headers={**sess_write_headers, "Idempotency-Key": "idem-ratio-committed"},
+                payload=ratio_payload,
+            )
+            assert st == expected_status, (st, recovered)
+            if st == 504:
+                time.sleep(0.5)
+        delta = next(s for s in recovered["sub_accounts"] if s["sub_account_id"] == "delta_sub")
+        assert delta["allocated_capital"] == "4999.98"
+        assert len(mock.post_calls) == posts_before_ratio + 1
+
+        # Concurrent retries both observe a dropped write. Only one may
+        # consume the timeout and issue a new upstream request.
+        def retry_allocation():
+            return call_http(
+                port,
+                "/api/v1/accounts/subaccounts/paper_main/allocations",
+                method="POST",
+                headers={**sess_write_headers, "Idempotency-Key": "idem-double-retry"},
+                payload={"mode": "fixed", "merge": True, "allocations": {"delta_sub": "4500.01"}},
+            )
+
+        mock.next_post_timeout_mode = "drop_before_commit"
+        assert retry_allocation()[0] == 504
+        posts_before_concurrent = len(mock.post_calls)
+        mock.sync_reads = threading.Barrier(2)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            futures = [pool.submit(retry_allocation) for _ in range(2)]
+            results = [future.result() for future in futures]
+        mock.sync_reads = None
+        assert sorted(status for status, _, _ in results) == [200, 409], results
+        assert next(body for status, _, body in results if status == 409)["error"]["code"] == "write_in_progress_read_first"
+        assert len(mock.post_calls) == posts_before_concurrent + 1
+        assert retry_allocation()[0] == 200
+        assert len(mock.post_calls) == posts_before_concurrent + 1
+
+        # Observing the requested switch or fence cannot reconstruct its
+        # original day-start equity and open-order receipt. Never synthesize it.
+        for action_path, payload, code in [
+            (
+                "/api/v1/execution/stop-new-orders",
+                {"scope": "global", "action": "clear", "operator": "ops_admin", "reason": "confirmed"},
+                "fence_state_observed_read_first",
+            ),
+            (
+                "/api/v1/execution/subaccounts/paper_main/strategy-switch",
+                {
+                    "action": "begin", "operator": "ops_admin", "sub_account_id": "alpha_sub",
+                    "new_strategy": {
+                        "strategy_id": "alpha_trend", "strategy_version": "3.0.0", "strategy_digest": "c" * 64,
+                    },
+                },
+                "switch_state_changed_read_first",
+            ),
+        ]:
+            mock.next_post_timeout_mode = "commit_then_timeout"
+            posts_before_action = len(mock.post_calls)
+            for expected in [504, 409]:
+                st, _, err = call_http(
+                    port, action_path, method="POST",
+                    headers={**sess_write_headers, "Idempotency-Key": "idem-" + code}, payload=payload,
+                )
+                assert st == expected, (st, err)
+            assert err["error"]["code"] == code
+            assert len(mock.post_calls) == posts_before_action + 1
 
         # 11. Verify zero credential forwarding & PostgreSQL append-only audit trail
         assert not mock.leaked_headers, f"Web leaked auth headers to Finance: {mock.leaked_headers}"

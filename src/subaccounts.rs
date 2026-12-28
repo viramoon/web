@@ -317,6 +317,7 @@ fn validate_reconciliation(rec: &models::EntityReconciliationView) -> bool {
 }
 
 fn validate_entity_view(entity: &models::EntityAccountView) -> bool {
+    let mut seen = std::collections::BTreeSet::new();
     alias(&entity.account_id)
         && matches!(entity.environment.as_str(), "simulate" | "paper" | "live")
         && valid_currency(&entity.currency)
@@ -348,7 +349,10 @@ fn validate_entity_view(entity: &models::EntityAccountView) -> bool {
         && validate_risk_utilization(&entity.risk_utilization)
         && validate_reconciliation(&entity.reconciliation)
         && entity.active_fences.iter().all(validate_stop_fence)
-        && entity.sub_accounts.iter().all(validate_virtual_subaccount)
+        && entity
+            .sub_accounts
+            .iter()
+            .all(|sub| seen.insert(&sub.sub_account_id) && validate_virtual_subaccount(sub))
 }
 
 fn validate_open_reservation(r: &models::OpenReservationView) -> bool {
@@ -468,7 +472,7 @@ fn validate_entity_detail(detail: &models::EntityAccountDetail, expected_account
         && detail
             .active_reservations
             .iter()
-            .all(validate_open_reservation)
+            .all(|r| r.account_id == expected_account_id && validate_open_reservation(r))
         && detail.recent_fills.iter().all(validate_apportioned_fill)
         && detail.risk_block_history.iter().all(|h| {
             valid_ref_token(&h.source)
@@ -612,6 +616,33 @@ pub(crate) struct GatewayRiskProfileSpec {
 }
 
 impl GatewayRiskProfileSpec {
+    fn matches(&self, current: &models::BoundRiskProfileView) -> bool {
+        fn optional_equal(a: &Option<PortfolioDecimal>, b: &Option<Option<String>>) -> bool {
+            match (a, opt_double_str(b)) {
+                (Some(a), Some(b)) => same_decimal(&a.0, b),
+                (None, None) => true,
+                _ => false,
+            }
+        }
+        self.risk_profile_id == current.risk_profile_id
+            && self.version == current.version
+            && self.digest.as_deref().is_none_or(|d| d == current.digest)
+            && self.emergency_disabled == current.emergency_disabled
+            && self.max_daily_orders == current.max_daily_orders
+            && self.max_quote_age_ns == current.max_quote_age_ns
+            && self.max_signal_age_ns == current.max_signal_age_ns
+            && same_decimal(&self.max_order_notional.0, &current.max_order_notional)
+            && same_decimal(&self.max_gross_exposure.0, &current.max_gross_exposure)
+            && same_decimal(
+                &self.max_daily_buy_notional.0,
+                &current.max_daily_buy_notional,
+            )
+            && same_decimal(&self.max_daily_loss.0, &current.max_daily_loss)
+            && same_decimal(&self.max_drawdown_bps.0, &current.max_drawdown_bps)
+            && optional_equal(&self.max_symbol_notional, &current.max_symbol_notional)
+            && optional_equal(&self.max_symbol_weight, &current.max_symbol_weight)
+    }
+
     fn to_finance_model(&self) -> models::RiskProfileSpec {
         models::RiskProfileSpec {
             risk_profile_id: self.risk_profile_id.clone(),
@@ -929,7 +960,12 @@ struct AuditContext {
 enum IntentDecision {
     ProceedFresh,
     Replayed(Value),
-    NeedsReadBeforeRetry,
+    NeedsReadBeforeRetry(Retry),
+}
+
+struct Retry {
+    audit_id: i64,
+    binding: Option<String>,
 }
 
 fn db_unavailable_response(err: sqlx::Error) -> Response {
@@ -952,6 +988,25 @@ async fn append_audit_row(
     response_snapshot: Option<&Value>,
 ) -> Result<(), sqlx::Error> {
     let mut conn = state.db.connection().await?;
+    insert_audit(
+        &mut conn,
+        ctx,
+        phase,
+        http_status,
+        outcome_code,
+        response_snapshot,
+    )
+    .await
+}
+
+async fn insert_audit(
+    conn: &mut sqlx::PgConnection,
+    ctx: &AuditContext,
+    phase: &str,
+    http_status: Option<i32>,
+    outcome_code: &str,
+    response_snapshot: Option<&Value>,
+) -> Result<(), sqlx::Error> {
     sqlx::query(
         "INSERT INTO app.subaccount_execution_audit (
             idempotency_key, request_id, operator, auth_via,
@@ -981,9 +1036,80 @@ async fn append_audit_row(
     .bind(http_status)
     .bind(outcome_code)
     .bind(response_snapshot)
-    .execute(&mut *conn)
+    .execute(conn)
     .await?;
     Ok(())
+}
+
+async fn lock_key(conn: &mut sqlx::PgConnection, key: &str) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "SELECT pg_advisory_xact_lock(hashtext('subaccount_execution_audit'), hashtext($1))",
+    )
+    .bind(key)
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+impl Retry {
+    // The network read happens outside the transaction. Only one caller may
+    // consume the observed timeout, even when several reads finish together.
+    async fn record(
+        &self,
+        state: &AppState,
+        ctx: &AuditContext,
+        snapshot: Option<&Value>,
+    ) -> Result<(), Response> {
+        let mut connection = state
+            .db
+            .transaction_connection()
+            .await
+            .map_err(db_unavailable_response)?;
+        let mut tx = connection.begin().await.map_err(db_unavailable_response)?;
+        lock_key(&mut tx, &ctx.idempotency_key)
+            .await
+            .map_err(db_unavailable_response)?;
+        let current: Option<i64> = sqlx::query_scalar(
+            "SELECT audit_id FROM app.subaccount_execution_audit
+             WHERE idempotency_key = $1 AND request_sha256 = $2 ORDER BY audit_id DESC LIMIT 1",
+        )
+        .bind(&ctx.idempotency_key)
+        .bind(&ctx.request_sha256)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(db_unavailable_response)?;
+        if current != Some(self.audit_id) {
+            return Err(api_error(
+                StatusCode::CONFLICT,
+                "write_in_progress_read_first",
+                &read_before_retry_hint_for(&ctx.target_account_id),
+            ));
+        }
+        let (phase, status, code) = if snapshot.is_some() {
+            ("reconciled", Some(200), "reconciled_after_timeout")
+        } else {
+            ("intent", None, "retry_after_read_verification")
+        };
+        insert_audit(&mut tx, ctx, phase, status, code, snapshot)
+            .await
+            .map_err(db_unavailable_response)?;
+        tx.commit().await.map_err(db_unavailable_response)
+    }
+
+    async fn reconciled<T: Serialize>(
+        &self,
+        state: &AppState,
+        ctx: &AuditContext,
+        result: T,
+    ) -> Response {
+        let Ok(snapshot) = serde_json::to_value(&result) else {
+            return Fault::invalid_response().into_response();
+        };
+        match self.record(state, ctx, Some(&snapshot)).await {
+            Ok(()) => Json(result).into_response(),
+            Err(response) => response,
+        }
+    }
 }
 
 async fn begin_audit_intent(
@@ -993,63 +1119,51 @@ async fn begin_audit_intent(
     let mut tx_conn = state.db.transaction_connection().await.map_err(Err)?;
     let mut tx = tx_conn.begin().await.map_err(Err)?;
 
-    sqlx::query(
-        "SELECT pg_advisory_xact_lock(hashtext('subaccount_execution_audit'), hashtext($1))",
-    )
-    .bind(&ctx.idempotency_key)
-    .execute(&mut *tx)
-    .await
-    .map_err(Err)?;
+    lock_key(&mut tx, &ctx.idempotency_key).await.map_err(Err)?;
 
-    type PriorRow = (
-        String,
-        String,
-        String,
-        String,
-        String,
-        Option<i32>,
-        String,
-        Option<Value>,
-    );
-    let rows: Vec<PriorRow> = sqlx::query_as(
+    #[derive(sqlx::FromRow)]
+    struct PriorRow {
+        action_kind: String,
+        target_account_id: String,
+        target_sub_account_id: String,
+        request_sha256: String,
+        phase: String,
+        http_status: Option<i32>,
+        outcome_code: String,
+        response_snapshot: Option<Value>,
+        audit_id: i64,
+        binding_version: Option<String>,
+    }
+    // Keep conflicting requests in the audit trail, but only the original
+    // payload's state can determine whether to replay, block, or reconcile.
+    let latest: Option<PriorRow> = sqlx::query_as(
         "SELECT action_kind, target_account_id, target_sub_account_id, request_sha256,
-                phase, http_status, outcome_code, response_snapshot
+                phase, http_status, outcome_code, response_snapshot, audit_id, binding_version
            FROM app.subaccount_execution_audit
           WHERE idempotency_key = $1
-          ORDER BY audit_id ASC",
+            AND request_sha256 = (SELECT request_sha256 FROM app.subaccount_execution_audit
+                                  WHERE idempotency_key = $1 ORDER BY audit_id LIMIT 1)
+          ORDER BY audit_id DESC LIMIT 1",
     )
     .bind(&ctx.idempotency_key)
-    .fetch_all(&mut *tx)
+    .fetch_optional(&mut *tx)
     .await
     .map_err(Err)?;
 
-    if let Some(first) = rows.first() {
-        if first.0 != ctx.action_kind
-            || first.1 != ctx.target_account_id
-            || first.2 != ctx.target_sub_account_id
-            || first.3 != ctx.request_sha256
+    if let Some(latest) = latest {
+        if latest.action_kind != ctx.action_kind
+            || latest.target_account_id != ctx.target_account_id
+            || latest.target_sub_account_id != ctx.target_sub_account_id
+            || latest.request_sha256 != ctx.request_sha256
         {
-            sqlx::query(
-                "INSERT INTO app.subaccount_execution_audit (
-                    idempotency_key, request_id, operator, auth_via,
-                    target_account_id, target_sub_account_id, action_kind, phase,
-                    request_sha256, binding_version, risk_profile_version, fence_version,
-                    confirmation_metadata, http_status, outcome_code, response_snapshot
-                 ) VALUES ($1,$2,$3,$4,$5,$6,$7,'rejected',$8,$9,$10,$11,$12,409,'idempotency_key_conflict',NULL)",
+            insert_audit(
+                &mut tx,
+                ctx,
+                "rejected",
+                Some(409),
+                "idempotency_key_conflict",
+                None,
             )
-            .bind(&ctx.idempotency_key)
-            .bind(ctx.request_id)
-            .bind(&ctx.operator)
-            .bind(ctx.auth_via)
-            .bind(&ctx.target_account_id)
-            .bind(&ctx.target_sub_account_id)
-            .bind(ctx.action_kind)
-            .bind(&ctx.request_sha256)
-            .bind(&ctx.binding_version)
-            .bind(&ctx.risk_profile_version)
-            .bind(&ctx.fence_version)
-            .bind(&ctx.confirmation_metadata)
-            .execute(&mut *tx)
             .await
             .map_err(Err)?;
             tx.commit().await.map_err(Err)?;
@@ -1060,37 +1174,23 @@ async fn begin_audit_intent(
             )));
         }
 
-        let latest = rows.last().expect("non-empty rows");
-        match latest.4.as_str() {
+        match latest.phase.as_str() {
             "succeeded" | "reconciled" | "replayed" => {
-                if let Some(snapshot) = rows.iter().rev().find_map(|r| r.7.as_ref().cloned()) {
-                    sqlx::query(
-                        "INSERT INTO app.subaccount_execution_audit (
-                            idempotency_key, request_id, operator, auth_via,
-                            target_account_id, target_sub_account_id, action_kind, phase,
-                            request_sha256, binding_version, risk_profile_version, fence_version,
-                            confirmation_metadata, http_status, outcome_code, response_snapshot
-                         ) VALUES ($1,$2,$3,$4,$5,$6,$7,'replayed',$8,$9,$10,$11,$12,200,'idempotent_replay',$13)",
-                    )
-                    .bind(&ctx.idempotency_key)
-                    .bind(ctx.request_id)
-                    .bind(&ctx.operator)
-                    .bind(ctx.auth_via)
-                    .bind(&ctx.target_account_id)
-                    .bind(&ctx.target_sub_account_id)
-                    .bind(ctx.action_kind)
-                    .bind(&ctx.request_sha256)
-                    .bind(&ctx.binding_version)
-                    .bind(&ctx.risk_profile_version)
-                    .bind(&ctx.fence_version)
-                    .bind(&ctx.confirmation_metadata)
-                    .bind(&snapshot)
-                    .execute(&mut *tx)
-                    .await
-                    .map_err(Err)?;
-                    tx.commit().await.map_err(Err)?;
-                    return Ok(IntentDecision::Replayed(snapshot));
-                }
+                let Some(snapshot) = latest.response_snapshot else {
+                    return Err(Ok(Fault::invalid_response().into_response()));
+                };
+                insert_audit(
+                    &mut tx,
+                    ctx,
+                    "replayed",
+                    Some(200),
+                    "idempotent_replay",
+                    Some(&snapshot),
+                )
+                .await
+                .map_err(Err)?;
+                tx.commit().await.map_err(Err)?;
+                return Ok(IntentDecision::Replayed(snapshot));
             }
             "intent" => {
                 tx.commit().await.map_err(Err)?;
@@ -1101,18 +1201,19 @@ async fn begin_audit_intent(
                     &hint,
                 )));
             }
-            "timeout_unknown" => {
+            "timeout_unknown" | "rejected"
+                if latest.phase == "timeout_unknown" || latest.http_status == Some(503) =>
+            {
                 tx.commit().await.map_err(Err)?;
-                return Ok(IntentDecision::NeedsReadBeforeRetry);
-            }
-            "rejected" if latest.5 == Some(503) => {
-                tx.commit().await.map_err(Err)?;
-                return Ok(IntentDecision::NeedsReadBeforeRetry);
+                return Ok(IntentDecision::NeedsReadBeforeRetry(Retry {
+                    audit_id: latest.audit_id,
+                    binding: latest.binding_version,
+                }));
             }
             "rejected" => {
-                let code = latest.6.clone();
+                let code = latest.outcome_code;
                 let status = latest
-                    .5
+                    .http_status
                     .and_then(|s| StatusCode::from_u16(s as u16).ok())
                     .unwrap_or(StatusCode::CONFLICT);
                 tx.commit().await.map_err(Err)?;
@@ -1122,33 +1223,13 @@ async fn begin_audit_intent(
                     "Previous attempt with this Idempotency-Key was rejected; use a new Idempotency-Key after correcting the request",
                 )));
             }
-            _ => {}
+            _ => return Err(Ok(Fault::invalid_response().into_response())),
         }
     }
 
-    sqlx::query(
-        "INSERT INTO app.subaccount_execution_audit (
-            idempotency_key, request_id, operator, auth_via,
-            target_account_id, target_sub_account_id, action_kind, phase,
-            request_sha256, binding_version, risk_profile_version, fence_version,
-            confirmation_metadata, http_status, outcome_code, response_snapshot
-         ) VALUES ($1,$2,$3,$4,$5,$6,$7,'intent',$8,$9,$10,$11,$12,NULL,'pending',NULL)",
-    )
-    .bind(&ctx.idempotency_key)
-    .bind(ctx.request_id)
-    .bind(&ctx.operator)
-    .bind(ctx.auth_via)
-    .bind(&ctx.target_account_id)
-    .bind(&ctx.target_sub_account_id)
-    .bind(ctx.action_kind)
-    .bind(&ctx.request_sha256)
-    .bind(&ctx.binding_version)
-    .bind(&ctx.risk_profile_version)
-    .bind(&ctx.fence_version)
-    .bind(&ctx.confirmation_metadata)
-    .execute(&mut *tx)
-    .await
-    .map_err(Err)?;
+    insert_audit(&mut tx, ctx, "intent", None, "pending", None)
+        .await
+        .map_err(Err)?;
     tx.commit().await.map_err(Err)?;
     Ok(IntentDecision::ProceedFresh)
 }
@@ -1476,54 +1557,58 @@ pub(crate) async fn allocate(
 
     match begin_audit_intent(&state, &ctx).await {
         Ok(IntentDecision::Replayed(snapshot)) => return Json(snapshot).into_response(),
-        Ok(IntentDecision::NeedsReadBeforeRetry) => {
+        Ok(IntentDecision::NeedsReadBeforeRetry(retry)) => {
             // Read-before-retry: check actual upstream entity allocations before re-submitting!
-            if req.mode == "fixed"
-                && let Ok(detail) = fetch_validated_detail(&state, &account_id).await
-            {
-                let by_sub: BTreeMap<&str, &str> = detail
-                    .entity
-                    .sub_accounts
-                    .iter()
-                    .map(|s| (s.sub_account_id.as_str(), s.allocated_capital.as_str()))
-                    .collect();
-                let requested_match = req.allocations.iter().all(|(sid, amt)| {
+            let detail = match fetch_validated_detail(&state, &account_id).await {
+                Ok(detail) => detail,
+                Err(fault) => return fault.into_response(),
+            };
+            let by_sub: BTreeMap<&str, &str> = detail
+                .entity
+                .sub_accounts
+                .iter()
+                .map(|s| (s.sub_account_id.as_str(), s.allocated_capital.as_str()))
+                .collect();
+            let requested_match = if req.mode == "fixed" {
+                req.allocations.iter().all(|(sid, amt)| {
                     by_sub
                         .get(sid.as_str())
                         .is_some_and(|cur| same_decimal(cur, &amt.0))
-                });
-                let omitted_match = req.merge
-                    || detail.entity.sub_accounts.iter().all(|s| {
-                        req.allocations.contains_key(&s.sub_account_id)
-                            || same_decimal(&s.allocated_capital, "0")
-                    });
-                if requested_match && omitted_match {
-                    let entity = *detail.entity;
-                    if let Ok(snap) = serde_json::to_value(&entity) {
-                        let _ = append_audit_row(
-                            &state,
-                            &ctx,
-                            "reconciled",
-                            Some(200),
-                            "reconciled_after_timeout",
-                            Some(&snap),
-                        )
-                        .await;
-                    }
-                    return Json(entity).into_response();
+                })
+            } else {
+                // Match Finance's ratio_alloc_floor without narrowing MoneyText.
+                // div(numeric, numeric) truncates the positive quotient exactly.
+                let mut conn = match state.db.connection().await {
+                    Ok(conn) => conn,
+                    Err(err) => return db_unavailable_response(err),
+                };
+                let quantum = req.quantum.as_ref().map_or("0.01", |q| q.0.as_str());
+                match sqlx::query_scalar::<_, bool>(
+                    "SELECT sum(ratio::numeric) <= 1 AND bool_and(coalesce(
+                        ($1::jsonb ->> sid)::numeric =
+                        div($2::text::numeric * ratio::numeric, $3::text::numeric) * $3::text::numeric, false))
+                     FROM jsonb_each_text($4::jsonb) AS requested(sid, ratio)",
+                )
+                .bind(sqlx::types::Json(&by_sub))
+                .bind(&detail.entity.verified_capital)
+                .bind(quantum)
+                .bind(sqlx::types::Json(&req.allocations))
+                .fetch_one(&mut *conn)
+                .await {
+                    Ok(matched) => matched,
+                    Err(err) => return db_unavailable_response(err),
                 }
+            };
+            let omitted_match = req.merge
+                || detail.entity.sub_accounts.iter().all(|s| {
+                    req.allocations.contains_key(&s.sub_account_id)
+                        || same_decimal(&s.allocated_capital, "0")
+                });
+            if requested_match && omitted_match {
+                return retry.reconciled(&state, &ctx, *detail.entity).await;
             }
-            if let Err(err) = append_audit_row(
-                &state,
-                &ctx,
-                "intent",
-                None,
-                "retry_after_read_verification",
-                None,
-            )
-            .await
-            {
-                return db_unavailable_response(err);
+            if let Err(resp) = retry.record(&state, &ctx, None).await {
+                return resp;
             }
         }
         Ok(IntentDecision::ProceedFresh) => {}
@@ -1741,10 +1826,12 @@ pub(crate) async fn bind(
 
     match begin_audit_intent(&state, &ctx).await {
         Ok(IntentDecision::Replayed(snapshot)) => return Json(snapshot).into_response(),
-        Ok(IntentDecision::NeedsReadBeforeRetry) => {
-            if !req.dry_run
-                && let Ok(detail) = fetch_validated_detail(&state, &account_id).await
-            {
+        Ok(IntentDecision::NeedsReadBeforeRetry(retry)) => {
+            let detail = match fetch_validated_detail(&state, &account_id).await {
+                Ok(detail) => detail,
+                Err(fault) => return fault.into_response(),
+            };
+            if !req.dry_run {
                 let reconciled = if req.target == "entity" {
                     let rp_spec = req.risk_profile.as_ref().unwrap();
                     detail
@@ -1752,11 +1839,7 @@ pub(crate) async fn bind(
                         .risk_profile
                         .as_ref()
                         .and_then(|p| p.as_deref())
-                        .filter(|cur| {
-                            cur.risk_profile_id == rp_spec.risk_profile_id
-                                && cur.version == rp_spec.version
-                                && rp_spec.digest.as_deref().is_none_or(|d| d == cur.digest)
-                        })
+                        .filter(|cur| rp_spec.matches(cur))
                         .map(|cur| models::SubAccountBindingResponse {
                             valid: true,
                             applied: true,
@@ -1779,17 +1862,13 @@ pub(crate) async fn bind(
                                 sub.risk_profile
                                     .as_ref()
                                     .and_then(|p| p.as_deref())
-                                    .is_some_and(|cur| {
-                                        cur.risk_profile_id == rp_spec.risk_profile_id
-                                            && cur.version == rp_spec.version
-                                            && rp_spec
-                                                .digest
-                                                .as_deref()
-                                                .is_none_or(|d| d == cur.digest)
-                                    })
+                                    .is_some_and(|cur| rp_spec.matches(cur))
                             });
-                            let strat_ok = proposed_binding_ver.as_deref().is_none_or(|sref| {
-                                opt_double_str(&sub.strategy_version_ref) == Some(sref)
+                            let strat_ok = req.strategy.as_ref().is_none_or(|strategy| {
+                                opt_double_str(&sub.strategy_version_ref)
+                                    == proposed_binding_ver.as_deref()
+                                    && opt_double_str(&sub.strategy_digest)
+                                        == Some(strategy.strategy_digest.as_str())
                             });
                             if prof_ok && strat_ok {
                                 Some(models::SubAccountBindingResponse {
@@ -1817,31 +1896,11 @@ pub(crate) async fn bind(
                         })
                 };
                 if let Some(resp_body) = reconciled {
-                    if let Ok(snap) = serde_json::to_value(&resp_body) {
-                        let _ = append_audit_row(
-                            &state,
-                            &ctx,
-                            "reconciled",
-                            Some(200),
-                            "reconciled_after_timeout",
-                            Some(&snap),
-                        )
-                        .await;
-                    }
-                    return Json(resp_body).into_response();
+                    return retry.reconciled(&state, &ctx, resp_body).await;
                 }
             }
-            if let Err(err) = append_audit_row(
-                &state,
-                &ctx,
-                "intent",
-                None,
-                "retry_after_read_verification",
-                None,
-            )
-            .await
-            {
-                return db_unavailable_response(err);
+            if let Err(resp) = retry.record(&state, &ctx, None).await {
+                return resp;
             }
         }
         Ok(IntentDecision::ProceedFresh) => {}
@@ -2094,6 +2153,7 @@ fn verify_execution_confirmation(
                 "Live execution confirmation requires explicit temporary grant expires_ns",
             ));
         };
+        let now = Utc::now().timestamp_nanos_opt().unwrap_or(i64::MAX);
         let expected_exp = if let Some(grant) = &req.live_grant {
             if !(1..=MAX_LIVE_TTL_NS).contains(&grant.ttl_ns) || !valid_ref_token(&grant.operator) {
                 return Err((
@@ -2102,13 +2162,20 @@ fn verify_execution_confirmation(
                     "Live grant ttl_ns must be within 1..=8h with a valid operator identifier",
                 ));
             }
+            if grant.issued_ns > now {
+                return Err((
+                    StatusCode::FORBIDDEN,
+                    "live_authorization_stale_issuance",
+                    "Live authorization was issued in the future",
+                ));
+            }
             grant.issued_ns.checked_add(grant.ttl_ns)
         } else if entity.live_authorized {
             entity.live_grant_expires_ns.flatten()
         } else {
             None
         };
-        let Some(actual_exp) = expected_exp else {
+        let Some(actual_exp) = expected_exp.filter(|expiry| *expiry > now) else {
             return Err((
                 StatusCode::FORBIDDEN,
                 "live_authorization_missing",
@@ -2247,7 +2314,7 @@ pub(crate) async fn set_execution_mode(
         );
     }
 
-    let managed = state.config.ops.production_dir.is_some();
+    let managed = state.config.ops.managed();
     if managed && req.live_grant.is_some() {
         return api_error(
             StatusCode::FORBIDDEN,
@@ -2311,29 +2378,18 @@ pub(crate) async fn set_execution_mode(
         confirmation_metadata: initial_meta,
     };
 
-    // When arming `execution_enabled`, precheck confirmation against live Finance state first
-    // (unless this exact Idempotency-Key was already applied and is replaying).
+    // Check every enable request against the current Finance state, including
+    // already enabled accounts. A stale confirmation cannot authorize a write.
     if let Some(conf) = &req.confirmation
         && req.mode == "execution_enabled"
     {
         match fetch_validated_detail(&state, &account_id).await {
             Ok(detail) => {
-                // If already armed with matching mode (e.g. retry after timeout), we'll let
-                // begin_audit_intent handle idempotent replay or NeedsReadBeforeRetry cleanly;
-                // otherwise enforce strict precheck confirmation match!
-                let already_armed =
-                    if let Some(sid) = req.sub_account_id.as_deref() {
-                        detail.entity.sub_accounts.iter().any(|s| {
-                            s.sub_account_id == sid && s.execution_mode == "execution_enabled"
-                        })
-                    } else {
-                        detail.entity.execution_mode == "execution_enabled"
-                    };
                 match verify_execution_confirmation(&account_id, &req, conf, &detail.entity) {
                     Ok(verified_meta) => {
                         ctx.confirmation_metadata = verified_meta;
                     }
-                    Err((status, code, msg)) if managed || !already_armed => {
+                    Err((status, code, msg)) => {
                         let _ = append_audit_row(
                             &state,
                             &ctx,
@@ -2345,7 +2401,6 @@ pub(crate) async fn set_execution_mode(
                         .await;
                         return api_error(status, code, msg);
                     }
-                    Err(_) => {}
                 }
             }
             Err(fault) => return fault.into_response(),
@@ -2354,8 +2409,12 @@ pub(crate) async fn set_execution_mode(
 
     match begin_audit_intent(&state, &ctx).await {
         Ok(IntentDecision::Replayed(snapshot)) => return Json(snapshot).into_response(),
-        Ok(IntentDecision::NeedsReadBeforeRetry) => {
-            if let Ok(detail) = fetch_validated_detail(&state, &account_id).await {
+        Ok(IntentDecision::NeedsReadBeforeRetry(retry)) => {
+            let detail = match fetch_validated_detail(&state, &account_id).await {
+                Ok(detail) => detail,
+                Err(fault) => return fault.into_response(),
+            };
+            {
                 let mode_matches = if let Some(sid) = req.sub_account_id.as_deref() {
                     detail
                         .entity
@@ -2371,31 +2430,11 @@ pub(crate) async fn set_execution_mode(
                     || detail.entity.live_authorized;
                 if mode_matches && live_ok {
                     let entity = *detail.entity;
-                    if let Ok(snap) = serde_json::to_value(&entity) {
-                        let _ = append_audit_row(
-                            &state,
-                            &ctx,
-                            "reconciled",
-                            Some(200),
-                            "reconciled_after_timeout",
-                            Some(&snap),
-                        )
-                        .await;
-                    }
-                    return Json(entity).into_response();
+                    return retry.reconciled(&state, &ctx, entity).await;
                 }
             }
-            if let Err(err) = append_audit_row(
-                &state,
-                &ctx,
-                "intent",
-                None,
-                "retry_after_read_verification",
-                None,
-            )
-            .await
-            {
-                return db_unavailable_response(err);
+            if let Err(resp) = retry.record(&state, &ctx, None).await {
+                return resp;
             }
         }
         Ok(IntentDecision::ProceedFresh) => {}
@@ -2554,32 +2593,28 @@ pub(crate) async fn strategy_switch(
         );
     }
 
-    // For `complete`, capture the pending strategy ref before writing so timeout read-before-retry
-    // can deterministically recognize whether the switch already completed upstream.
-    let pre_pending_ref = if req.action == "complete" {
-        fetch_validated_detail(&state, &account_id)
-            .await
-            .ok()
-            .and_then(|d| {
-                d.entity
-                    .sub_accounts
-                    .into_iter()
-                    .find(|s| s.sub_account_id == req.sub_account_id)
-                    .and_then(|s| opt_double_str(&s.pending_strategy_ref).map(str::to_owned))
-            })
-    } else {
-        None
-    };
-
     let request_sha256 = match sha256_json("strategy_switch", &account_id, &req) {
         Ok(h) => h,
         Err(resp) => return resp.into_response(),
     };
-    let expected_ref = req
-        .new_strategy
-        .as_ref()
-        .map(GatewayStrategyBindingSpec::version_ref)
-        .or(pre_pending_ref.clone());
+    // Bind complete/abort to the actual pending strategy before writing. A
+    // timeout must never allow a replay against a different pending switch.
+    let expected_ref = if req.action == "begin" {
+        req.new_strategy
+            .as_ref()
+            .map(GatewayStrategyBindingSpec::version_ref)
+    } else {
+        let detail = match fetch_validated_detail(&state, &account_id).await {
+            Ok(detail) => detail,
+            Err(fault) => return fault.into_response(),
+        };
+        detail
+            .entity
+            .sub_accounts
+            .iter()
+            .find(|s| s.sub_account_id == req.sub_account_id)
+            .and_then(|s| opt_double_str(&s.pending_strategy_ref).map(str::to_owned))
+    };
     let ctx = AuditContext {
         idempotency_key,
         request_id: extract_request_id(&headers),
@@ -2600,94 +2635,38 @@ pub(crate) async fn strategy_switch(
 
     match begin_audit_intent(&state, &ctx).await {
         Ok(IntentDecision::Replayed(snapshot)) => return Json(snapshot).into_response(),
-        Ok(IntentDecision::NeedsReadBeforeRetry) => {
-            if let Ok(detail) = fetch_validated_detail(&state, &account_id).await
-                && let Some(sub) = detail
-                    .entity
-                    .sub_accounts
-                    .iter()
-                    .find(|s| s.sub_account_id == req.sub_account_id)
-            {
-                let already_applied = match req.action.as_str() {
-                    "begin" => {
-                        sub.switch_state != "steady"
-                            && opt_double_str(&sub.pending_strategy_ref) == expected_ref.as_deref()
-                    }
-                    "complete" => {
-                        sub.switch_state == "steady"
-                            && expected_ref.as_deref().is_some_and(|exp| {
-                                opt_double_str(&sub.strategy_version_ref) == Some(exp)
-                            })
-                    }
-                    "abort" => {
+        Ok(IntentDecision::NeedsReadBeforeRetry(retry)) => {
+            let detail = match fetch_validated_detail(&state, &account_id).await {
+                Ok(detail) => detail,
+                Err(fault) => return fault.into_response(),
+            };
+            let safe_to_submit = detail
+                .entity
+                .sub_accounts
+                .iter()
+                .find(|s| s.sub_account_id == req.sub_account_id)
+                .is_some_and(|sub| {
+                    if req.action == "begin" {
                         sub.switch_state == "steady"
                             && opt_double_str(&sub.pending_strategy_ref).is_none()
+                            && opt_double_str(&sub.strategy_version_ref) != retry.binding.as_deref()
+                    } else {
+                        retry.binding.is_some()
+                            && retry.binding == expected_ref
+                            && opt_double_str(&sub.pending_strategy_ref) == retry.binding.as_deref()
                     }
-                    _ => false,
-                };
-                if already_applied {
-                    let in_flight: Vec<models::OpenReservationView> = detail
-                        .active_reservations
-                        .iter()
-                        .filter(|r| r.sub_account_id == req.sub_account_id)
-                        .cloned()
-                        .collect();
-                    let residual: HashMap<String, String> = sub
-                        .positions
-                        .iter()
-                        .map(|p| (p.symbol.clone(), p.quantity.clone()))
-                        .collect();
-                    let reconstructed = models::StrategySwitchView {
-                        account_id: account_id.clone(),
-                        sub_account_id: req.sub_account_id.clone(),
-                        switch_state: sub.switch_state.clone(),
-                        execution_mode: sub.execution_mode.clone(),
-                        execution_enabled: sub.execution_enabled,
-                        binding_revision: sub.binding_revision,
-                        active_strategy_ref: sub.strategy_version_ref.clone(),
-                        pending_strategy_ref: sub.pending_strategy_ref.clone(),
-                        pending_strategy_digest: None,
-                        legacy_strategy_ref: sub.legacy_strategy_ref.clone(),
-                        legacy_positions: sub.legacy_positions.clone(),
-                        in_flight_orders: in_flight,
-                        residual_positions: residual,
-                        daily_orders_used: sub.risk_utilization.daily_orders_used,
-                        daily_buy_notional_used: sub
-                            .risk_utilization
-                            .daily_buy_notional_used
-                            .clone(),
-                        day_start_equity: sub.equity_peak.clone(),
-                        equity_peak: sub.equity_peak.clone(),
-                        handoff_options: vec![
-                            "retain_legacy".into(),
-                            "transfer_to_new_binding".into(),
-                        ],
-                    };
-                    if let Ok(snap) = serde_json::to_value(&reconstructed) {
-                        let _ = append_audit_row(
-                            &state,
-                            &ctx,
-                            "reconciled",
-                            Some(200),
-                            "reconciled_after_timeout",
-                            Some(&snap),
-                        )
-                        .await;
-                    }
-                    return Json(reconstructed).into_response();
-                }
+                });
+            if !safe_to_submit {
+                // Detail does not expose day_start_equity, pending digest or
+                // the original order snapshot. Never invent a switch receipt.
+                return api_error(
+                    StatusCode::CONFLICT,
+                    "switch_state_changed_read_first",
+                    "Switch state changed. Inspect the account detail before issuing another switch",
+                );
             }
-            if let Err(err) = append_audit_row(
-                &state,
-                &ctx,
-                "intent",
-                None,
-                "retry_after_read_verification",
-                None,
-            )
-            .await
-            {
-                return db_unavailable_response(err);
+            if let Err(resp) = retry.record(&state, &ctx, None).await {
+                return resp;
             }
         }
         Ok(IntentDecision::ProceedFresh) => {}
@@ -2862,27 +2841,44 @@ pub(crate) async fn stop_new_orders(
 
     match begin_audit_intent(&state, &ctx).await {
         Ok(IntentDecision::Replayed(snapshot)) => return Json(snapshot).into_response(),
-        Ok(IntentDecision::NeedsReadBeforeRetry) => {
-            // Inspect upstream fence state before retrying!
-            let _ = state
+        Ok(IntentDecision::NeedsReadBeforeRetry(retry)) => {
+            let overview = state
                 .finance
                 .call_subaccounts(|cfg| {
                     let filter = (!aid.is_empty()).then_some(aid.clone());
                     async move { sub_api::subaccount_overview(&cfg, filter.as_deref(), None).await }
                 })
                 .await;
-            if let Err(err) = append_audit_row(
-                &state,
-                &ctx,
-                "intent",
-                None,
-                "retry_after_read_verification",
-                None,
-            )
-            .await
-                && req.action != "trigger"
-            {
-                return db_unavailable_response(err);
+            match overview {
+                Ok(view)
+                    if validate_overview(&view, req.account_id.as_deref(), None)
+                        && (aid.is_empty() || view.entities.len() == 1) =>
+                {
+                    let active = view
+                        .global_fence
+                        .as_ref()
+                        .and_then(|f| f.as_deref())
+                        .into_iter()
+                        .chain(view.entities.iter().flat_map(|e| &e.active_fences))
+                        .any(|f| {
+                            f.active
+                                && f.scope == req.scope
+                                && f.account_id == aid
+                                && f.sub_account_id == sid
+                        });
+                    if active == (req.action == "trigger") {
+                        return api_error(
+                            StatusCode::CONFLICT,
+                            "fence_state_observed_read_first",
+                            "Requested fence state already observed. Inspect the overview and open orders before issuing another change",
+                        );
+                    }
+                }
+                Ok(_) => return Fault::invalid_response().into_response(),
+                Err(fault) => return fault.into_response(),
+            }
+            if let Err(resp) = retry.record(&state, &ctx, None).await {
+                return resp;
             }
         }
         Ok(IntentDecision::ProceedFresh) => {}
@@ -3223,7 +3219,7 @@ mod tests {
         assert_eq!(err.1, "live_grant_reference_required");
 
         // Providing pre-authorized temporary grant reference + matching expiry succeeds
-        let issued = 1_766_700_000_000_000_000_i64;
+        let issued = Utc::now().timestamp_nanos_opt().unwrap();
         let ttl = 3600 * 1_000_000_000_i64;
         let mut live_conf = base_conf;
         live_conf.live_grant_ref = Some("grant-live-slot-01".into());
@@ -3234,6 +3230,17 @@ mod tests {
             ttl_ns: ttl,
         });
         assert!(verify_execution_confirmation("live_main", &req, &live_conf, &entity).is_ok());
+
+        let mut expired = req.clone();
+        expired.live_grant.as_mut().unwrap().issued_ns -= 2 * ttl;
+        let mut expired_conf = live_conf.clone();
+        expired_conf.expires_ns = Some(issued - ttl);
+        assert_eq!(
+            verify_execution_confirmation("live_main", &expired, &expired_conf, &entity)
+                .unwrap_err()
+                .1,
+            "live_authorization_missing"
+        );
 
         // Mismatched capital fails with 409 confirmation_mismatch
         live_conf.capital = PortfolioDecimal("39999.99".into());

@@ -4,7 +4,7 @@ use crate::{AppState, accounts, market_calendar};
 use axum::{
     Json, Router,
     extract::{RawQuery, State},
-    http::StatusCode,
+    http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
     routing::get,
 };
@@ -14,9 +14,9 @@ use finance_client::{
     models::{AccountEvent, AccountSummary},
 };
 
-use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
     io::Write,
@@ -42,6 +42,11 @@ struct Publication {
 }
 
 impl Publication {
+    fn etag(&self) -> String {
+        let bytes = serde_json::to_vec(self).expect("publication has only string keys and values");
+        format!("\"{:x}\"", Sha256::digest(bytes))
+    }
+
     fn valid(&self) -> bool {
         self.accounts.len() <= 24
             && self.accounts.iter().all(|(key, strategies)| {
@@ -140,11 +145,16 @@ async fn settings(State(s): State<AppState>, RawQuery(query): RawQuery) -> Respo
         .await
         .map(|r| candidates(&r.accounts))
         .unwrap_or_default();
-    Json(json!({"current":current,"choices":choices})).into_response()
+    (
+        [(header::ETAG, current.etag())],
+        Json(json!({"current":current,"choices":choices})),
+    )
+        .into_response()
 }
 
 async fn update(
     State(s): State<AppState>,
+    headers: HeaderMap,
     RawQuery(query): RawQuery,
     body: Result<Json<Publication>, axum::extract::rejection::JsonRejection>,
 ) -> Response {
@@ -158,7 +168,15 @@ async fn update(
         return unavailable();
     };
     // Removing an existing publication must work even when Finance is down.
-    let previous = load(dir).unwrap_or_default();
+    let Some(previous) = load(dir) else {
+        return unavailable();
+    };
+    let mut tags = headers.get_all(header::IF_MATCH).iter();
+    if let Some(tag) = tags.next()
+        && (tags.next().is_some() || tag.as_bytes() != previous.etag().as_bytes())
+    {
+        return StatusCode::CONFLICT.into_response();
+    }
     let adds = request
         .accounts
         .iter()
@@ -176,10 +194,28 @@ async fn update(
             return StatusCode::CONFLICT.into_response();
         }
     }
-    if save(dir, &request).is_none() {
-        return unavailable();
+    match commit_publication(dir, &previous, &request) {
+        StatusCode::NO_CONTENT => {
+            (StatusCode::NO_CONTENT, [(header::ETAG, request.etag())]).into_response()
+        }
+        status => status.into_response(),
     }
-    StatusCode::NO_CONTENT.into_response()
+}
+
+// A slow validation must not undo a concurrent opt-out. No network I/O occurs
+// while comparing the current publication and replacing it atomically.
+fn commit_publication(dir: &Path, previous: &Publication, request: &Publication) -> StatusCode {
+    static WRITER: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let Ok(_writer) = WRITER.lock() else {
+        return StatusCode::SERVICE_UNAVAILABLE;
+    };
+    if load(dir).as_ref() != Some(previous) {
+        return StatusCode::CONFLICT;
+    }
+    if save(dir, request).is_none() {
+        return StatusCode::SERVICE_UNAVAILABLE;
+    }
+    StatusCode::NO_CONTENT
 }
 
 #[derive(Serialize)]
@@ -271,7 +307,10 @@ fn closed(group: &AccountEvent, as_of: i64, currency: &str) -> Option<Closed> {
         return None;
     }
     let percent = group.return_pct.clone().flatten()?;
-    Decimal::from_str_exact(&percent).ok()?;
+    // Match Finance MoneyText, including exact returns with 32 decimal places.
+    if !accounts::decimal(&percent) {
+        return None;
+    }
     Some(Closed {
         opened: DateTime::from_timestamp_millis(start)?.date_naive(),
         closed: DateTime::from_timestamp_millis(group.at_ms)?.date_naive(),
@@ -396,7 +435,14 @@ mod tests {
         policy.accounts.insert("approved".into(), BTreeSet::new());
         save(dir.path(), &policy).unwrap();
         assert_eq!(load(dir.path()).unwrap().accounts.len(), 1);
-        save(dir.path(), &Publication::default()).unwrap();
+        assert_eq!(
+            commit_publication(dir.path(), &policy, &Publication::default()),
+            StatusCode::NO_CONTENT
+        );
+        assert_eq!(
+            commit_publication(dir.path(), &policy, &policy),
+            StatusCode::CONFLICT
+        );
         assert!(load(dir.path()).unwrap().accounts.is_empty());
         policy.kol.push("https://private.invalid".into());
         assert!(save(dir.path(), &policy).is_none());
@@ -468,6 +514,12 @@ mod tests {
             serde_json::to_value(closed(&g, 172800000, "USD")).unwrap(),
             json!({"opened":"1970-01-02","closed":"1970-01-03","percent":"1.25"})
         );
+        let exact = "0.12345678901234567890123456789012";
+        g.return_pct = Some(Some(exact.into()));
+        assert_eq!(closed(&g, 172800000, "USD").unwrap().percent, exact);
+        g.return_pct = Some(Some("1_0".into()));
+        assert!(closed(&g, 172800000, "USD").is_none());
+        g.return_pct = Some(Some("1.25".into()));
         g.kind = "trade".into();
         assert!(closed(&g, 172800000, "USD").is_none());
     }
