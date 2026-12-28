@@ -91,6 +91,23 @@ pub(crate) async fn calendar(
     Ok(Json(build(from, until)))
 }
 
+/// Only general official calendar facts, independent of all personal watchlists.
+pub(crate) fn public_events(now: DateTime<Utc>) -> Vec<(DateTime<Utc>, String)> {
+    let from = now.date_naive();
+    build(from, from + Days::new(31))
+        .events
+        .into_iter()
+        .filter(|e| {
+            e.starts_at > now
+                && e.symbols.is_empty()
+                && !matches!(e.kind, Kind::Funding | Kind::External)
+                && !matches!(e.status, Status::Unverified)
+        })
+        .take(16)
+        .map(|e| (e.starts_at, e.title))
+        .collect()
+}
+
 fn query_day(value: &str) -> Result<NaiveDate, MarketReadError> {
     NaiveDate::parse_from_str(value, "%Y-%m-%d")
         .ok()

@@ -16,6 +16,8 @@ pub struct OpsConfig {
     pub(crate) research_library_file: Option<PathBuf>,
     #[serde(skip)]
     pub(crate) production_dir: Option<PathBuf>,
+    #[serde(skip)]
+    pub(crate) guest_board_dir: Option<PathBuf>,
 }
 
 impl OpsConfig {
@@ -43,6 +45,7 @@ impl OpsConfig {
             (&mut self.quality_status_file, "WEB_QUALITY_STATUS_FILE"),
             (&mut self.research_library_file, "WEB_RESEARCH_LIBRARY_FILE"),
             (&mut self.production_dir, "WEB_PRODUCTION_DIR"),
+            (&mut self.guest_board_dir, "WEB_GUEST_BOARD_DIR"),
         ] {
             if let Some(path) = get(key) {
                 *destination = Some(PathBuf::from(path));
@@ -74,6 +77,7 @@ impl OpsConfig {
             self.quality_status_file.as_deref(),
             self.research_library_file.as_deref(),
             self.production_dir.as_deref(),
+            self.guest_board_dir.as_deref(),
         ]
         .into_iter()
         .flatten()

@@ -472,6 +472,26 @@ impl WriteAccess {
         Ok(identity)
     }
 
+    pub(crate) fn holder_session(
+        &self,
+        headers: &HeaderMap,
+        write: bool,
+    ) -> Result<String, WriteDenied> {
+        let sessions = self.session_policy()?;
+        if sessions.origin.is_none() || headers.contains_key(header::AUTHORIZATION) {
+            return Err(WriteDenied::SessionDisabled);
+        }
+        let Identity::Session(csrf) = self.identity(headers)? else {
+            return Err(WriteDenied::SessionUnauthorized);
+        };
+        if write {
+            sessions.check_csrf(headers, &csrf)?
+        } else {
+            self.authorize_stream(headers, false)?;
+        }
+        Ok(format!("{:x}", Sha256::digest(csrf.as_bytes())))
+    }
+
     pub fn check_read(&self, headers: &HeaderMap, product: Product) -> Result<(), WriteDenied> {
         if product.readable_by(Subject::Anonymous) {
             return Ok(());
@@ -644,7 +664,10 @@ pub(crate) async fn capabilities(
         csrf_token,
         products: Product::ALL
             .into_iter()
-            .filter(|product| product.readable_by(subject))
+            .filter(|product| {
+                (s.config.ops.guest_board_dir.is_none() || matches!(subject, Subject::Admin))
+                    && product.readable_by(subject)
+            })
             .collect(),
     })
 }
