@@ -40,6 +40,9 @@ pub async fn radar_option_overlay(
     bar_close_ns: Option<i64>,
     expiry: Option<String>,
     max_contracts: Option<u32>,
+    listing_root: Option<&str>,
+    underlying_id: Option<&str>,
+    asset_class: Option<&str>,
 ) -> Result<models::OptionOverlayResponse, Error<RadarOptionOverlayError>> {
     // add a prefix to parameters to efficiently prevent name collisions
     let p_query_symbol = symbol;
@@ -48,6 +51,9 @@ pub async fn radar_option_overlay(
     let p_query_bar_close_ns = bar_close_ns;
     let p_query_expiry = expiry;
     let p_query_max_contracts = max_contracts;
+    let p_query_listing_root = listing_root;
+    let p_query_underlying_id = underlying_id;
+    let p_query_asset_class = asset_class;
 
     let uri_str = format!(
         "{}/api/v1/market/radar/option-overlay",
@@ -68,6 +74,15 @@ pub async fn radar_option_overlay(
     }
     if let Some(ref param_value) = p_query_max_contracts {
         req_builder = req_builder.query(&[("max_contracts", &param_value.to_string())]);
+    }
+    if let Some(ref param_value) = p_query_listing_root {
+        req_builder = req_builder.query(&[("listing_root", &param_value.to_string())]);
+    }
+    if let Some(ref param_value) = p_query_underlying_id {
+        req_builder = req_builder.query(&[("underlying_id", &param_value.to_string())]);
+    }
+    if let Some(ref param_value) = p_query_asset_class {
+        req_builder = req_builder.query(&[("asset_class", &param_value.to_string())]);
     }
     if let Some(ref user_agent) = configuration.user_agent {
         req_builder = req_builder.header(reqwest::header::USER_AGENT, user_agent.clone());

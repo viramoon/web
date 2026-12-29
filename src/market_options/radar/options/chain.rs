@@ -142,6 +142,7 @@ impl Heatmap {
         let mut keys = HashSet::new();
         p.cells.iter().all(|c| {
             cell(c, &p.session_date)
+                && super::super::terms::cell(&p.root, c)
                 && p.strikes.contains(&c.strike)
                 && p.expiries.contains(&c.expiry)
                 && (!self.zero_dte.unwrap_or(false) || c.last_trade == p.session_date)

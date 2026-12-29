@@ -14,6 +14,8 @@ W2a 提供管理员专用的 F10a 行情读取与 WAL 视图、PostgreSQL 自选
 
 W14 将 finance 契约来源前移至 `7b874d7`，包含 F14 回测可见性筛选与 FCI2 同步 Parquet 读取修复。重新导出的 HTTP 快照及读流产物与前一版本逐字节一致。[契约来源与下游升级顺序](docs/api.md#finance-契约版本)
 
+[实际合约与底层](docs/adr/ADR-0009-contract-identity.md) 使用同一 Finance 提交的公开名称表和读契约。时点叠加分别核验期权与参考源，缺乘数时保留张数和未计价原因。持有者通过[受管生产机配置页](docs/api.md#受管生产机配置页)预览三类根清单，行情范围和账户委托各自核验。
+
 受管生产机仅在 Web 保存自选和盘口焦点，返回 `X-Finance-Subscription-State: local-only`。显示偏好不会改变采集范围。独立开发环境的W15 在管理员保存自选或盘口 focus 后，将去重的自选集合和当前 focus 一起提交给 finance F15。两个 PUT 通过 `X-Finance-Subscription-State` 报告需求接收状态，实际供数须另查授权、预算与覆盖，转发失败后仍可读取已保存的自选和 focus。[订阅需求接口](docs/api.md#w15-订阅需求转发)
 
 [市场雷达](docs/api.md#市场雷达) 在同一个管理员会话中展示盘前候选、最后交易日合约、期权异动、实时线路、闭合分钟信号和盘后漏报。ThetaData 的两日 OI 以公布日比较，可按实际期权根与到期日查询。[启动和排查](RUNBOOK.md#市场雷达)

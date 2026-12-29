@@ -274,6 +274,13 @@ pub(super) fn private_file(path: &Path) -> Result<Zeroizing<String>> {
 }
 
 fn private_config(path: Option<&Path>) -> Result<(CalendarProviderSettings, Zeroizing<String>)> {
+    settings(path, false)
+}
+
+pub(super) fn settings(
+    path: Option<&Path>,
+    listing: bool,
+) -> Result<(CalendarProviderSettings, Zeroizing<String>)> {
     let raw = path.map(private_file).transpose()?;
     let mut settings = BTreeMap::new();
     if let Some(text) = &raw {
@@ -296,7 +303,11 @@ fn private_config(path: Option<&Path>) -> Result<(CalendarProviderSettings, Zero
         }
     };
     let config = CalendarProviderSettings::load(&get);
-    if !config.evidence_enabled {
+    if if listing {
+        get("WEB_SECURITY_EVIDENCE_ENABLED").as_deref() != Some("1")
+    } else {
+        !config.evidence_enabled
+    } {
         return Err("disabled");
     }
     let url = Zeroizing::new(

@@ -15,6 +15,13 @@ use serde::{Deserialize, Serialize};
 pub struct RadarRow {
     #[serde(rename = "alert_count")]
     pub alert_count: u32,
+    #[serde(
+        rename = "amount_reason",
+        default,
+        with = "::serde_with::rust::double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub amount_reason: Option<Option<String>>,
     #[serde(rename = "consecutive")]
     pub consecutive: u32,
     #[serde(rename = "core")]
@@ -28,12 +35,19 @@ pub struct RadarRow {
         skip_serializing_if = "Option::is_none"
     )]
     pub flow_at: Option<Option<u32>>,
-    #[serde(rename = "gross_premium")]
-    pub gross_premium: String,
+    #[serde(rename = "gross_premium", skip_serializing_if = "Option::is_none")]
+    pub gross_premium: Option<String>,
     #[serde(rename = "group")]
     pub group: models::RadarGroup,
     #[serde(rename = "history_stopped")]
     pub history_stopped: bool,
+    #[serde(
+        rename = "known_premium",
+        default,
+        with = "::serde_with::rust::double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub known_premium: Option<Option<String>>,
     #[serde(
         rename = "l1",
         default,
@@ -71,6 +85,8 @@ pub struct RadarRow {
         skip_serializing_if = "Option::is_none"
     )]
     pub price: Option<Option<String>>,
+    #[serde(rename = "priced_contracts", skip_serializing_if = "Option::is_none")]
+    pub priced_contracts: Option<String>,
     #[serde(
         rename = "quote_ms",
         default,
@@ -102,6 +118,8 @@ pub struct RadarRow {
     pub state: models::LineState,
     #[serde(rename = "symbol")]
     pub symbol: String,
+    #[serde(rename = "unpriced_contracts", skip_serializing_if = "Option::is_none")]
+    pub unpriced_contracts: Option<String>,
     #[serde(rename = "watched")]
     pub watched: bool,
     #[serde(rename = "zero_volume")]
@@ -114,7 +132,6 @@ impl RadarRow {
         consecutive: u32,
         core: bool,
         expiring: bool,
-        gross_premium: String,
         group: models::RadarGroup,
         history_stopped: bool,
         locked: bool,
@@ -128,19 +145,22 @@ impl RadarRow {
     ) -> RadarRow {
         RadarRow {
             alert_count,
+            amount_reason: None,
             consecutive,
             core,
             expiring,
             flow_at: None,
-            gross_premium,
+            gross_premium: None,
             group,
             history_stopped,
+            known_premium: None,
             l1: None,
             latest: None,
             locked,
             move_3m_pct: None,
             premarket: None,
             price: None,
+            priced_contracts: None,
             quote_ms: None,
             ready,
             scan_hits: None,
@@ -149,6 +169,7 @@ impl RadarRow {
             series,
             state,
             symbol,
+            unpriced_contracts: None,
             watched,
             zero_volume,
         }

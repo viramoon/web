@@ -15,8 +15,13 @@ use serde::{Deserialize, Serialize};
 pub struct PairComparison {
     #[serde(rename = "agreed")]
     pub agreed: u64,
-    #[serde(rename = "agreed_premium")]
-    pub agreed_premium: String,
+    #[serde(
+        rename = "agreed_premium",
+        default,
+        with = "::serde_with::rust::double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub agreed_premium: Option<Option<String>>,
     #[serde(
         rename = "agreement",
         default,
@@ -55,8 +60,13 @@ pub struct PairComparison {
     pub other: u64,
     #[serde(rename = "pair")]
     pub pair: String,
-    #[serde(rename = "premium")]
-    pub premium: String,
+    #[serde(
+        rename = "premium",
+        default,
+        with = "::serde_with::rust::double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub premium: Option<Option<String>>,
     #[serde(
         rename = "quote_rate",
         default,
@@ -77,6 +87,8 @@ pub struct PairComparison {
         skip_serializing_if = "Option::is_none"
     )]
     pub signed_rate: Option<Option<String>>,
+    #[serde(rename = "unpriced", skip_serializing_if = "Option::is_none")]
+    pub unpriced: Option<u64>,
     #[serde(
         rename = "weighted",
         default,
@@ -89,20 +101,18 @@ pub struct PairComparison {
 impl PairComparison {
     pub fn new(
         agreed: u64,
-        agreed_premium: String,
         base: u64,
         conflicts: u64,
         matched: u64,
         other: u64,
         pair: String,
-        premium: String,
         quoted: u64,
         same_quote: u64,
         signed: u64,
     ) -> PairComparison {
         PairComparison {
             agreed,
-            agreed_premium,
+            agreed_premium: None,
             agreement: None,
             base,
             conflicts,
@@ -112,12 +122,13 @@ impl PairComparison {
             max_weight: None,
             other,
             pair,
-            premium,
+            premium: None,
             quote_rate: None,
             quoted,
             same_quote,
             signed,
             signed_rate: None,
+            unpriced: None,
             weighted: None,
         }
     }

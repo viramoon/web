@@ -4,9 +4,13 @@ pub(super) mod alerts;
 pub(super) mod coverage;
 pub(super) mod options;
 mod scanner;
+mod terms;
 pub(super) mod watermarks;
 use super::{AppState, MarketReadError, OptionReadError, parsed, valid_token};
-use crate::market_types::{future_expiry, radar_root as root, radar_symbol};
+use crate::market_types::{
+    am_settlement, future_expiry, listing_underlying as underlying, radar_root as root,
+    radar_symbol,
+};
 use axum::{
     Json,
     extract::{Query, State, rejection::QueryRejection},
@@ -80,6 +84,10 @@ fn grant(access: &ProductPolicy) -> Result<(), OptionReadError> {
     {
         return Err(invalid());
     }
+    display_grant(access)
+}
+
+fn display_grant(access: &ProductPolicy) -> Result<(), OptionReadError> {
     if !access.display_live
         || !access.record_local
         || !access.derive_non_display
@@ -100,19 +108,6 @@ fn clock(ms: u32) -> bool {
 }
 fn rsi(value: &str) -> bool {
     decimal(value).is_some_and(|v| (Decimal::ZERO..=Decimal::ONE_HUNDRED).contains(&v))
-}
-// Keep the contract-root aliases in sync with finance-collector's radar.
-fn underlying(root: &str) -> &str {
-    match root {
-        "SPXW" | "SPXPM" | "SPXQ" => "SPX",
-        "VIXW" => "VIX",
-        "NDXP" => "NDX",
-        "RUTW" => "RUT",
-        _ => root,
-    }
-}
-fn am_settlement(root: &str) -> bool {
-    matches!(root, "VIX" | "VIXW" | "SPX" | "NDX" | "RUT")
 }
 fn valid_direction(a: &RadarAlert) -> bool {
     let change = opt(&a.inferred_dealer_change);
@@ -242,7 +237,7 @@ fn valid_row(row: &RadarRow, page: &RadarResponse, scope: Option<RadarScope>, no
     let end = page.minute.min(page.close_minute);
     if !radar_symbol(&row.symbol)
         || !unsigned(&row.zero_volume)
-        || !decimal(&row.gross_premium).is_some_and(|p| p >= Decimal::ZERO)
+        || !terms::radar(row)
         || row.expiring == row.series.is_empty()
         || row.series.iter().any(|e| {
             !root(&e.root)
@@ -435,7 +430,10 @@ impl RadarQuery {
                         && opt(&r.flow_at).is_none()
                         && r.alert_count == 0
                         && r.zero_volume == "0"
-                        && r.gross_premium == "0"))
+                        && r.gross_premium.as_deref() == Some("0")
+                        && r.priced_contracts.as_deref().is_none_or(|v| v == "0")
+                        && r.unpriced_contracts.as_deref().is_none_or(|v| v == "0")
+                        && opt(&r.known_premium).is_none()))
                 && (authorized("ibkr")
                     || (opt(&r.price).is_none()
                         && opt(&r.l1).is_none()
