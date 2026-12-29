@@ -158,10 +158,12 @@ python3 -B tests/api/study_evidence.py --finance "$FINANCE_BIN" --finance-python
 FINANCE_BIN="$FINANCE_BIN" python3 -B tests/api/watermarks_and_research_v4.py
 ~~~
 
-有同提交的干净 Finance 源码和 SDK 测试依赖时，还可用[独立发布器](../tests/api/research_publishers.py)建立八组回环 HTTP 对照。每组独占一个空目录和两个服务进程，逐项比较 Finance 与 Web 的响应。覆盖三源进度、在租分片、4,096 次试验、独立处置、挖掘和组合与训练、截面与相关矩阵、每条序列 1,500 点的评价以及两组各 1,501 天的模拟归因。最后一组仅在临时环境启用账户读取，不启用执行，不连接券商。
+有同提交的干净 Finance 源码和 SDK 测试依赖时，还可用[独立发布器](../tests/api/research_publishers.py)建立九组回环 HTTP 对照。每组独占一个空目录和两个服务进程，逐项比较 Finance 与 Web 的响应。覆盖三源进度、在租分片、4,096 次试验、独立处置、挖掘和组合与训练、截面与相关矩阵、每条序列 1,500 点的评价、分块账本重放以及两组各 1,501 天的模拟归因。最后一组仅在临时环境启用账户读取，不启用执行，不连接券商。
 
 ~~~sh
 python3 -B tests/api/research_projections.py --finance "$FINANCE_BIN" --repo "$FINANCE_DIR"
 ~~~
+
+追加 `--only ledger` 可单独核验因子登记、账本和发布链。测试将超过 16 MiB 的合成评价保存在读取目录外，另起发布进程核对账本与授权。37 会话的验收期不能用只有两个会话的样本外窗口通过。提供足够的独立证据并完成审批后，核对目录与评价的列表、详情、原始精度和摘要。留出段仍不提供逐点序列。
 
 Rust 回归通过生成客户端和本机上游桩核对历史回执、精确数值、Drive 同名冲突、阶段和计数。Web 单进程模式配合合成 Finance 状态桩，验证 ThetaData 补数回查、匿名与同源访问、会话过期、撤权和三个写方法均不可达。双进程模式使用[合成历史账本](../tests/api/study_history.py)在全新的私有临时目录预置七种模板和两种首报类别的历史记录，并比对 Web 的只读回查。指定 `--finance-python` 后还会分别计算八项合成模拟，逐项对照 HTTP 回执、CLI 与原报告中的声明、费用、留出统计及代码和分区摘要。撤下阅读副本后验证历史记录仍可查询，确认 Finance CLI 只提供列表查询，拒绝预览、登记和控制。旧版控制记录仅由离线夹具构造。真实计算和独立评价另见 [Finance 复算流程](https://github.com/viramoon/finance/blob/main/docs/study-evidence.md)。本机测试不使用生产凭据、真实行情或云端会话。

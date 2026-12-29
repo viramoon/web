@@ -4,7 +4,7 @@
 
 用带有扩展合成夹具的 Finance 和同版本隔离启动器验证[策略实验室](../../docs/api.md#查阅和复跑研究)。设 `WEB_BIN` 为已构建 Web 的绝对路径，使用安装了 SDK 测试依赖的 Python 运行 `python3 -B tests/api/strategy_lab_evidence.py --finance "$FINANCE_DIR" --launcher "$CANDIDATE/fertile/scripts/strategy-lab-python"`。测试在新建临时目录中生成合成数据，经独立 Web 进程和 SDK 分别读取。[新增第二轮](strategy_lab_history.py)后，核对同一课题跨两页的摘要、两轮共 20 条各 1,500 点的增强曲线、直接回测、分钟缺口、仅观察、附表预览、模型证据与补采来源。另测仅有计算许可时直接回测和增强曲线各 1,500 点、分钟基准受限、游客和跨源拒绝、同会话撤权后重读及日志脱敏。无需账户、行情或已有实验室。
 
-同提交的 Finance 源码可按[离线验证](../../docs/studies.md#离线验证)运行 [research_projections.py](research_projections.py)，核对八组真实 HTTP。可追加 `--only horizons` 单查多期限评价，或 `--only attribution` 核对模拟归因与时间加权收益。每组只用[程序生成的临时资料](research_publishers.py)。
+同提交的 Finance 源码可按[离线验证](../../docs/studies.md#离线验证)运行 [research_projections.py](research_projections.py)，核对九组真实 HTTP。可追加 `--only horizons` 单查多期限评价，`--only ledger` 核对固定验收期限和超大账本跨进程发布，或 `--only attribution` 核对模拟归因与时间加权收益。每组只用[程序生成的临时资料](research_publishers.py)。
 
 另设固定版本的 `FINANCE_BIN` 并执行 `python3 -B tests/api/watermarks_and_research_v4.py`，可核对历史矩阵任务的只读回查和已下调的预算。该脚本通过离线 CLI 预置合成记录。
 

@@ -55,7 +55,11 @@ pub(super) fn valid_factor(item: &models::FactorReadItem) -> bool {
                 }
                 state = change.current;
             }
-            state == item.state && !factor.data_version.trim().is_empty()
+            // Registered once per version. Legacy definitions omit the
+            // one-session default and retain their original digest.
+            state == item.state
+                && !factor.data_version.trim().is_empty()
+                && factor.approval_horizon != Some(0)
         }
         models::FactorDetails::FactorDetailsOneOf1(_) => item.state == ResearchOnly,
     }

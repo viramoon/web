@@ -39,7 +39,72 @@ def attribution(root):
         record("alpha", 1, late=True)
 
 
+def ledger(root):
+    # Keep unabridged observations and approvals outside the HTTP read root.
+    from dataclasses import replace
+    import json
+    import subprocess
+    from fertile_finance.core.research_errors import ResearchError
+    from fertile_finance.core.research_plan import MAX_PART, digest, encode
+    from fertile_finance.domain.factor_read import SNAPSHOT_PATH
+    from fertile_finance.runtime.research.factor_store import DurableFactorCatalog, EMPTY, _freeze
+    from fertile_finance.runtime.research.storage import Local
+    from test_factor_approval_horizon import sample
+    from test_factor_horizons import report
+    from test_factor_store_dense import State, advance, approval, definition
+
+    audit = Local(root.parent / "audit").root
+    store = DurableFactorCatalog(audit)
+    head = EMPTY
+    versions = []
+    for revision, horizon in enumerate((37, 1, 2, 2**31, 2**32 - 1)):
+        version = f"1.0.{revision}"
+        versions.append(version)
+        head = store.register(replace(definition(), version=version), approval_horizon=horizon,
+                              expected=head, reviewer="research")
+
+    large = report()
+    head = advance(store, head, State.OUT_OF_SAMPLE_VALIDATION, large)
+    raw = encode(_freeze(large))
+    key = digest(raw)
+    manifest = json.loads((audit / f"evaluation-{key}.json").read_bytes())
+    assert manifest["size"] == len(raw) > MAX_PART and len(manifest["parts"]) >= 2
+    del raw
+    for part in manifest["parts"]:
+        path = audit / f"evaluation-part-{part}.bin"
+        assert path.stat().st_size <= MAX_PART and digest(path.read_bytes()) == part
+    # The long train and validation windows have no bearing on held-out pairs.
+    try:
+        advance(store, head, State.OBSERVE_ONLY, large)
+    except ResearchError:
+        pass
+    else:
+        raise AssertionError("a two-session window cannot establish a 37-session result")
+    evidence = sample(length=38)
+    head = advance(store, head, State.OBSERVE_ONLY, evidence)
+    head = advance(store, head, State.BACKTEST_SELECTABLE, evidence)
+
+    grant = approval(root.parent / "approval", head)
+    doc = json.loads(grant.read_bytes())
+    doc["items"] = [dict(doc["items"][0], version=version) for version in versions]
+    grant.write_bytes(encode(doc))
+    # Replay from durable parts in a fresh interpreter with no live catalog.
+    receipt = json.loads(subprocess.check_output(
+        [sys.executable, "-B", "-S", "-m", "fertile_finance.runtime.research.distributed", "factors",
+         "--root", audit, "--data-root", root, "--approval", grant], timeout=120,
+    ))
+    index = (root / SNAPSHOT_PATH).read_bytes()
+    assert receipt["head"] == head and receipt["snapshot"] == digest(index)
+    assert {row["evaluation_id"] for row in json.loads(index)["evaluations"]} == {
+        key, digest(encode(_freeze(evidence))),
+    }
+    assert not list(root.rglob("evaluation-part-*.bin"))
+    print("Verified private report bytes", manifest["size"], "parts", len(manifest["parts"]), flush=True)
+
+
 def publish(name, root):
+    if name == "ledger":
+        return ledger(root)
     if name == "attribution":
         return attribution(root)
     if name == "horizons":

@@ -134,6 +134,41 @@ def horizons(gw):
     assert gw.read(path + "/run0", version="1.0.0")["item"] == reports[0]
 
 
+def ledger(gw):
+    # Both approvals and detail pages are read through the real generated client.
+    items = gw.read(FACTOR, factor_id="fixture.review")["items"]
+    assert len(items) == 5
+    for i, (item, horizon) in enumerate(zip(items, (37, 1, 2, 2**31, 2**32 - 1), strict=True)):
+        assert item["version"] == f"1.0.{i}" and not item["tradable"]
+        assert item["selectable_for_backtest"] == (i == 0)
+        details = item["details"].copy()
+        assert details.get("approval_horizon", 1) == horizon
+        assert ("approval_horizon" in details) == (horizon != 1)
+        details.pop("history")
+        material = dict(factor_id=item["factor_id"], version=item["version"], details=details)
+        assert item["object_ref"] == dict(
+            kind="factor_definition", id=item["factor_id"], version=item["version"],
+            digest="sha256:" + sha256(canonical(material)).hexdigest(),
+        )
+    assert items[0]["state"] == "backtest_selectable"
+    path = FACTOR + "/fixture.review/evaluations"
+    reports = gw.read(path, version="1.0.0")["items"]
+    assert len(reports) == 2
+    long, = [item for item in reports if item["windows"][0].get("series_truncated")]
+    assert {item["cost_bps"] for item in reports} == {"0.15", "0.150000000000000001"}
+    for item in reports:
+        assert gw.read(path + "/" + item["evaluation_id"], version="1.0.0")["item"] == item
+        assert set(item["windows"][-1]["ic"]) == {"2", "7", "13", "37"}
+        assert not {"rolling_ic_series", "quantile_equity_series", "series_truncated"} & item["windows"][-1].keys()
+        assert not {"series_sha256", "parts", "periods", "target_weights", "asset_returns"} & item.keys()
+        material = {k: v for k, v in item.items() if k != "object_ref"}
+        assert item["object_ref"]["digest"] == "sha256:" + sha256(canonical(material)).hexdigest()
+    for window in long["windows"][:2]:
+        assert window["series_truncated"] is True
+        assert Counter(p["horizon"] for p in window["rolling_ic_series"]) == {h: 1500 for h in (2, 7, 13, 37)}
+        assert Counter(p["quantile"] for p in window["quantile_equity_series"]) == {q: 1500 for q in range(1, 6)}
+
+
 def sections(gw):
     screener = FACTOR + "/screener"
     gw.deny(screener)
@@ -289,7 +324,7 @@ def attribution(gw):
 
 
 def main():
-    suites = {fn.__name__: fn for fn in (drive, dispatch, dense, reviews, chain, sections, horizons, attribution)}
+    suites = {fn.__name__: fn for fn in (drive, dispatch, dense, reviews, chain, sections, horizons, ledger, attribution)}
     parser = argparse.ArgumentParser()
     parser.add_argument("--finance", type=Path, required=True, help="verified isolated Finance binary")
     parser.add_argument("--repo", type=Path, required=True, help="matching Finance source checkout")
