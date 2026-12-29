@@ -92,7 +92,7 @@
       "source": "运行 cargo test --locked --lib notifications::business。测试运行时通过固定字面量构造 WAL 收盘柱和作业状态，从随机回环端口读取并写入隔离 PostgreSQL。 分钟柱交易所时刻、可用时刻及接收时刻按合成开盘时间加 60 秒生成。"
     },
     "ops/site-watchdog/README.md": {
-      "sha256": "d1232497d1e3fe7d0034247d6dd74ce8e3c2a75d4f203ab3c93ae88894c7d403",
+      "sha256": "fc5e35a01355bfa0509fedf614c19907eac657d67203590cb7c43509f2108a63",
       "generator": "tests/test_site_watchdog.py",
       "seed": "fixed",
       "source": "手写的候选交接说明。运行 python3 -B -m unittest discover -s tests -p 'test_site_watchdog*.py'，以临时文件和替身验证恢复、锁、事件和投递。"
@@ -104,7 +104,7 @@
       "source": "手写 JSON 配置模板。命令和配置文件路径是占位值。配置测试只解析模板，运行时测试以替身接收其中的固定探测目标。"
     },
     "ops/site-watchdog/watchdog.py": {
-      "sha256": "bb0577424a51b00422d0edc29bf4a1cedbb73b28cb3e6c20c1688721f1475bb8",
+      "sha256": "8012415d235cda04817ccd67c92ef98eafc11009592fb892ee12fdb028777819",
       "generator": "tests/test_site_watchdog.py",
       "seed": "fixed",
       "source": "手写的独立守护源码。tests/test_site_watchdog.py 用固定时钟与临时 SQLite 生成状态、预算及故障与恢复记录。"
