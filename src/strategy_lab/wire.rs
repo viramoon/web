@@ -190,7 +190,7 @@ pub(super) struct LabActivate {
     strategy_id: String,
     version: String,
     run_id: String,
-    /// Explicit confirmation for local signal selection only.
+    /// Confirm selection or withdrawal of this exact run. Does not bind an account or enable orders.
     confirm: bool,
 }
 

@@ -23,7 +23,7 @@ if op=='studies' and 'cursor' in p:
     assert cursor=='e'*64
     (root/'page').write_text(cursor)
 if scope=='f'*64:print('{"error":"conflict"}');sys.exit(2)
-assert set(p)=={'studies':set(),'feedback':set(),'execution':set(),'execution-start':change,'execution-stop':change,'catalog':set(),'backtest':{'strategy_id','version','config'},'deactivate':selection,'activate':selection}[op]
+assert set(p)=={'account-strategies':set(),'studies':set(),'feedback':set(),'execution':set(),'execution-start':change,'execution-stop':change,'catalog':set(),'backtest':{'strategy_id','version','config'},'deactivate':selection,'activate':selection}[op]
 (root/'invoked').write_text(op)
 print('PRIVATE_STDERR',file=sys.stderr)
 mode=(root/'mode').read_text()
@@ -33,6 +33,9 @@ if mode=='wait':time.sleep(4)
 if mode=='oversize':print('x'*4194305);sys.exit()
 if mode=='failure':print('PRIVATE_ERROR');sys.exit(1)
 if mode=='forbidden':print('{"error":"forbidden"}');sys.exit(2)
+if op=='account-strategies':
+    assert p=={}
+    print((root/'projection.json').read_text());sys.exit()
 if op=='feedback':
     assert p=={}
     print((root/'feedback.json').read_text());sys.exit()
@@ -116,6 +119,7 @@ fn fixture_for(deadline: Option<u64>, accounts: bool) -> (Router, HeaderValue, t
     (router(state), admin, dir)
 }
 
+mod account_strategies;
 mod execution;
 mod feedback;
 mod studies;

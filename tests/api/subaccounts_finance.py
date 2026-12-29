@@ -18,10 +18,11 @@ EXECUTION = "/api/v1/execution/subaccounts/paper_main"
 
 
 @contextmanager
-def isolated_finance(root, enabled):
-    data, registry = root / "data", root / "registry"
-    for directory in (data, registry):
-        directory.mkdir(mode=0o700)
+def isolated_finance(root, enabled, *, fixture_data=None):
+    data, registry = fixture_data or root / "data", root / "registry"
+    if fixture_data is None:
+        data.mkdir(mode=0o700)
+    registry.mkdir(mode=0o700)
     upstream = reserve_port()
     with subprocess.Popen(
         [os.environ["FINANCE_BIN"], "serve-isolated", data, registry, str(upstream)],
@@ -94,6 +95,7 @@ def exercise(root, socket_dir, web_on, finance_on):
         assert send(OVERVIEW)["entities"][0]["sub_accounts"][0]["strategy_version_ref"] == bind["strategy_version_ref"]
         confirm = {
             "environment": "paper", "masked_account_id": "paper_main", "sub_account_id": "alpha_sub",
+            "strategy_digest": "a" * 64, "binding_revision": 1,
             "strategy_version_ref": bind["strategy_version_ref"], "capital": "40000",
             "risk_limits_digest": bind["risk_profile_digest"],
             **{k: child[k] for k in ("max_order_notional", "max_gross_exposure", "max_daily_loss", "max_drawdown_bps")},
@@ -104,8 +106,8 @@ def exercise(root, socket_dir, web_on, finance_on):
         assert mode["sub_accounts"][0]["execution_mode"] == "execution_enabled"
         switch = EXECUTION + "/strategy-switch"
         target = {"strategy_id": "y" * 79, "strategy_version": "2" * 32, "strategy_digest": "b" * 64}
-        base = {"operator": "test", "sub_account_id": "alpha_sub"}
-        started = send(switch, "long-switch", {**base, "action": "begin", "new_strategy": target})
+        base = {"operator": "test", "sub_account_id": "alpha_sub", "binding_revision": 1, "new_strategy": target}
+        started = send(switch, "long-switch", {**base, "action": "begin"})
         assert len(started["pending_strategy_ref"]) == 113
         assert send(DETAIL)["entity"]["sub_accounts"][0]["pending_strategy_ref"] == started["pending_strategy_ref"]
         aborted = send(switch, "abort", {**base, "action": "abort"})

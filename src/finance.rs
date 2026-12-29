@@ -292,6 +292,18 @@ fn sanitized_subaccount_client_error(
             "profile_digest_mismatch",
             "Provided risk profile digest does not match canonical SHA-256",
         ),
+        Some("confirmation_mismatch") if status == StatusCode::CONFLICT => (
+            "confirmation_mismatch",
+            "Read the current account and strategy binding before confirming again",
+        ),
+        Some("switch_state_changed_read_first") if status == StatusCode::CONFLICT => (
+            "switch_state_changed_read_first",
+            "Read the current binding revision and pending strategy before handoff",
+        ),
+        Some("live_grant_requires_enable") if status == StatusCode::BAD_REQUEST => (
+            "live_grant_requires_enable",
+            "A temporary grant is only permitted when enabling execution",
+        ),
         Some("strategy_switch_required") => (
             "strategy_switch_required",
             "Sub-account already has an active strategy binding; use strategy-switch",
@@ -978,6 +990,35 @@ mod tests {
             .unwrap();
         assert_eq!(reply.text().await.unwrap(), "core");
         server.await.unwrap();
+    }
+
+    #[test]
+    fn subaccount_confirmation_errors_keep_only_the_expected_code() {
+        for (status, code, expected) in [
+            (409, "confirmation_mismatch", "confirmation_mismatch"),
+            (
+                409,
+                "switch_state_changed_read_first",
+                "switch_state_changed_read_first",
+            ),
+            (
+                400,
+                "live_grant_requires_enable",
+                "live_grant_requires_enable",
+            ),
+            (409, "private_detail", "subaccount_state_conflict"),
+            (400, "confirmation_mismatch", "invalid_subaccount_request"),
+        ] {
+            let body = serde_json::json!({"error":{"code":code,"message":"private_detail"}});
+            let upstream =
+                failure(StatusCode::from_u16(status).unwrap(), &body.to_string()).unwrap_err();
+            let error = Fault::subaccount_upstream(upstream);
+            assert_eq!(error.status.as_u16(), status);
+            assert_eq!(error.detail.code, expected);
+            assert!(!error.detail.message.contains("private_detail"));
+            assert!(error.detail.path.is_none() && error.detail.location.is_none());
+            assert!(!error.transient);
+        }
     }
 
     #[test]

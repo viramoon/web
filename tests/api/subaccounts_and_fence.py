@@ -687,7 +687,7 @@ def query_pg(socket_dir, sql):
 
 
 @contextmanager
-def booted_web(root, mock, socket_dir, *, enabled=True, profile=None):
+def booted_web(root, mock, socket_dir, *, enabled=True, profile=None, lab=None):
     static = root / "dist"
     static.mkdir(exist_ok=True)
     (static / "index.html").write_text("<!doctype html>")
@@ -710,6 +710,9 @@ def booted_web(root, mock, socket_dir, *, enabled=True, profile=None):
         },
     )
     env["FERTILE_ENABLE_ACCOUNTS"] = "1" if enabled else "0"
+    if lab is not None:
+        launcher, lab_root = lab
+        env.update(WEB_STRATEGY_LAB_PYTHON=str(launcher), FERTILE_LAB_ROOT=str(lab_root))
     binary = os.environ["WEB_BIN"]
     subprocess.run([binary, "migrate"], env=env, check=True)
     with (root / "web.out").open("ab") as log:
@@ -976,6 +979,8 @@ def run_suite(root, mock, socket_dir):
             "masked_account_id": "paper_main",
             "sub_account_id": "alpha_sub",
             "strategy_version_ref": "alpha_trend@v1.0.0",
+            "strategy_digest": DIGEST_STRAT_V1,
+            "binding_revision": 1,
             "capital": "40000.00",
             "risk_limits_digest": DIGEST_CHILD_PAPER,
             "max_order_notional": "10000",
@@ -1070,6 +1075,19 @@ def run_suite(root, mock, socket_dir):
         )
         assert st == 200 and armed_live["live_authorized"] is True and armed_live["execution_enabled"] is True
 
+        # A downgrade cannot smuggle in a grant or refresh its issuance.
+        before = len(mock.post_calls)
+        for downgrade in ("disabled", "signal_only"):
+            st, _, denial = call_http(
+                port, "/api/v1/execution/subaccounts/live_main/mode", method="POST",
+                headers={**sess_write_headers, "Idempotency-Key": "grant-on-" + downgrade},
+                payload={"mode": downgrade, "live_grant": {
+                    "operator": "ops_admin", "issued_ns": issued_ns, "ttl_ns": ttl_ns,
+                }},
+            )
+            assert st == 400 and denial["error"]["code"] == "live_grant_requires_enable"
+        assert len(mock.post_calls) == before
+
         # Disarming Live needs no confirmation and revokes live_authorized
         st, _, disarmed_live = call_http(
             port,
@@ -1089,6 +1107,7 @@ def run_suite(root, mock, socket_dir):
             payload={
                 "sub_account_id": "alpha_sub",
                 "action": "begin",
+                "binding_revision": 1,
                 "operator": "ops_admin",
                 "new_strategy": {
                     "strategy_id": "alpha_trend",
@@ -1111,6 +1130,11 @@ def run_suite(root, mock, socket_dir):
             payload={
                 "sub_account_id": "alpha_sub",
                 "action": "complete",
+                "binding_revision": 1,
+                "new_strategy": {
+                    "strategy_id": "alpha_trend", "strategy_version": "2.0.0",
+                    "strategy_digest": DIGEST_STRAT_V2,
+                },
                 "operator": "ops_admin",
                 "handoff_mode": "retain_legacy",
             },
@@ -1128,6 +1152,11 @@ def run_suite(root, mock, socket_dir):
             payload={
                 "sub_account_id": "alpha_sub",
                 "action": "complete",
+                "binding_revision": 1,
+                "new_strategy": {
+                    "strategy_id": "alpha_trend", "strategy_version": "2.0.0",
+                    "strategy_digest": DIGEST_STRAT_V2,
+                },
                 "operator": "ops_admin",
                 "handoff_mode": "retain_legacy",
             },
@@ -1287,6 +1316,7 @@ def run_suite(root, mock, socket_dir):
                 "/api/v1/execution/subaccounts/paper_main/strategy-switch",
                 {
                     "action": "begin", "operator": "ops_admin", "sub_account_id": "alpha_sub",
+                    "binding_revision": 2,
                     "new_strategy": {
                         "strategy_id": "alpha_trend", "strategy_version": "3.0.0", "strategy_digest": "c" * 64,
                     },

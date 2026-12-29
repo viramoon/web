@@ -80,6 +80,7 @@ def exercise(root, mock, socket_dir, *, outer_timeout):
 
         confirm = {
             "environment": "paper", "masked_account_id": "paper_main", "sub_account_id": "alpha_sub",
+            "strategy_digest": DIGEST_STRAT_V1, "binding_revision": 1,
             "strategy_version_ref": "alpha@v1", "capital": "40000", "risk_limits_digest": DIGEST_CHILD_PAPER,
             **{k: profile[k] for k in ("max_order_notional", "max_gross_exposure", "max_daily_loss", "max_drawdown_bps")},
         }
@@ -121,6 +122,8 @@ def exercise(root, mock, socket_dir, *, outer_timeout):
                 time.sleep(0.005)
             err = send(ALLOCATIONS, "busy", body, 409)
             assert err["error"]["code"] == "write_in_progress_read_first"
+            other_key = send(ALLOCATIONS, "another-busy", allocation("38500"), 409)
+            assert other_key["error"]["code"] == "write_in_progress_read_first"
             original.result()
         assert len(mock.post_calls) == before + 1
 

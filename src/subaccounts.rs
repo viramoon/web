@@ -148,7 +148,7 @@ fn valid_profile_id(s: &str) -> bool {
         && valid_ref_token(s)
 }
 
-fn valid_strategy_id(s: &str) -> bool {
+pub(crate) fn valid_strategy_id(s: &str) -> bool {
     (1..=79).contains(&s.len())
         && s.as_bytes()[0].is_ascii_lowercase()
         && s.bytes()
@@ -156,7 +156,7 @@ fn valid_strategy_id(s: &str) -> bool {
         && valid_ref_token(s)
 }
 
-fn valid_strategy_version(s: &str) -> bool {
+pub(crate) fn valid_strategy_version(s: &str) -> bool {
     (1..=32).contains(&s.len())
         && s.as_bytes()[0].is_ascii_alphanumeric()
         && s.bytes()
@@ -543,6 +543,9 @@ fn validate_switch_view(
         && opt_double_str(&view.active_strategy_ref).is_none_or(valid_strategy_ref)
         && opt_double_str(&view.pending_strategy_ref).is_none_or(valid_strategy_ref)
         && opt_double_str(&view.pending_strategy_digest).is_none_or(valid_hex64)
+        && (opt_double_str(&view.pending_strategy_ref).is_some() == (view.switch_state != "steady"))
+        && (opt_double_str(&view.pending_strategy_digest).is_some()
+            == (view.switch_state != "steady"))
         && opt_double_str(&view.legacy_strategy_ref).is_none_or(valid_strategy_ref)
         && view
             .legacy_positions
@@ -683,6 +686,7 @@ pub(crate) struct GatewayStrategyBindingSpec {
     pub strategy_id: String,
     #[schema(pattern = r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,31}$")]
     pub strategy_version: String,
+    #[schema(pattern = r"^[a-f0-9]{64}$")]
     pub strategy_digest: String,
 }
 
@@ -718,7 +722,11 @@ pub(crate) struct GatewayBindingRequest {
     pub dry_run: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub risk_profile: Option<GatewayRiskProfileSpec>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "named_payload",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub strategy: Option<GatewayStrategyBindingSpec>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub operator: Option<String>,
@@ -739,6 +747,14 @@ pub(crate) struct ExecutionModeConfirmation {
     /// Confirmed bound strategy version reference (required when arming a sub-account).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub strategy_version_ref: Option<String>,
+    /// Exact reviewed run or declaration, required for child arming only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(pattern = r"^[a-f0-9]{64}$")]
+    pub strategy_digest: Option<String>,
+    /// Integer revision of the observed account binding, required for child arming only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(minimum = 1)]
+    pub binding_revision: Option<u32>,
     /// Confirmed verified capital (entity) or allocated capital (sub-account) as exact decimal text.
     pub capital: PortfolioDecimal,
     /// Confirmed SHA-256 digest of the active risk profile on the target.
@@ -775,11 +791,20 @@ pub(crate) struct GatewaySetExecutionModeRequest {
     pub sub_account_id: Option<String>,
     /// Target mode: "disabled", "signal_only", or "execution_enabled".
     pub mode: String,
-    /// Explicit confirmation summary matching current precheck state; mandatory for "execution_enabled".
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// Mandatory for execution_enabled. For a child include its strategy_version_ref,
+    /// strategy_digest and binding_revision from the same current detail.
+    #[serde(
+        default,
+        deserialize_with = "named_payload",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub confirmation: Option<ExecutionModeConfirmation>,
     /// Pre-authorized short-lived Live grant metadata when arming a "live" entity.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "named_payload",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub live_grant: Option<GatewayLiveGrantSpec>,
     /// Optional operator identifier recorded in the append-only audit log.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -793,8 +818,13 @@ pub(crate) struct GatewayStrategySwitchRequest {
     /// FSM action: "begin", "complete", or "abort".
     pub action: String,
     pub operator: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub new_strategy: Option<GatewayStrategyBindingSpec>,
+    /// Current binding revision at the time of confirmation, including abort.
+    #[serde(default)]
+    #[schema(required = true, minimum = 1)]
+    pub binding_revision: u32,
+    /// Echo the entire pending identity when completing or aborting.
+    #[serde(deserialize_with = "named_payload")]
+    pub new_strategy: GatewayStrategyBindingSpec,
     /// Required for "complete": "retain_legacy" or "transfer_to_new_binding".
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub handoff_mode: Option<String>,
@@ -830,6 +860,18 @@ impl IntoResponse for SubError {
     fn into_response(self) -> Response {
         api_error(self.0, self.1, self.2)
     }
+}
+
+// Struct derives also accept positional arrays. A confirmation or strategy
+// must name its fields, even when two consecutive values have the same type.
+fn named_payload<'de, D: serde::Deserializer<'de>, T: DeserializeOwned>(
+    d: D,
+) -> Result<T, D::Error> {
+    let raw = Box::<serde_json::value::RawValue>::deserialize(d)?;
+    if raw.get().starts_with('[') {
+        return Err(serde::de::Error::custom("expected named fields"));
+    }
+    serde_json::from_str(raw.get()).map_err(serde::de::Error::custom)
 }
 
 fn parse_strict_json<T: DeserializeOwned>(
@@ -1140,11 +1182,30 @@ fn busy(ctx: &AuditContext) -> Response {
 
 // lock_key serializes short audit transactions. This independent lock proves
 // whether the owner is still alive after it commits its intent.
-async fn claim_writer(conn: &mut sqlx::PgConnection, key: &str) -> Result<bool, sqlx::Error> {
-    sqlx::query_scalar(
+async fn claim_writer(
+    conn: &mut sqlx::PgConnection,
+    ctx: &AuditContext,
+) -> Result<bool, sqlx::Error> {
+    let owner: bool = sqlx::query_scalar(
         "SELECT pg_try_advisory_lock(hashtext('subaccount_upstream_writer'), hashtext($1))",
     )
-    .bind(key)
+    .bind(&ctx.idempotency_key)
+    .fetch_one(&mut *conn)
+    .await?;
+    // Different keys may still race on a single binding. Keep the write
+    // connection until settlement, without coupling channels or emergency stops.
+    if !owner
+        || !matches!(
+            ctx.action_kind,
+            "allocate" | "bind" | "strategy_switch" | "set_execution_mode"
+        )
+    {
+        return Ok(owner);
+    }
+    sqlx::query_scalar(
+        "SELECT pg_try_advisory_lock(hashtext('subaccount_binding_writer'), hashtext($1))",
+    )
+    .bind(&ctx.target_account_id)
     .fetch_one(conn)
     .await
 }
@@ -1184,7 +1245,7 @@ impl Retry {
         .await
         .map_err(db_unavailable_response)?;
         if current != Some(self.audit_id)
-            || !claim_writer(&mut tx, &ctx.idempotency_key)
+            || !claim_writer(&mut tx, ctx)
                 .await
                 .map_err(db_unavailable_response)?
         {
@@ -1302,11 +1363,7 @@ async fn begin_audit_intent(
                 if latest.phase != "rejected" || latest.http_status == Some(503) =>
             {
                 let orphan = latest.phase == "intent";
-                if orphan
-                    && !claim_writer(&mut tx, &ctx.idempotency_key)
-                        .await
-                        .map_err(Err)?
-                {
+                if orphan && !claim_writer(&mut tx, ctx).await.map_err(Err)? {
                     return Err(Ok(busy(ctx)));
                 }
                 tx.commit().await.map_err(Err)?;
@@ -1338,10 +1395,7 @@ async fn begin_audit_intent(
         }
     }
 
-    if !claim_writer(&mut tx, &ctx.idempotency_key)
-        .await
-        .map_err(Err)?
-    {
+    if !claim_writer(&mut tx, ctx).await.map_err(Err)? {
         return Err(Ok(busy(ctx)));
     }
     insert_audit(&mut tx, ctx, "intent", None, "pending", None)
@@ -1948,8 +2002,14 @@ pub(crate) async fn bind(
         confirmation_metadata: json!({
             "target": req.target,
             "dry_run": req.dry_run,
+            "strategy_digest": req.strategy.as_ref().map(|s| &s.strategy_digest),
         }),
     };
+    if let Some(strategy) = &req.strategy
+        && let Err(response) = require_approval(&state, &ctx, &strategy.strategy_digest).await
+    {
+        return response;
+    }
 
     let writer = match begin_audit_intent(&state, &ctx).await {
         Ok(IntentDecision::Replayed(snapshot)) => return Json(snapshot).into_response(),
@@ -2060,7 +2120,13 @@ pub(crate) async fn bind(
         writer,
         &ctx,
         res,
-        |resp| validate_binding_response(resp, &account_id),
+        |resp| {
+            validate_binding_response(resp, &account_id)
+                && resp.target == req.target
+                && opt_double_str(&resp.sub_account_id).unwrap_or_default() == sub_id
+                && opt_double_str(&resp.strategy_version_ref) == proposed_binding_ver.as_deref()
+                && resp.applied != req.dry_run
+        },
         |resp, settled| {
             if let Some(dig) = opt_double_str(&resp.risk_profile_digest) {
                 settled.risk_profile_version = match &settled.risk_profile_version {
@@ -2074,6 +2140,93 @@ pub(crate) async fn bind(
         },
     )
     .await
+}
+
+async fn reject_confirmation(
+    state: &AppState,
+    ctx: &AuditContext,
+    status: StatusCode,
+    code: &'static str,
+    message: &'static str,
+) -> Response {
+    match record_failed_confirmation(state, ctx, status, code).await {
+        Ok(true) => api_error(
+            StatusCode::CONFLICT,
+            "idempotency_key_conflict",
+            "Idempotency-Key was already used for a different request",
+        ),
+        Ok(false) => api_error(status, code, message),
+        Err(err) => db_unavailable_response(err),
+    }
+}
+
+// Older installations may have a standalone ledger with no account worker.
+// When the bridge is configured, never substitute a registered name, earlier
+// review or cached receipt for current approval of the requested digest.
+async fn require_approval(
+    state: &AppState,
+    ctx: &AuditContext,
+    digest: &str,
+) -> Result<(), Response> {
+    if state.config.strategy_lab.is_some()
+        && !crate::strategy_lab::approved_strategy(
+            state,
+            ctx.binding_version.as_deref().unwrap_or_default(),
+            digest,
+        )
+        .await?
+    {
+        return Err(reject_confirmation(
+            state,
+            ctx,
+            StatusCode::CONFLICT,
+            "strategy_approval_required",
+            "Refresh account strategies and select an approved version and digest",
+        )
+        .await);
+    }
+    Ok(())
+}
+
+// Compare the host's actual child identity, not just its channel. An older
+// host without the digest and revision cannot attest to a child binding.
+fn confirmed_host_target(
+    entities: &Value,
+    account_id: &str,
+    conf: &ExecutionModeConfirmation,
+) -> bool {
+    fn unique<'a>(rows: &'a Value, id: &str) -> Option<&'a Value> {
+        let mut found = rows.as_array()?.iter().filter(|row| row["id"] == id);
+        let row = found.next()?;
+        found.next().is_none().then_some(row)
+    }
+    let Some(entity) = unique(entities, account_id) else {
+        return false;
+    };
+    let Some(sid) = conf.sub_account_id.as_deref() else {
+        return true;
+    };
+    let Some(child) = unique(&entity["children"], sid) else {
+        return false;
+    };
+    let (Some(plan), Some(version)) = (child["plan"].as_str(), child["version"].as_str()) else {
+        return false;
+    };
+    child["switch"] == "steady"
+        && valid_strategy_id(plan)
+        && valid_strategy_version(version)
+        && conf
+            .strategy_version_ref
+            .as_deref()
+            .and_then(|v| v.split_once("@v"))
+            == Some((plan, version))
+        && conf
+            .strategy_digest
+            .as_deref()
+            .is_some_and(|d| valid_hex64(d) && child["digest"] == d)
+        && conf
+            .binding_revision
+            .is_some_and(|rev| rev > 0 && child["bindingRevision"] == rev)
 }
 
 // The host has already issued the permit and committed the Live grant to the
@@ -2095,9 +2248,7 @@ fn confirmed_host_channel(
         || slot["configured"] != true
         || slot["armed"] != true
         || slot["simulated"] != false
-        || !slot["entities"]
-            .as_array()
-            .is_some_and(|items| items.iter().filter(|item| item["id"] == account_id).count() == 1)
+        || !confirmed_host_target(&slot["entities"], account_id, confirmation)
     {
         return false;
     }
@@ -2148,7 +2299,10 @@ fn verify_execution_confirmation(
     conf: &ExecutionModeConfirmation,
     entity: &models::EntityAccountView,
 ) -> Result<Value, (StatusCode, &'static str, &'static str)> {
-    if !alias(&conf.masked_account_id) || conf.masked_account_id != account_id {
+    if !alias(&conf.masked_account_id)
+        || conf.masked_account_id != account_id
+        || entity.account_id != account_id
+    {
         return Err((
             StatusCode::CONFLICT,
             "confirmation_mismatch",
@@ -2192,11 +2346,19 @@ fn verify_execution_confirmation(
                 "A strategy version must be bound before arming execution_enabled",
             ));
         };
-        if conf.strategy_version_ref.as_deref() != Some(actual_strategy) {
+        if sub.switch_state != "steady"
+            || opt_double_str(&sub.pending_strategy_ref).is_some()
+            || conf.strategy_version_ref.as_deref() != Some(actual_strategy)
+            || !conf.strategy_digest.as_deref().is_some_and(|digest| {
+                valid_hex64(digest) && opt_double_str(&sub.strategy_digest) == Some(digest)
+            })
+            || sub.binding_revision == 0
+            || conf.binding_revision != Some(sub.binding_revision)
+        {
             return Err((
                 StatusCode::CONFLICT,
                 "confirmation_mismatch",
-                "Confirmation strategy_version_ref does not match bound strategy",
+                "Read the current strategy version, digest and binding revision before confirming",
             ));
         }
         if !same_decimal(&conf.capital.0, &sub.allocated_capital) {
@@ -2215,11 +2377,14 @@ fn verify_execution_confirmation(
         };
         prof
     } else {
-        if conf.strategy_version_ref.is_some() {
+        if conf.strategy_version_ref.is_some()
+            || conf.strategy_digest.is_some()
+            || conf.binding_revision.is_some()
+        {
             return Err((
                 StatusCode::CONFLICT,
                 "confirmation_mismatch",
-                "Entity-level confirmation must not specify a sub-account strategy_version_ref",
+                "Entity-level confirmation must not specify a sub-account strategy binding",
             ));
         }
         if !same_decimal(&conf.capital.0, &entity.verified_capital) {
@@ -2316,7 +2481,8 @@ fn verify_execution_confirmation(
                 "Confirmation expires_ns does not match temporary Live grant expiry",
             ));
         }
-    } else if conf.live_grant_ref.is_some() || req.live_grant.is_some() {
+    } else if conf.live_grant_ref.is_some() || conf.expires_ns.is_some() || req.live_grant.is_some()
+    {
         return Err((
             StatusCode::BAD_REQUEST,
             "live_environment_required",
@@ -2329,6 +2495,8 @@ fn verify_execution_confirmation(
         "masked_account_id": conf.masked_account_id,
         "sub_account_id": conf.sub_account_id,
         "strategy_version_ref": conf.strategy_version_ref,
+        "strategy_digest": conf.strategy_digest,
+        "binding_revision": conf.binding_revision,
         "capital": canonical_decimal(&conf.capital.0).unwrap_or_default(),
         "risk_limits_digest": conf.risk_limits_digest,
         "max_order_notional": canonical_decimal(&conf.max_order_notional.0).unwrap_or_default(),
@@ -2441,6 +2609,13 @@ pub(crate) async fn set_execution_mode(
         );
     }
 
+    if req.mode != "execution_enabled" && req.live_grant.is_some() {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "live_grant_requires_enable",
+            "A temporary grant is only permitted when enabling execution",
+        );
+    }
     let managed = state.config.ops.managed();
     if managed && req.live_grant.is_some() {
         return api_error(
@@ -2482,6 +2657,8 @@ pub(crate) async fn set_execution_mode(
     let initial_meta = json!({
         "mode": req.mode,
         "has_confirmation": req.confirmation.is_some(),
+        "strategy_digest": req.confirmation.as_ref().and_then(|c| c.strategy_digest.as_deref()).filter(|d| valid_hex64(d)),
+        "binding_revision": req.confirmation.as_ref().and_then(|c| c.binding_revision),
         "has_live_grant": req.live_grant.is_some(),
     });
     let mut ctx = AuditContext {
@@ -2496,11 +2673,13 @@ pub(crate) async fn set_execution_mode(
         binding_version: req
             .confirmation
             .as_ref()
-            .and_then(|c| c.strategy_version_ref.clone()),
+            .and_then(|c| c.strategy_version_ref.clone())
+            .filter(|reference| valid_strategy_ref(reference)),
         risk_profile_version: req
             .confirmation
             .as_ref()
-            .map(|c| c.risk_limits_digest.clone()),
+            .map(|c| c.risk_limits_digest.clone())
+            .filter(|digest| valid_hex64(digest)),
         fence_version: None,
         confirmation_metadata: initial_meta,
     };
@@ -2510,39 +2689,38 @@ pub(crate) async fn set_execution_mode(
     if let Some(conf) = &req.confirmation
         && req.mode == "execution_enabled"
     {
-        match fetch_validated_detail(&state, &account_id).await {
-            Ok(detail) => {
-                match verify_execution_confirmation(&account_id, &req, conf, &detail.entity) {
-                    Ok(verified_meta) => {
-                        ctx.confirmation_metadata = verified_meta;
-                    }
-                    Err((status, code, msg)) => {
-                        match record_failed_confirmation(&state, &ctx, status, code).await {
-                            Ok(true) => {
-                                return api_error(
-                                    StatusCode::CONFLICT,
-                                    "idempotency_key_conflict",
-                                    "Idempotency-Key was already used for a different request",
-                                );
-                            }
-                            Err(err) => return db_unavailable_response(err),
-                            Ok(false) => {}
-                        }
-                        return api_error(status, code, msg);
-                    }
-                }
-            }
+        let detail = match fetch_validated_detail(&state, &account_id).await {
+            Ok(detail) => detail,
             Err(fault) => return fault.into_response(),
+        };
+        ctx.confirmation_metadata =
+            match verify_execution_confirmation(&account_id, &req, conf, &detail.entity) {
+                Ok(verified) => verified,
+                Err((status, code, message)) => {
+                    return reject_confirmation(&state, &ctx, status, code, message).await;
+                }
+            };
+        if let Some(digest) = &conf.strategy_digest
+            && let Err(response) = require_approval(&state, &ctx, digest).await
+        {
+            return response;
         }
     }
 
-    let writer = match begin_audit_intent(&state, &ctx).await {
+    let mut writer = match begin_audit_intent(&state, &ctx).await {
         Ok(IntentDecision::Replayed(snapshot)) => return Json(snapshot).into_response(),
         Ok(IntentDecision::NeedsReadBeforeRetry(retry)) => {
             let detail = match fetch_validated_detail(&state, &account_id).await {
                 Ok(detail) => detail,
                 Err(fault) => return fault.into_response(),
             };
+            if let Some(conf) = &req.confirmation
+                && req.mode == "execution_enabled"
+                && let Err((status, code, message)) =
+                    verify_execution_confirmation(&account_id, &req, conf, &detail.entity)
+            {
+                return api_error(status, code, message);
+            }
             {
                 let mode_matches = if let Some(sid) = req.sub_account_id.as_deref() {
                     detail
@@ -2572,6 +2750,44 @@ pub(crate) async fn set_execution_mode(
         Err(Err(err)) => return db_unavailable_response(err),
     };
 
+    // Initial confirmation also protects replays. For a new write re-read
+    // under the account writer lock: another key could have completed a
+    // same-version switch while the first check or approval lookup ran.
+    if let Some(conf) = &req.confirmation
+        && req.mode == "execution_enabled"
+        && req.sub_account_id.is_some()
+    {
+        let current = match fetch_validated_detail(&state, &account_id).await {
+            Ok(detail) => detail,
+            Err(fault) => {
+                let _ = append_audit_row(
+                    &mut writer,
+                    &ctx,
+                    "rejected",
+                    Some(i32::from(fault.status.as_u16())),
+                    fault.code(),
+                    None,
+                )
+                .await;
+                return fault.into_response();
+            }
+        };
+        if let Err((status, code, message)) =
+            verify_execution_confirmation(&account_id, &req, conf, &current.entity)
+        {
+            let _ = append_audit_row(
+                &mut writer,
+                &ctx,
+                "rejected",
+                Some(i32::from(status.as_u16())),
+                code,
+                None,
+            )
+            .await;
+            return api_error(status, code, message);
+        }
+    }
+
     let upstream_req = models::SetExecutionModeRequest {
         sub_account_id: req.sub_account_id.clone().map(Some),
         mode: req.mode.clone(),
@@ -2595,7 +2811,24 @@ pub(crate) async fn set_execution_mode(
         writer,
         &ctx,
         res,
-        |view| view.account_id == account_id && validate_entity_view(view),
+        |view| {
+            view.account_id == account_id
+                && validate_entity_view(view)
+                && (req.mode != "execution_enabled"
+                    || req.confirmation.as_ref().is_some_and(|conf| {
+                        verify_execution_confirmation(&account_id, &req, conf, view).is_ok()
+                            && req
+                                .sub_account_id
+                                .as_deref()
+                                .map_or(view.execution_enabled, |sid| {
+                                    view.sub_accounts.iter().any(|sub| {
+                                        sub.sub_account_id == sid
+                                            && sub.execution_enabled
+                                            && sub.execution_mode == "execution_enabled"
+                                    })
+                                })
+                    }))
+        },
         |view, settled| {
             if let Some(sid) = req.sub_account_id.as_deref() {
                 if let Some(sub) = view.sub_accounts.iter().find(|s| s.sub_account_id == sid) {
@@ -2691,21 +2924,19 @@ pub(crate) async fn strategy_switch(
             "Invalid sub_account_id, operator, or switch action",
         );
     }
-    if req.action == "begin" {
-        let Some(st) = &req.new_strategy else {
-            return api_error(
-                StatusCode::BAD_REQUEST,
-                "invalid_strategy_binding",
-                "new_strategy is required when action is 'begin'",
-            );
-        };
-        if !st.valid() {
-            return api_error(
-                StatusCode::BAD_REQUEST,
-                "invalid_strategy_binding",
-                "Invalid new_strategy identifier, version, or digest",
-            );
-        }
+    if req.binding_revision == 0 {
+        return api_error(
+            StatusCode::CONFLICT,
+            "switch_state_changed_read_first",
+            "Confirm the current binding revision before handoff",
+        );
+    }
+    if !req.new_strategy.valid() {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_strategy_binding",
+            "Specify the current binding revision and new strategy identifier, version and digest",
+        );
     }
     if req.action == "complete"
         && !matches!(
@@ -2720,27 +2951,10 @@ pub(crate) async fn strategy_switch(
         );
     }
 
+    let expected_ref = req.new_strategy.version_ref();
     let request_sha256 = match sha256_json("strategy_switch", &account_id, &req) {
         Ok(h) => h,
         Err(resp) => return resp.into_response(),
-    };
-    // Bind complete/abort to the actual pending strategy before writing. A
-    // timeout must never allow a replay against a different pending switch.
-    let expected_ref = if req.action == "begin" {
-        req.new_strategy
-            .as_ref()
-            .map(GatewayStrategyBindingSpec::version_ref)
-    } else {
-        let detail = match fetch_validated_detail(&state, &account_id).await {
-            Ok(detail) => detail,
-            Err(fault) => return fault.into_response(),
-        };
-        detail
-            .entity
-            .sub_accounts
-            .iter()
-            .find(|s| s.sub_account_id == req.sub_account_id)
-            .and_then(|s| opt_double_str(&s.pending_strategy_ref).map(str::to_owned))
     };
     let ctx = AuditContext {
         idempotency_key,
@@ -2751,46 +2965,55 @@ pub(crate) async fn strategy_switch(
         target_sub_account_id: req.sub_account_id.clone(),
         action_kind: "strategy_switch",
         request_sha256,
-        binding_version: expected_ref.clone(),
+        binding_version: Some(expected_ref.clone()),
         risk_profile_version: None,
         fence_version: None,
         confirmation_metadata: json!({
             "switch_action": req.action,
             "handoff_mode": req.handoff_mode,
+            "strategy_digest": req.new_strategy.strategy_digest,
+            "binding_revision": req.binding_revision,
         }),
     };
 
-    let writer = match begin_audit_intent(&state, &ctx).await {
+    if req.action != "abort"
+        && let Err(response) =
+            require_approval(&state, &ctx, &req.new_strategy.strategy_digest).await
+    {
+        return response;
+    }
+    let current_target = |entity: &models::EntityAccountView| {
+        entity.sub_accounts.iter().any(|sub| {
+            sub.sub_account_id == req.sub_account_id
+                && sub.binding_revision == req.binding_revision
+                && if req.action == "begin" {
+                    sub.switch_state == "steady"
+                        && opt_double_str(&sub.pending_strategy_ref).is_none()
+                        && opt_double_str(&sub.strategy_version_ref).is_some()
+                        && opt_double_str(&sub.strategy_digest).is_some()
+                } else {
+                    sub.switch_state != "steady"
+                        && opt_double_str(&sub.pending_strategy_ref) == Some(&expected_ref)
+                }
+        })
+    };
+    let stale_switch = || {
+        api_error(
+            StatusCode::CONFLICT,
+            "switch_state_changed_read_first",
+            "Read the current binding revision and verify the exact pending strategy before handoff",
+        )
+    };
+    let mut writer = match begin_audit_intent(&state, &ctx).await {
         Ok(IntentDecision::Replayed(snapshot)) => return Json(snapshot).into_response(),
         Ok(IntentDecision::NeedsReadBeforeRetry(retry)) => {
             let detail = match fetch_validated_detail(&state, &account_id).await {
                 Ok(detail) => detail,
                 Err(fault) => return fault.into_response(),
             };
-            let safe_to_submit = detail
-                .entity
-                .sub_accounts
-                .iter()
-                .find(|s| s.sub_account_id == req.sub_account_id)
-                .is_some_and(|sub| {
-                    if req.action == "begin" {
-                        sub.switch_state == "steady"
-                            && opt_double_str(&sub.pending_strategy_ref).is_none()
-                            && opt_double_str(&sub.strategy_version_ref) != retry.binding.as_deref()
-                    } else {
-                        retry.binding.is_some()
-                            && retry.binding == expected_ref
-                            && opt_double_str(&sub.pending_strategy_ref) == retry.binding.as_deref()
-                    }
-                });
-            if !safe_to_submit {
-                // Detail does not expose day_start_equity, pending digest or
-                // the original order snapshot. Never invent a switch receipt.
-                return api_error(
-                    StatusCode::CONFLICT,
-                    "switch_state_changed_read_first",
-                    "Switch state changed. Inspect the account detail before issuing another switch",
-                );
+            if retry.binding.as_deref() != Some(&expected_ref) || !current_target(&detail.entity) {
+                // Account detail cannot reconstruct the original order snapshot.
+                return stale_switch();
             }
             match retry.record(&state, &ctx, None).await {
                 Ok(writer) => Some(writer),
@@ -2802,15 +3025,71 @@ pub(crate) async fn strategy_switch(
         Err(Err(err)) => return db_unavailable_response(err),
     };
 
+    // The existing Finance detail has only the pending version label. Check
+    // the matching begin receipt under the account writer lock. A superseded
+    // or missing receipt cannot attest to an exact strategy.
+    let detail = match fetch_validated_detail(&state, &account_id).await {
+        Ok(detail) => detail,
+        Err(fault) => {
+            let _ = append_audit_row(
+                &mut writer,
+                &ctx,
+                "rejected",
+                Some(i32::from(fault.status.as_u16())),
+                fault.code(),
+                None,
+            )
+            .await;
+            return fault.into_response();
+        }
+    };
+    let verified = if !current_target(&detail.entity) {
+        false
+    } else if req.action == "begin" {
+        true
+    } else if let Some(conn) = writer.as_mut() {
+        let result: Result<Option<Value>, sqlx::Error> = sqlx::query_scalar(
+            "SELECT response_snapshot FROM app.subaccount_execution_audit
+             WHERE target_account_id = $1 AND target_sub_account_id = $2
+               AND action_kind = 'strategy_switch' AND phase IN ('succeeded','reconciled')
+               AND confirmation_metadata->>'switch_action' = 'begin'
+             ORDER BY audit_id DESC LIMIT 1",
+        )
+        .bind(&account_id)
+        .bind(&req.sub_account_id)
+        .fetch_optional(&mut **conn)
+        .await
+        .map(Option::flatten);
+        match result {
+            Ok(value) => value.is_some_and(|prior| {
+                prior["pending_strategy_ref"] == expected_ref
+                    && prior["pending_strategy_digest"] == req.new_strategy.strategy_digest
+                    && prior["binding_revision"] == req.binding_revision
+            }),
+            Err(err) => return db_unavailable_response(err),
+        }
+    } else {
+        false
+    };
+    if !verified {
+        let _ = append_audit_row(
+            &mut writer,
+            &ctx,
+            "rejected",
+            Some(409),
+            "switch_state_changed_read_first",
+            None,
+        )
+        .await;
+        return stale_switch();
+    }
+
     let sub_id_expected = req.sub_account_id.clone();
     let upstream_req = models::StrategySwitchRequest {
         sub_account_id: req.sub_account_id,
-        action: req.action,
+        action: req.action.clone(),
         operator: req.operator,
-        new_strategy: req
-            .new_strategy
-            .as_ref()
-            .map(|s| Some(Box::new(s.to_finance_model()))),
+        new_strategy: Some(Some(Box::new(req.new_strategy.to_finance_model()))),
         handoff_mode: req.handoff_mode.map(Some),
     };
     let res = state
@@ -2825,7 +3104,26 @@ pub(crate) async fn strategy_switch(
         writer,
         &ctx,
         res,
-        |view| validate_switch_view(view, &account_id, &sub_id_expected),
+        |view| {
+            validate_switch_view(view, &account_id, &sub_id_expected)
+                && !view.execution_enabled
+                && match req.action.as_str() {
+                    "begin" => {
+                        view.switch_state != "steady"
+                            && view.binding_revision == req.binding_revision
+                            && opt_double_str(&view.pending_strategy_ref) == Some(&expected_ref)
+                            && opt_double_str(&view.pending_strategy_digest)
+                                == Some(&req.new_strategy.strategy_digest)
+                    }
+                    "complete" => {
+                        view.switch_state == "steady"
+                            && view.execution_mode == "signal_only"
+                            && opt_double_str(&view.active_strategy_ref) == Some(&expected_ref)
+                            && req.binding_revision.checked_add(1) == Some(view.binding_revision)
+                    }
+                    _ => view.switch_state == "steady",
+                }
+        },
         |view, settled| {
             let strat = opt_double_str(&view.active_strategy_ref)
                 .or_else(|| opt_double_str(&view.pending_strategy_ref))
@@ -3201,6 +3499,20 @@ mod tests {
     }
 
     #[test]
+    fn account_strategy_selection_and_permit_require_named_fields() {
+        let strategy = json!(["trend", "1", "a".repeat(64)]);
+        let binding = json!({"target":"sub_account","sub_account_id":"alpha","strategy":strategy});
+        let switch = json!({"action":"complete","operator":"admin","sub_account_id":"alpha",
+            "binding_revision":1,"new_strategy":strategy,"handoff_mode":"retain_legacy"});
+        let permit = json!({"mode":"execution_enabled","live_grant":["admin",10,100]});
+        assert!(serde_json::from_str::<GatewayBindingRequest>(&binding.to_string()).is_err());
+        assert!(serde_json::from_str::<GatewayStrategySwitchRequest>(&switch.to_string()).is_err());
+        assert!(
+            serde_json::from_str::<GatewaySetExecutionModeRequest>(&permit.to_string()).is_err()
+        );
+    }
+
+    #[test]
     fn portfolio_decimal_rejects_json_numbers_and_floats() {
         let ok: Result<GatewayAllocationRequest, _> =
             serde_json::from_str(r#"{"mode":"fixed","allocations":{"alpha_sub":"25000.50"}}"#);
@@ -3361,6 +3673,7 @@ mod tests {
             "steady".into(),
         );
         sub.strategy_version_ref = Some(Some("alpha_trend@v1.0.0".into()));
+        sub.strategy_digest = Some(Some("a".repeat(64)));
         sub.risk_profile = Some(Some(Box::new(prof.clone())));
         let conn = models::EntityConnectionView::new(true, true, "connected".into(), "ibkr".into());
         let rec = models::EntityReconciliationView::new(
@@ -3403,6 +3716,8 @@ mod tests {
             masked_account_id: "live_main".into(),
             sub_account_id: Some("alpha_sub".into()),
             strategy_version_ref: Some("alpha_trend@v1.0.0".into()),
+            strategy_digest: Some("a".repeat(64)),
+            binding_revision: Some(1),
             capital: PortfolioDecimal("40000.00".into()),
             risk_limits_digest: digest,
             max_order_notional: PortfolioDecimal("10000.00".into()),
@@ -3437,7 +3752,26 @@ mod tests {
             issued_ns: issued,
             ttl_ns: ttl,
         });
-        assert!(verify_execution_confirmation("live_main", &req, &live_conf, &entity).is_ok());
+        let metadata =
+            verify_execution_confirmation("live_main", &req, &live_conf, &entity).unwrap();
+        assert_eq!(metadata["binding_revision"], 1);
+        assert_eq!(metadata["strategy_digest"], "a".repeat(64));
+        for (digest, revision) in [
+            (Some("b".repeat(64)), Some(1)),
+            (Some("a".repeat(64)), Some(2)),
+            (None, Some(1)),
+            (Some("a".repeat(64)), None),
+        ] {
+            let mut stale = live_conf.clone();
+            stale.strategy_digest = digest;
+            stale.binding_revision = revision;
+            assert_eq!(
+                verify_execution_confirmation("live_main", &req, &stale, &entity)
+                    .unwrap_err()
+                    .1,
+                "confirmation_mismatch"
+            );
+        }
 
         let mut expired = req.clone();
         expired.live_grant.as_mut().unwrap().issued_ns -= 2 * ttl;
@@ -3524,6 +3858,44 @@ mod tests {
             &mut confirmation,
             now
         ));
+        confirmation.sub_account_id = Some("alpha".into());
+        confirmation.strategy_version_ref = Some("trend@v2".into());
+        confirmation.strategy_digest = Some("a".repeat(64));
+        confirmation.binding_revision = Some(1);
+        let child = json!({"id":"alpha","plan":"trend","version":"2","digest":"a".repeat(64),
+                           "bindingRevision":1,"switch":"steady"});
+        channels["paper"]["entities"][0]["children"] = json!([child]);
+        assert!(confirmed_host_channel(
+            &channels,
+            "paper-a",
+            &mut confirmation,
+            now
+        ));
+        for (field, value) in [
+            ("id", json!("other")),
+            ("plan", json!("different")),
+            ("version", json!("3")),
+            ("digest", json!("b".repeat(64))),
+            ("bindingRevision", json!(2)),
+            ("switch", json!("awaiting_handoff")),
+        ] {
+            let mut invalid = channels.clone();
+            invalid["paper"]["entities"][0]["children"][0][field] = value;
+            assert!(
+                !confirmed_host_channel(&invalid, "paper-a", &mut confirmation, now),
+                "{field}"
+            );
+        }
+        for children in [json!([]), json!([child, child])] {
+            let mut invalid = channels.clone();
+            invalid["paper"]["entities"][0]["children"] = children;
+            assert!(!confirmed_host_channel(
+                &invalid,
+                "paper-a",
+                &mut confirmation,
+                now
+            ));
+        }
         channels["paper"]["armed"] = json!(false);
         assert!(!confirmed_host_channel(
             &channels,

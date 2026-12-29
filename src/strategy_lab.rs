@@ -1,4 +1,6 @@
-//! Offline experiments, local signals and controls for a pre-bound execution worker.
+//! Private experiments, account strategy projections and legacy window controls.
+mod account_strategies;
+pub(crate) use account_strategies::{ACCOUNT_STRATEGIES, approved_strategy};
 mod execution;
 pub(crate) use execution::{EXECUTION, EXECUTION_HINT, START, STOP};
 mod keys;
@@ -38,6 +40,7 @@ pub(crate) fn routes() -> Router<AppState> {
         .route(BACKTEST, post(backtest))
         .route(ACTIVATE, post(activate))
         .route(DEACTIVATE, post(deactivate))
+        .route(ACCOUNT_STRATEGIES, get(account_strategies::read))
         .route(EXECUTION, get(execution::state))
         .route(START, post(execution::start))
         .route(STOP, post(execution::stop))
@@ -53,6 +56,7 @@ pub(crate) fn routes() -> Router<AppState> {
         backtest,
         activate,
         deactivate,
+        account_strategies::read,
         execution::state,
         execution::start,
         execution::stop
@@ -69,6 +73,7 @@ enum Action {
     Backtest,
     Activate,
     Deactivate,
+    AccountStrategies,
     Execution,
     Start,
     StartPaper,
@@ -84,6 +89,7 @@ impl Action {
             Self::Backtest => "backtest",
             Self::Activate => "activate",
             Self::Deactivate => "deactivate",
+            Self::AccountStrategies => "account-strategies",
             Self::Execution => "execution",
             Self::Start | Self::StartPaper => "execution-start",
             Self::Stop => "execution-stop",
@@ -255,7 +261,7 @@ fn write_input<T: Serialize + DeserializeOwned>(
 }
 
 #[utoipa::path(get,path="/api/v1/strategy-lab",operation_id="strategyLabCatalog",security(("adminBearer"=[]),("adminSession"=[])),
-    description="Private strategy catalog. Activation selects local signals only. No orders are submitted.",
+    description="Private research catalog. The active preview is not the list of approved account strategies.",
     responses((status=200,body=LabCatalog),(status=401,body=ErrorBody),(status=403,body=ErrorBody),
     (status=422,body=ErrorBody),(status=429,body=ErrorBody),(status=502,body=ErrorBody),
     (status=503,body=ErrorBody),(status=504,body=ErrorBody)))]
@@ -300,7 +306,7 @@ async fn backtest(
 }
 
 #[utoipa::path(post,path="/api/v1/strategy-lab/activate",operation_id="strategyLabActivate",security(("adminBearer"=[]),("adminSession"=[])),
-    description="Select one verified result for local signals. Requires explicit confirmation. Never authorizes or submits broker orders.",
+    description="Select this exact verified run for local signals and account binding. Never authorizes or submits orders.",
     params(("Idempotency-Key"=String,Header,description="Stable idempotency key (1..128 visible ASCII characters)"),
         ("Origin"=Option<String>,Header,description="Required with the session cookie: configured HTTPS origin or matching HTTP loopback origin. With a bearer, if sent, must match the configured HTTPS origin"),
         ("X-CSRF-Token"=Option<String>,Header,description="Required with the session cookie")),
@@ -332,7 +338,7 @@ async fn activate(
 }
 
 #[utoipa::path(post,path="/api/v1/strategy-lab/deactivate",operation_id="strategyLabDeactivate",security(("adminBearer"=[]),("adminSession"=[])),
-    description="Stop the specified active local signal. Requires explicit confirmation. Never authorizes or submits broker orders.",
+    description="Withdraw this exact run without switching accounts or submitting orders. Other selected runs remain eligible.",
     params(("Idempotency-Key"=String,Header,description="Stable idempotency key (1..128 visible ASCII characters)"),
         ("Origin"=Option<String>,Header,description="Required with the session cookie: configured HTTPS origin or matching HTTP loopback origin. With a bearer, if sent, must match the configured HTTPS origin"),
         ("X-CSRF-Token"=Option<String>,Header,description="Required with the session cookie")),

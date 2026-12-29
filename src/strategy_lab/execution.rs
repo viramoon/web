@@ -1,5 +1,5 @@
-//! The host chooses the execution binding. A holder can confirm that exact
-//! binding or stop it, but cannot supply a new one or place an order.
+//! Legacy single-window controls. Their revision is an opaque hash, distinct
+//! from the integer revision of an account binding.
 use super::{
     Action, Failure, LabBody, invoke,
     wire::{id, sha, version},
@@ -169,7 +169,7 @@ impl LabExecution {
 }
 
 #[utoipa::path(get,path="/api/v1/strategy-lab/execution",operation_id="strategyLabExecution",security(("adminBearer"=[]),("adminSession"=[])),
-    description="Read the host binding, current execution state and last receipt. Local research signals are independent.",
+    description="Read a legacy simulate or Paper window and its last receipt. This is not an account switch or execution permit.",
     responses((status=200,body=LabExecution),(status=401,body=ErrorBody),(status=403,body=ErrorBody),
     (status=409,body=ErrorBody),(status=422,body=ErrorBody),(status=429,body=ErrorBody),
     (status=502,body=ErrorBody),(status=503,body=ErrorBody),(status=504,body=ErrorBody)))]
@@ -211,7 +211,7 @@ async fn change(
 }
 
 #[utoipa::path(post,path="/api/v1/strategy-lab/execution/start",operation_id="strategyLabExecutionStart",security(("adminBearer"=[]),("adminSession"=[])),
-    description="Start a pre-approved host binding. The confirmation is not an order or a grant.",
+    description="Confirm an existing legacy window only. New account strategies use the sub-account binding and mode controls.",
     params(("Idempotency-Key"=String,Header,description="Stable idempotency key (1..128 visible ASCII characters)"),
         ("Origin"=Option<String>,Header,description="Required with the session cookie: configured HTTPS origin or matching HTTP loopback origin. With a bearer, if sent, must match the configured HTTPS origin"),
         ("X-CSRF-Token"=Option<String>,Header,description="Required with the session cookie")),
@@ -230,7 +230,7 @@ pub(super) async fn start(
 }
 
 #[utoipa::path(post,path="/api/v1/strategy-lab/execution/stop",operation_id="strategyLabExecutionStop",security(("adminBearer"=[]),("adminSession"=[])),
-    description="Stop the matching host binding. Does not cancel orders or liquidate positions.",
+    description="Stop the matching legacy window. Does not cancel orders or liquidate positions.",
     params(("Idempotency-Key"=String,Header,description="Stable idempotency key (1..128 visible ASCII characters)"),
         ("Origin"=Option<String>,Header,description="Required with the session cookie: configured HTTPS origin or matching HTTP loopback origin. With a bearer, if sent, must match the configured HTTPS origin"),
         ("X-CSRF-Token"=Option<String>,Header,description="Required with the session cookie")),

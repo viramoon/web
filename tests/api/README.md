@@ -77,4 +77,11 @@ W2a 的路由测试使用合成标的、临时管理员凭据和内存路由，�
 
 配套设置 `WEB_BIN` 与 `FINANCE_BIN` 指向当前构建的绝对路径，运行 `python3 -B tests/api/subaccounts_finance.py`。在临时 PostgreSQL、Finance 隔离账本与本机回环端口核对账户开关的四种组合、合法空列表、未成交信号和合成 Paper 确认。不连接券商。网关异常响应和超时另用 `python3 -B tests/api/subaccounts_and_fence.py` 验证。
 
-`python3 -B tests/api/subaccounts_recovery.py` 仅使用临时 PostgreSQL 和本地假上游，验证并发同键、外层取消、写入终态失败、确认变化和部分绑定时的原回执恢复。
+`python3 -B tests/api/subaccounts_recovery.py` 仅使用临时 PostgreSQL 和本地假上游，验证并发同键、同账户不同键、外层取消、写入终态失败、确认变化和部分绑定时的原回执恢复。
+
+在与当前 Finance 版本匹配的 Python 环境中，保留上述两个二进制路径并运行以下离线联测。使用 Finance 的 `AccountWorker` 合成夹具和同一发布目录下的主机启动器，启动器所用的运行环境也应来自同一版 Finance。测试复用真实 Web HTTP、临时 PostgreSQL、Finance 私有账本和账户执行循环，使用合成时钟、行情、授权和券商替身。覆盖空账户选用、异通道同一策略、同版本不同摘要的交接、过期确认、重复启动、独立止损和撤销。不会启动真实主机或连接券商。
+
+```sh
+python3 -B tests/api/account_strategies.py --finance "$RELEASE/finance" \
+  --launcher "$RELEASE/fertile/scripts/strategy-lab-python"
+```

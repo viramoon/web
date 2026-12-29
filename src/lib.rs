@@ -395,6 +395,7 @@ async fn check_access(State(s): State<AppState>, req: Request, next: Next) -> Re
             | strategy_lab::FEEDBACK
             | strategy_lab::CATALOG
             | strategy_lab::EXECUTION
+            | strategy_lab::ACCOUNT_STRATEGIES
             | decisions::SIGNALS,
         ) => s.write_access.authorize_stream(headers, false),
         (&Method::GET | &Method::HEAD, path) if subaccounts::is_read_route(path) => {
@@ -543,6 +544,7 @@ async fn request_controls(State(s): State<AppState>, mut req: Request, next: Nex
                 | strategy_lab::BACKTEST
                 | strategy_lab::ACTIVATE
                 | strategy_lab::DEACTIVATE
+                | strategy_lab::ACCOUNT_STRATEGIES
                 | strategy_lab::EXECUTION
                 | strategy_lab::START
                 | strategy_lab::STOP

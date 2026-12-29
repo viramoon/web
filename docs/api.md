@@ -80,18 +80,20 @@ GET /api/v1/backtests/sample 使用锁定版本的 finance 客户端转发回测
 
 - `GET /api/v1/accounts/subaccounts`（可选 `account`、`environment=simulate|paper|live`）与 `GET /api/v1/accounts/subaccounts/{account_id}`：并排返回 Paper 与 Live 实体账户视图（脱敏别名、连接与预检状态、已核验本金 `verified_capital`、已分配/未分配/预留/可用现金、策略与父子风控配置版本摘要、最新信号、父子双层事前风控占用 `risk_utilization` 与阻断原因、执行状态 `disabled | signal_only | execution_enabled`、协调母单与在途预留单、最近分摊成交、`external_unassigned` 手工交易隔离项及 Paper+Live 对账状态 `reconciliation`）。详情额外返回 `signal_hypothetical`、`backtest`、`simulation`、`paper`、`live` 五桶归因：`signal_hypothetical` 恒定 `counts_toward_realized_pnl: false` 且 `net_realized_pnl: null`，绝不把未成交信号计入已实现收益；手续费、行情或对账未完备时标记 `completeness_status: "unknown"`、`net_realized_pnl: null` 并列出 `unknown_reasons`。未启用账户功能时总览返回 `200` 与 `state: "disconnected"`，详情返回 `404`。
 - `POST /api/v1/accounts/subaccounts/{account_id}/allocations`（必填 `Idempotency-Key`）：创建或更新虚拟子账户的定额（`fixed`）或比例（`ratios`，可选 `quantum`）资金分配。新建虚拟子账户默认 `execution_mode: "disabled"`、`execution_enabled: false`。超额分配或低于在途预留加锁仓成本时分别返回 `409 over_allocation`、`409 allocation_below_committed`。
-- `POST /api/v1/accounts/subaccounts/{account_id}/bindings`（必填 `Idempotency-Key`）：为实体账户绑定父级版本化风控配置，或为虚拟子账户绑定子级风控配置与策略版本（支持 `dry_run: true` 预检）。强制核验父子风控支配约束（子限额放松父限额或超出分配资金返回 `409 parent_child_dominance_violation`）；首次绑定策略自动进入 `signal_only`（`execution_enabled: false`），已有活动策略时要求走策略切换状态机（`409 strategy_switch_required`）。
-- `POST /api/v1/execution/subaccounts/{account_id}/mode`（必填 `Idempotency-Key`）：在 `disabled`、`signal_only`、`execution_enabled` 间切换。降级至 `disabled` 或 `signal_only` 无需确认载荷；启用 `execution_enabled` 必须在 `confirmation` 中显式提交与当前上游预检状态逐项一致的确认摘要（`environment`、`masked_account_id`、可选 `sub_account_id` 与 `strategy_version_ref`、精确十进制 `capital`、当前绑定风控 `risk_limits_digest` 及 `max_order_notional`/`max_gross_exposure`/`max_daily_loss`/`max_drawdown_bps`），不一致返回 `409 confirmation_mismatch` 且不向上游转发。`live` 环境额外要求预授权短期临时授权引用 `live_grant_ref` 与精确匹配的 `expires_ns`（最长 8 小时）；Web 绝不接收或保存原始 IBKR 密码，重启绝不自动开启 Live。
-- `POST /api/v1/execution/subaccounts/{account_id}/strategy-switch`（必填 `Idempotency-Key`）：执行安全策略切换状态机（`begin`、`complete`、`abort`）。`begin` 立即暂停旧绑定新单并返回 `in_flight_orders`、`residual_positions` 及保留中的当日风控占用；在途单未结清前 `complete` 返回 `409 in_flight_orders_pending`；结清后按显式 `handoff_mode`（`retain_legacy` 隔离保留旧仓或 `transfer_to_new_binding` 移交新绑定）递增 `binding_revision` 并落入 `signal_only`（`execution_enabled: false`），不静默平仓、不重复开仓、不重放旧信号、不重置当日风控配额。
+- `POST /api/v1/accounts/subaccounts/{account_id}/bindings`（必填 `Idempotency-Key`）：为实体账户绑定父级版本化风控配置，或为虚拟子账户绑定子级风控配置与策略版本（支持 `dry_run: true` 预检）。强制核验父子风控支配约束（子限额放松父限额或超出分配资金返回 `409 parent_child_dominance_violation`）；首次绑定策略自动进入 `signal_only`（`execution_enabled: false`），已有策略只接受原三元组的重试，其他目标须走策略切换状态机（`409 strategy_switch_required`）。
+- `POST /api/v1/execution/subaccounts/{account_id}/mode`（必填 `Idempotency-Key`）：在 `disabled`、`signal_only`、`execution_enabled` 间切换。降级至 `disabled` 或 `signal_only` 无需确认载荷。夹带 `live_grant` 返回 `400 live_grant_requires_enable`。启用 `execution_enabled` 必须在 `confirmation` 中显式提交与当前上游预检状态逐项一致的确认摘要（`environment`、`masked_account_id`、子账户必填的 `sub_account_id`、`strategy_version_ref`、`strategy_digest` 和正整数 `binding_revision`、精确十进制 `capital`、当前绑定风控 `risk_limits_digest` 及 `max_order_notional`/`max_gross_exposure`/`max_daily_loss`/`max_drawdown_bps`），不一致返回 `409 confirmation_mismatch` 且不向上游转发。`live` 环境额外要求预授权短期临时授权引用 `live_grant_ref` 与精确匹配的 `expires_ns`（最长 8 小时）；Web 绝不接收或保存原始 IBKR 密码，重启绝不自动开启 Live。
+- `POST /api/v1/execution/subaccounts/{account_id}/strategy-switch`（必填 `Idempotency-Key`）：执行安全策略切换状态机（`begin`、`complete`、`abort`）。三种动作都提交当前正整数 `binding_revision` 和完整目标 `new_strategy`，其中包括 ID、版本和摘要。仅已绑定并处于 `steady` 时可发起。完成和中止时，目标应与 `pending_strategy_ref`、`pending_strategy_digest` 及原修订号完全一致。收到 `409 switch_state_changed_read_first` 先读详情并重新确认。`begin` 立即暂停旧绑定新单并返回 `in_flight_orders`、`residual_positions` 及保留中的当日风控占用；在途单未结清前 `complete` 返回 `409 in_flight_orders_pending`；结清后按显式 `handoff_mode`（`retain_legacy` 隔离保留旧仓或 `transfer_to_new_binding` 移交新绑定）递增 `binding_revision` 并落入 `signal_only`（`execution_enabled: false`），不静默平仓、不重复开仓、不重放旧信号、不重置当日风控配额。即使目标审批已撤销，仍可确认中止并回到原绑定的 `signal_only`，历史上无原绑定时回到 `disabled`。完成与中止均清除旧信号并推进修订号，须重新确认才能启用。
 - `POST /api/v1/execution/stop-new-orders`（`Idempotency-Key` 可选，紧急一键触发省略时由网关自动生成）：随时可用的三级 `stop_new_orders` 停发新单围栏（`sub_account`、`entity`、`global`，支持 `trigger` / `clear` 与 `allow_close_only`），响应同时返回生效围栏、当前仍在途未结订单 `in_flight_open_orders` 与残余持仓 `remaining_positions`（明确区分停发新单与撤单/平仓）。
 
 - `GET /api/v1/accounts/subaccounts/audit`：只读执行控制审计台账，见下文[审计台账读取](#审计台账读取)。路径段 `audit` 为保留字，不能作为 `{account_id}` 读取。
 
 每次受控写请求先在 PostgreSQL `app.subaccount_execution_audit` 追加 `intent`，结算后追加最终状态、版本与确认元数据。相同 `Idempotency-Key` 与相同载荷在已成功结算后重放原结果而不重复调用上游；不同目标或载荷复用同一幂等键返回 `409 idempotency_key_conflict`。若上游写超时，网关记录 `timeout_unknown` 并返回 `504 finance_timeout` 与明确回读路径；调用方应先读取 `GET /api/v1/accounts/subaccounts/{account_id}`（或总览）核实状态，且同键重试时网关也会先回读上游实际状态，回读失败不会再次提交，回读成功后由同一幂等键串行决定是否重试。比例分配按 Finance 的资金和最小单位精确向下取整。能核实已落账并恢复完整结果时，追加 `reconciled` 后返回 `200`。若策略切换状态已有变化或已观察到目标围栏状态，缺少原始回执时返回 `409`，应核对详情和在途单。相同键的冲突记录不覆盖原结果。
 
-执行模式重放也要重新核对当前确认。若资本等字段已变化，返回 `409 confirmation_mismatch`，保留原操作终态和回执。核对再次一致时可同键重放。绑定回执恢复仅核实并返回原请求指定的字段，未提交的策略或风控字段仍为 `null`。
+启用子账户前及重放时，Web 核对最近账本中的实体、通道、子账户、资金、风控、策略版本、完整摘要和绑定修订号，拒绝切换中的目标。Web 将版本引用、摘要和修订号一并交给 Finance，再由其在写事务内核对。受管主机还须核对已授权通道和目标子账户，不符返回 `403 host_channel_mismatch`。实体级确认不带三项策略字段。若资本、策略参数或修订号已变化，返回 `409 confirmation_mismatch`，保留原操作终态和回执。核对再次一致时可同键重放。绑定回执恢复仅核实并返回原请求指定的字段，未提交的策略或风控字段仍为 `null`。
 
 原写入者仍持有数据库会话锁时，同键请求返回 `409 write_in_progress_read_first`。若外层超时取消请求，或 Finance 已确认成功而网关未能保存回执（`503 audit_outcome_unknown`），先回读账户状态，再携原键和原请求核对。对已失去写入者的 `intent`，网关仅允许核实后结算。证据不足时返回 `409 write_outcome_unknown_read_first`，不会再次提交。
+
+配置了私有实验室时，策略绑定、预检、开始与完成换绑、启用子账户均须命中[账户策略目录](#账户策略与执行回执)的完整三元组。审批撤销或摘要不存在返回 `409 strategy_approval_required`。查询失败时停止这些写入，仍允许降级、停发新单或中止换绑。未配实验室的旧账本保留原有管理路径，不能据此推断策略可以执行。
 
 策略绑定、预检与换绑按 `strategy_id`（最多 79 个 ASCII 字符）和 `strategy_version`（最多 32 个 ASCII 字符）分别校验。组合引用 `ID@v版本` 最长 113 个字符，当前、待交接、保留旧仓及历史记录均按此规则回读。超过任一分段上限的写入返回 400。金额字符串的整数部分最多 48 位，除零外不得有前导零，小数部分如存在须为 1 至 32 位。精度超限时拒绝请求。
 
@@ -178,19 +180,32 @@ finance 未发布已批准计划（缺少 `read-v1.json` 或许可不满足本�
 | GET `/api/v1/strategy-lab/studies` | 读取已发布的研究问题、轮次、验证结果、证据和模型摘要 | 按轮次摘要核对预期、方法、反例及前后轮关联，空列表表示尚无记录 |
 | GET `/api/v1/strategy-lab/feedback` | 汇总框架、数据核查与纯行情请求进度 | 核对仍受阻、已续做、计划期限和已验证的交易日数 |
 | POST `/api/v1/strategy-lab/backtest` | 提交 `strategy_id`、`version` 与完整 `config`，只用主机已配置的数据 | 核对 `run_id`、原参数、指标、因子五分组和验证段夏普。缺失指标为 `null` |
-| POST `/api/v1/strategy-lab/activate` | 对用户选定的版本和 `run_id` 显式确认，启用本机信号 | 返回 `active`，重新读取目录核对当前 `run_id` |
-| POST `/api/v1/strategy-lab/deactivate` | 显式确认停止指定版本的本机信号 | 返回 `inactive`，重新读取目录确认已停用 |
-| GET `/api/v1/strategy-lab/execution` | 查看主机预先绑定的策略、运行、通道、当前状态和最近一次执行回执 | 未绑定时 `status=unbound`，标识和回执为 `null` |
-| POST `/api/v1/strategy-lab/execution/start` | 确认启动主机已核准的绑定 | 检查 `enabled` 与新的 `binding_revision`。等到执行进程生成回执后再核对成交 |
+| POST `/api/v1/strategy-lab/activate` | 确认选用指定版本和 `run_id` | 返回 `active`，核对账户策略目录中的完整摘要 |
+| POST `/api/v1/strategy-lab/deactivate` | 撤销指定版本和 `run_id` 的选用 | 返回 `inactive`，重新读目录确认指定摘要已移除 |
+| GET `/api/v1/strategy-lab/account-strategies` | 只读账户可选策略、输入标的与最近回执 | 核对通道、实体、子账户、策略版本、摘要和修订号 |
+| GET `/api/v1/strategy-lab/execution` | 查看历史独立窗口预先绑定的策略、运行、通道、当前状态和最近一次执行回执 | 未绑定时 `status=unbound`，标识和回执为 `null` |
+| POST `/api/v1/strategy-lab/execution/start` | 兼容原有独立窗口的启动确认 | 检查 `enabled` 与新的 `binding_revision`。等到执行进程生成回执后再核对成交 |
 | POST `/api/v1/strategy-lab/execution/stop` | 确认停止后续执行 | 核对 `enabled=false`，如需对账则由持有者处理未决订单和持仓 |
 
-八个接口成功均为 200。仅研究记录允许一个分页游标，其余接口拒绝查询参数。五项写入复用管理写限流，必须提交 JSON 和唯一的 `Idempotency-Key` 请求头（1 至 128 个可见 ASCII 字符）。Cookie 写入还须附同源 `Origin` 与 `X-CSRF-Token`。同一 Web 进程在 10 分钟内将键绑定到动作和规范化请求，改动请求后复用键返回 409。同一版本的本机信号收到新切换确认后，重放已被取代的旧请求键也返回 409。Web 不缓存授权或回测结果，重试仍由 Finance 根据内容核对运行与当前状态。进程重启后先读目录或执行状态再决定是否重试。
+接口成功均为 200。仅研究记录允许一个分页游标，其余接口拒绝查询参数。五项写入复用管理写限流，必须提交 JSON 和唯一的 `Idempotency-Key` 请求头（1 至 128 个可见 ASCII 字符）。Cookie 写入还须附同源 `Origin` 与 `X-CSRF-Token`。同一 Web 进程在 10 分钟内将键绑定到动作和规范化请求，改动请求后复用键返回 409。同一版本的本机信号收到新切换确认后，重放已被取代的旧请求键也返回 409。Web 不缓存授权或回测结果，重试仍由 Finance 根据内容核对运行与当前状态。进程重启后先读目录或执行状态再决定是否重试。
 
 本机信号的启用与停用只接受 `strategy_id`、`version`、64 位小写十六进制 `run_id` 和 `confirm: true`。安装方还需允许本机信号。信号与执行分别启停。切换信号不会提交订单、切换账户、申请 Paper 或 Live 权限。接口不接收路径、脚本、模型文件、行情记录或交易凭据。
 
-执行启停还要原样带回 `channel` 和 64 位小写十六进制 `binding_revision`。主机预先选择通道、标的和预算并核验回测。通道仅允许内部模拟 `simulate` 或独立授权的 `paper`，不支持实盘。`ready` 表示当前主机条件允许，`enabled` 表示允许执行进程处理该窗口。窗口已完成时两者都可为假。成功启停会更换确认版本，重复旧确认或运行、版本、通道不匹配返回 409。不能通过修改请求改绑。未授权的 Paper 启动返回 403，撤销权限后仍可停止。
+### 账户策略与执行回执
+
+已登录的持有者通过 `GET /api/v1/strategy-lab/account-strategies` 查询 `account-strategies.v1`，无需查询参数、请求体、券商连接或历史执行窗口。Web 须启用账户功能（`FERTILE_ENABLE_ACCOUNTS=1`），否则返回 403。未配置实验室返回 503，无法核验回答返回 502。合法空页的 `strategies` 和 `receipts` 都是空数组。已审核的策略在首次分配账户前即可查看。仅观察、暂停新单、未获得临时许可或策略已撤销时仍可读取现有回执。
+
+- `strategies` 最多 512 项。Paper 和 Live 共用同一个目录，包含已选回测（`lab`）、独立批准的声明（`declaration`）和分钟计划（`minute`）。同时核对 `strategy_id`、`strategy_version`、`strategy_digest`。回测的摘要为 `run_id`，同一版本可并存不同参数，`active` 仅表示当前预览。撤销一个摘要不影响其他摘要。检查目标 `instrument`、全部 `inputs`、`frequency` 与可能为空的 `holding_bars`，通过[原有账户控制接口](#多账户虚拟子账户父子双层风控与三级停发新单围栏)预检、绑定或换绑后刷新详情。每个通道由持有者单独授权和启用。
+- `receipts` 最多 512 项。仅当 `channel`、`account_id`、`sub_account_id`、上述三元组及整数 `binding_revision` 全部吻合才展示在当前绑定下。保留未知的 `reason` 机器码并提示核实。按 UTC 纳秒文本 `at_ns`、`signal_ns` 标注时效，`held` 与 `target` 为整股数，`stop_price` 为精确十进制文本。缺失值保留 `null`。未解析标的时 `inputs` 为空。
+- `disabled`、`signal_only`、`waiting`、`holding`、`blocked` 与 `reconcile_required` 分别表示停用、仅观察、等待、持有、受阻与待对账。`submitted` 表示已提交，`ioc_remainder_cancelled` 表示余量已撤销，`filled` 表示全部成交。回执记录观察时的状态。当前许可、真实持仓和成交仍需查主机授权与对应账户账本。研究计划始终只读。
+
+### 历史独立执行窗口
+
+旧窗口的启停还要原样带回 `channel` 和 64 位小写十六进制 `binding_revision`。主机预先选择通道、标的和预算并核验回测。通道仅允许内部模拟 `simulate` 或独立授权的 `paper`，不支持实盘。`ready` 表示当前主机条件允许，`enabled` 表示允许执行进程处理该窗口。窗口已完成时两者都可为假。成功启停会更换确认版本，重复旧确认或运行、版本、通道不匹配返回 409。不能通过修改请求改绑。未授权的 Paper 启动返回 403，撤销权限后仍可停止。账户绑定使用独立的整数修订号，不能混用窗口确认。已有子账户绑定时，即使处于停用或仅观察状态，也不要通过旧窗口尝试发单。
 
 `armed` 和 `waiting` 表示等待执行。读取 `last_receipt` 中的交易日 `date`、阶段 `phase`、状态 `status` 和纳秒时间文本 `at_ns` 核实结果。`executed` 可能表示已入场并仍在持仓，也可能表示该窗口已结束。模拟结果为 `simulated`，实际 Paper 成交为 `filled`。`unchanged` 表示目标未变化，`pending` 需等待核实，`blocked` 表示条件不满足。停用不撤单、不平仓。遇到 `reconcile_required` 需在主机核对持仓或未决委托，不自动重发。
+
+### 回测结果与调用限制
 
 回测的 `metrics` 是全期统计。`validation_metrics` 单独给出验证期收益、夏普、回撤和交易数，保留负值和十进制精度。`validation_sharpe` 与验证期夏普一致。`training_periods`、`validation_periods` 为训练和验证的日线收益期数，两者相加等于日线数减一。旧版缺少这三项拆分字段时不要用全期数据填补验证期。
 
@@ -198,7 +213,7 @@ finance 未发布已批准计划（缺少 `read-v1.json` 或许可不满足本�
 
 回测参数的权重、门槛、费用、资金与比例用十进制字符串，最多 18 位整数、16 位小数。线性、顺序及神经网络三种模式均需提交完整参数。向量按所选版本的 `factor_ids` 顺序排列，最多 32 个因子、64 个隐层节点。完整字段见[导出契约](../openapi/web.openapi.json)。
 
-请求体上限 64 KiB，受全站更低上限约束。每个 Web 进程最多并行两个任务，子进程输出上限 4 MiB，最长等待 12 秒，且受 HTTP 请求截止时间约束。身份、来源和许可拒绝返回 401 或 403。未找到版本或运行返回 404，状态冲突返回 409，超限返回 413，格式不正确返回 422，繁忙或限流返回 429。服务未启用或运行条件不具备时返回 503，无法核实响应时返回 502，超时返回 504。写入结果不明时先回读目录或执行状态与最近回执核对运行，不自动重试。
+请求体上限 64 KiB，受全站更低上限约束。每个 Web 进程最多并行两个任务，账户策略和回执共用 6 MiB 子进程输出上限，其他动作上限 4 MiB，最长等待 12 秒，且受 HTTP 请求截止时间约束。身份、来源和许可拒绝返回 401 或 403。未找到版本或运行返回 404，状态冲突返回 409，超限返回 413，格式不正确返回 422，繁忙或限流返回 429。服务未启用或运行条件不具备时返回 503，无法核实响应时返回 502，超时返回 504。写入结果不明时先回读目录或执行状态与最近回执核对运行，不自动重试。
 
 ### 查看研究反馈与行情补采
 
