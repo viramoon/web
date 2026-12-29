@@ -76,3 +76,5 @@ W2a 的路由测试使用合成标的、临时管理员凭据和内存路由，�
 三个脚本使用随机回环端口上的合成 finance 桩、临时静态目录和显式构造的 web 子进程环境。测试客户端直连回环地址，禁用系统代理和 HTTP 重定向。状态与优雅退出用例自行初始化仅监听临时 Unix socket 的 PostgreSQL，迁移后验证状态与退化、请求 ID、深链接、缓存、错误路由及 SIGTERM 在途请求完成，退出时停止实例。另外两个脚本用临时目录内不存在的 Unix socket 路径测试无数据库场景。写权限脚本只使用临时生成的令牌文件，其他 HTTP 脚本将令牌文件指向临时目录内的缺失路径。运行这些脚本只需提供构建产物和工具路径，DATABASE_URL、代理和部署配置都由脚本隔离。
 
 配套设置 `WEB_BIN` 与 `FINANCE_BIN` 指向当前构建的绝对路径，运行 `python3 -B tests/api/subaccounts_finance.py`。在临时 PostgreSQL、Finance 隔离账本与本机回环端口核对账户开关的四种组合、合法空列表、未成交信号和合成 Paper 确认。不连接券商。网关异常响应和超时另用 `python3 -B tests/api/subaccounts_and_fence.py` 验证。
+
+`python3 -B tests/api/subaccounts_recovery.py` 仅使用临时 PostgreSQL 和本地假上游，验证并发同键、外层取消、写入终态失败、确认变化和部分绑定时的原回执恢复。

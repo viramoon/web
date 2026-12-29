@@ -87,6 +87,10 @@ GET /api/v1/backtests/sample 使用锁定版本的 finance 客户端转发回测
 
 每次受控写请求先在 PostgreSQL `app.subaccount_execution_audit` 追加 `intent`，结算后追加最终状态、版本与确认元数据。相同 `Idempotency-Key` 与相同载荷在已成功结算后重放原结果而不重复调用上游；不同目标或载荷复用同一幂等键返回 `409 idempotency_key_conflict`。若上游写超时，网关记录 `timeout_unknown` 并返回 `504 finance_timeout` 与明确回读路径；调用方应先读取 `GET /api/v1/accounts/subaccounts/{account_id}`（或总览）核实状态，且同键重试时网关也会先回读上游实际状态，回读失败不会再次提交，回读成功后由同一幂等键串行决定是否重试。比例分配按 Finance 的资金和最小单位精确向下取整。能核实已落账并恢复完整结果时，追加 `reconciled` 后返回 `200`。若策略切换状态已有变化或已观察到目标围栏状态，缺少原始回执时返回 `409`，应核对详情和在途单。相同键的冲突记录不覆盖原结果。
 
+执行模式重放也要重新核对当前确认。若资本等字段已变化，返回 `409 confirmation_mismatch`，保留原操作终态和回执。核对再次一致时可同键重放。绑定回执恢复仅核实并返回原请求指定的字段，未提交的策略或风控字段仍为 `null`。
+
+原写入者仍持有数据库会话锁时，同键请求返回 `409 write_in_progress_read_first`。若外层超时取消请求，或 Finance 已确认成功而网关未能保存回执（`503 audit_outcome_unknown`），先回读账户状态，再携原键和原请求核对。对已失去写入者的 `intent`，网关仅允许核实后结算。证据不足时返回 `409 write_outcome_unknown_read_first`，不会再次提交。
+
 策略绑定、预检与换绑按 `strategy_id`（最多 79 个 ASCII 字符）和 `strategy_version`（最多 32 个 ASCII 字符）分别校验。组合引用 `ID@v版本` 最长 113 个字符，当前、待交接、保留旧仓及历史记录均按此规则回读。超过任一分段上限的写入返回 400。金额字符串的整数部分最多 48 位，除零外不得有前导零，小数部分如存在须为 1 至 32 位。精度超限时拒绝请求。
 
 账户总览在任一端关闭时返回 `disconnected` 和空列表。双端启用但没有实体或筛选未命中时返回 `unconfigured` 和空列表，保留仍生效的全局围栏。仅 `available` 携带实体。状态与内容冲突、重复账户、筛选不符或围栏无效返回 `502 finance_invalid_response`。

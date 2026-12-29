@@ -687,7 +687,7 @@ def query_pg(socket_dir, sql):
 
 
 @contextmanager
-def booted_web(root, mock, socket_dir, *, enabled=True):
+def booted_web(root, mock, socket_dir, *, enabled=True, profile=None):
     static = root / "dist"
     static.mkdir(exist_ok=True)
     (static / "index.html").write_text("<!doctype html>")
@@ -706,6 +706,7 @@ def booted_web(root, mock, socket_dir, *, enabled=True):
         profile={
             "security": {"max_requests": 200, "window_ms": 60000},
             "finance": {"request_timeout_ms": 300, "max_retries": 0, "backoff_ms": 10},
+            **(profile or {}),
         },
     )
     env["FERTILE_ENABLE_ACCOUNTS"] = "1" if enabled else "0"

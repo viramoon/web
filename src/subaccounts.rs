@@ -34,6 +34,7 @@ use finance_client::{apis::accounts_subaccounts_api as sub_api, models};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use sqlx::{Connection, Postgres, pool::PoolConnection};
 use std::collections::{BTreeMap, HashMap};
 use utoipa::{IntoParams, OpenApi, ToSchema};
 use uuid::Uuid;
@@ -979,13 +980,21 @@ struct AuditContext {
     confirmation_metadata: Value,
 }
 
+// write_connection is closed on drop, so losing the handler also relinquishes
+// its session lock. Keep that connection until the outcome is durable, without
+// holding a database transaction open across a Finance request.
+type Writer = PoolConnection<Postgres>;
+
 enum IntentDecision {
-    ProceedFresh,
+    ProceedFresh(Writer),
     Replayed(Value),
     NeedsReadBeforeRetry(Retry),
 }
 
 struct Retry {
+    // An orphaned intent may still have reached Finance. Only allow a
+    // verified reconciliation, never a second submission on incomplete proof.
+    reconcile_only: bool,
     audit_id: i64,
     binding: Option<String>,
 }
@@ -1002,16 +1011,19 @@ fn db_unavailable_response(err: sqlx::Error) -> Response {
 }
 
 async fn append_audit_row(
-    state: &AppState,
+    writer: &mut Option<Writer>,
     ctx: &AuditContext,
     phase: &str,
     http_status: Option<i32>,
     outcome_code: &str,
     response_snapshot: Option<&Value>,
 ) -> Result<(), sqlx::Error> {
-    let mut conn = state.db.connection().await?;
+    let Some(conn) = writer else {
+        // The emergency stop path can reach Finance during a database outage.
+        return Err(sqlx::Error::PoolClosed);
+    };
     insert_audit(
-        &mut conn,
+        conn,
         ctx,
         phase,
         http_status,
@@ -1019,6 +1031,52 @@ async fn append_audit_row(
         response_snapshot,
     )
     .await
+}
+
+// Confirmation is checked even on a replay. An unsuccessful check on a
+// subsequent call must never become the original operation's final outcome.
+async fn record_failed_confirmation(
+    state: &AppState,
+    ctx: &AuditContext,
+    status: StatusCode,
+    code: &str,
+) -> Result<bool, sqlx::Error> {
+    let mut connection = state.db.transaction_connection().await?;
+    let mut tx = connection.begin().await?;
+    lock_key(&mut tx, &ctx.idempotency_key).await?;
+    let original: Option<String> = sqlx::query_scalar(
+        "SELECT request_sha256 FROM app.subaccount_execution_audit
+         WHERE idempotency_key = $1 ORDER BY audit_id LIMIT 1",
+    )
+    .bind(&ctx.idempotency_key)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let conflict = original
+        .as_ref()
+        .is_some_and(|digest| digest != &ctx.request_sha256);
+    if original.is_none() {
+        insert_audit(
+            &mut tx,
+            ctx,
+            "rejected",
+            Some(i32::from(status.as_u16())),
+            code,
+            None,
+        )
+        .await?;
+    } else if conflict {
+        insert_audit(
+            &mut tx,
+            ctx,
+            "rejected",
+            Some(409),
+            "idempotency_key_conflict",
+            None,
+        )
+        .await?;
+    }
+    tx.commit().await?;
+    Ok(conflict)
 }
 
 async fn insert_audit(
@@ -1073,6 +1131,25 @@ async fn lock_key(conn: &mut sqlx::PgConnection, key: &str) -> Result<(), sqlx::
     Ok(())
 }
 
+fn busy(ctx: &AuditContext) -> Response {
+    api_error(
+        StatusCode::CONFLICT,
+        "write_in_progress_read_first",
+        &read_before_retry_hint_for(&ctx.target_account_id),
+    )
+}
+
+// lock_key serializes short audit transactions. This independent lock proves
+// whether the owner is still alive after it commits its intent.
+async fn claim_writer(conn: &mut sqlx::PgConnection, key: &str) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT pg_try_advisory_lock(hashtext('subaccount_upstream_writer'), hashtext($1))",
+    )
+    .bind(key)
+    .fetch_one(conn)
+    .await
+}
+
 impl Retry {
     // The network read happens outside the transaction. Only one caller may
     // consume the observed timeout, even when several reads finish together.
@@ -1081,10 +1158,17 @@ impl Retry {
         state: &AppState,
         ctx: &AuditContext,
         snapshot: Option<&Value>,
-    ) -> Result<(), Response> {
+    ) -> Result<Writer, Response> {
+        if self.reconcile_only && snapshot.is_none() {
+            return Err(api_error(
+                StatusCode::CONFLICT,
+                "write_outcome_unknown_read_first",
+                &read_before_retry_hint_for(&ctx.target_account_id),
+            ));
+        }
         let mut connection = state
             .db
-            .transaction_connection()
+            .write_connection()
             .await
             .map_err(db_unavailable_response)?;
         let mut tx = connection.begin().await.map_err(db_unavailable_response)?;
@@ -1100,12 +1184,12 @@ impl Retry {
         .fetch_optional(&mut *tx)
         .await
         .map_err(db_unavailable_response)?;
-        if current != Some(self.audit_id) {
-            return Err(api_error(
-                StatusCode::CONFLICT,
-                "write_in_progress_read_first",
-                &read_before_retry_hint_for(&ctx.target_account_id),
-            ));
+        if current != Some(self.audit_id)
+            || !claim_writer(&mut tx, &ctx.idempotency_key)
+                .await
+                .map_err(db_unavailable_response)?
+        {
+            return Err(busy(ctx));
         }
         let (phase, status, code) = if snapshot.is_some() {
             ("reconciled", Some(200), "reconciled_after_timeout")
@@ -1115,7 +1199,8 @@ impl Retry {
         insert_audit(&mut tx, ctx, phase, status, code, snapshot)
             .await
             .map_err(db_unavailable_response)?;
-        tx.commit().await.map_err(db_unavailable_response)
+        tx.commit().await.map_err(db_unavailable_response)?;
+        Ok(connection)
     }
 
     async fn reconciled<T: Serialize>(
@@ -1128,7 +1213,7 @@ impl Retry {
             return Fault::invalid_response().into_response();
         };
         match self.record(state, ctx, Some(&snapshot)).await {
-            Ok(()) => Json(result).into_response(),
+            Ok(_) => Json(result).into_response(),
             Err(response) => response,
         }
     }
@@ -1138,7 +1223,7 @@ async fn begin_audit_intent(
     state: &AppState,
     ctx: &AuditContext,
 ) -> Result<IntentDecision, Result<Response, sqlx::Error>> {
-    let mut tx_conn = state.db.transaction_connection().await.map_err(Err)?;
+    let mut tx_conn = state.db.write_connection().await.map_err(Err)?;
     let mut tx = tx_conn.begin().await.map_err(Err)?;
 
     lock_key(&mut tx, &ctx.idempotency_key).await.map_err(Err)?;
@@ -1214,20 +1299,25 @@ async fn begin_audit_intent(
                 tx.commit().await.map_err(Err)?;
                 return Ok(IntentDecision::Replayed(snapshot));
             }
-            "intent" => {
-                tx.commit().await.map_err(Err)?;
-                let hint = read_before_retry_hint_for(&ctx.target_account_id);
-                return Err(Ok(api_error(
-                    StatusCode::CONFLICT,
-                    "write_in_progress_read_first",
-                    &hint,
-                )));
-            }
-            "timeout_unknown" | "rejected"
-                if latest.phase == "timeout_unknown" || latest.http_status == Some(503) =>
+            "intent" | "timeout_unknown" | "rejected"
+                if latest.phase != "rejected" || latest.http_status == Some(503) =>
             {
+                let orphan = latest.phase == "intent";
+                if orphan
+                    && !claim_writer(&mut tx, &ctx.idempotency_key)
+                        .await
+                        .map_err(Err)?
+                {
+                    return Err(Ok(busy(ctx)));
+                }
                 tx.commit().await.map_err(Err)?;
+                if orphan {
+                    // Release before the network read. record() uses the
+                    // original audit id to admit just one recovery.
+                    tx_conn.close().await.map_err(Err)?;
+                }
                 return Ok(IntentDecision::NeedsReadBeforeRetry(Retry {
+                    reconcile_only: orphan,
                     audit_id: latest.audit_id,
                     binding: latest.binding_version,
                 }));
@@ -1249,15 +1339,21 @@ async fn begin_audit_intent(
         }
     }
 
+    if !claim_writer(&mut tx, &ctx.idempotency_key)
+        .await
+        .map_err(Err)?
+    {
+        return Err(Ok(busy(ctx)));
+    }
     insert_audit(&mut tx, ctx, "intent", None, "pending", None)
         .await
         .map_err(Err)?;
     tx.commit().await.map_err(Err)?;
-    Ok(IntentDecision::ProceedFresh)
+    Ok(IntentDecision::ProceedFresh(tx_conn))
 }
 
 async fn settle_upstream_result<T: Serialize>(
-    state: &AppState,
+    mut writer: Option<Writer>,
     ctx: &AuditContext,
     result: Result<T, Fault>,
     validate: impl FnOnce(&T) -> bool,
@@ -1281,7 +1377,7 @@ async fn settle_upstream_result<T: Serialize>(
         Ok(payload) => {
             if !validate(&payload) {
                 let _ = append_audit_row(
-                    state,
+                    &mut writer,
                     &settled_ctx,
                     "rejected",
                     Some(502),
@@ -1295,8 +1391,8 @@ async fn settle_upstream_result<T: Serialize>(
             let Ok(snapshot) = serde_json::to_value(&payload) else {
                 return Fault::invalid_response().into_response();
             };
-            if let Err(err) = append_audit_row(
-                state,
+            if let Err(_err) = append_audit_row(
+                &mut writer,
                 &settled_ctx,
                 "succeeded",
                 Some(200),
@@ -1305,13 +1401,21 @@ async fn settle_upstream_result<T: Serialize>(
             )
             .await
             {
-                tracing::error!(%err, action = settled_ctx.action_kind, "failed to record settled subaccount audit row");
+                tracing::error!(
+                    action = settled_ctx.action_kind,
+                    "failed to record settled subaccount audit row"
+                );
+                return api_error(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "audit_outcome_unknown",
+                    &read_before_retry_hint_for(&ctx.target_account_id),
+                );
             }
             Json(payload).into_response()
         }
         Err(fault) if fault.status == StatusCode::GATEWAY_TIMEOUT => {
             let _ = append_audit_row(
-                state,
+                &mut writer,
                 &settled_ctx,
                 "timeout_unknown",
                 Some(504),
@@ -1326,7 +1430,7 @@ async fn settle_upstream_result<T: Serialize>(
             let status_code = i32::from(fault.status.as_u16());
             let code = fault.code().to_owned();
             let _ = append_audit_row(
-                state,
+                &mut writer,
                 &settled_ctx,
                 "rejected",
                 Some(status_code),
@@ -1580,7 +1684,7 @@ pub(crate) async fn allocate(
         }),
     };
 
-    match begin_audit_intent(&state, &ctx).await {
+    let writer = match begin_audit_intent(&state, &ctx).await {
         Ok(IntentDecision::Replayed(snapshot)) => return Json(snapshot).into_response(),
         Ok(IntentDecision::NeedsReadBeforeRetry(retry)) => {
             // Read-before-retry: check actual upstream entity allocations before re-submitting!
@@ -1632,14 +1736,15 @@ pub(crate) async fn allocate(
             if requested_match && omitted_match {
                 return retry.reconciled(&state, &ctx, *detail.entity).await;
             }
-            if let Err(resp) = retry.record(&state, &ctx, None).await {
-                return resp;
+            match retry.record(&state, &ctx, None).await {
+                Ok(writer) => Some(writer),
+                Err(resp) => return resp,
             }
         }
-        Ok(IntentDecision::ProceedFresh) => {}
+        Ok(IntentDecision::ProceedFresh(writer)) => Some(writer),
         Err(Ok(resp)) => return resp,
         Err(Err(err)) => return db_unavailable_response(err),
-    }
+    };
 
     let upstream_req = models::SubAccountAllocationRequest {
         mode: req.mode,
@@ -1660,7 +1765,7 @@ pub(crate) async fn allocate(
         .await;
 
     settle_upstream_result(
-        &state,
+        writer,
         &ctx,
         res,
         |view| view.account_id == account_id && validate_entity_view(view),
@@ -1847,7 +1952,7 @@ pub(crate) async fn bind(
         }),
     };
 
-    match begin_audit_intent(&state, &ctx).await {
+    let writer = match begin_audit_intent(&state, &ctx).await {
         Ok(IntentDecision::Replayed(snapshot)) => return Json(snapshot).into_response(),
         Ok(IntentDecision::NeedsReadBeforeRetry(retry)) => {
             let detail = match fetch_validated_detail(&state, &account_id).await {
@@ -1900,16 +2005,15 @@ pub(crate) async fn bind(
                                     target: "sub_account".into(),
                                     account_id: account_id.clone(),
                                     sub_account_id: Some(Some(sub_id.clone())),
-                                    risk_profile_digest: Some(
-                                        sub.risk_profile
-                                            .as_ref()
-                                            .and_then(|p| p.as_deref())
-                                            .map(|p| p.digest.clone()),
-                                    ),
-                                    strategy_version_ref: Some(
-                                        opt_double_str(&sub.strategy_version_ref)
-                                            .map(str::to_owned),
-                                    ),
+                                    risk_profile_digest: Some(req.risk_profile.as_ref().and_then(
+                                        |_| {
+                                            sub.risk_profile
+                                                .as_ref()
+                                                .and_then(|p| p.as_deref())
+                                                .map(|p| p.digest.clone())
+                                        },
+                                    )),
+                                    strategy_version_ref: Some(proposed_binding_ver.clone()),
                                     dominance_violations: Vec::new(),
                                     state_breaches: Vec::new(),
                                 })
@@ -1922,14 +2026,15 @@ pub(crate) async fn bind(
                     return retry.reconciled(&state, &ctx, resp_body).await;
                 }
             }
-            if let Err(resp) = retry.record(&state, &ctx, None).await {
-                return resp;
+            match retry.record(&state, &ctx, None).await {
+                Ok(writer) => Some(writer),
+                Err(resp) => return resp,
             }
         }
-        Ok(IntentDecision::ProceedFresh) => {}
+        Ok(IntentDecision::ProceedFresh(writer)) => Some(writer),
         Err(Ok(resp)) => return resp,
         Err(Err(err)) => return db_unavailable_response(err),
-    }
+    };
 
     let upstream_req = models::SubAccountBindingRequest {
         target: req.target.clone(),
@@ -1953,7 +2058,7 @@ pub(crate) async fn bind(
         .await;
 
     settle_upstream_result(
-        &state,
+        writer,
         &ctx,
         res,
         |resp| validate_binding_response(resp, &account_id),
@@ -2413,15 +2518,17 @@ pub(crate) async fn set_execution_mode(
                         ctx.confirmation_metadata = verified_meta;
                     }
                     Err((status, code, msg)) => {
-                        let _ = append_audit_row(
-                            &state,
-                            &ctx,
-                            "rejected",
-                            Some(i32::from(status.as_u16())),
-                            code,
-                            None,
-                        )
-                        .await;
+                        match record_failed_confirmation(&state, &ctx, status, code).await {
+                            Ok(true) => {
+                                return api_error(
+                                    StatusCode::CONFLICT,
+                                    "idempotency_key_conflict",
+                                    "Idempotency-Key was already used for a different request",
+                                );
+                            }
+                            Err(err) => return db_unavailable_response(err),
+                            Ok(false) => {}
+                        }
                         return api_error(status, code, msg);
                     }
                 }
@@ -2430,7 +2537,7 @@ pub(crate) async fn set_execution_mode(
         }
     }
 
-    match begin_audit_intent(&state, &ctx).await {
+    let writer = match begin_audit_intent(&state, &ctx).await {
         Ok(IntentDecision::Replayed(snapshot)) => return Json(snapshot).into_response(),
         Ok(IntentDecision::NeedsReadBeforeRetry(retry)) => {
             let detail = match fetch_validated_detail(&state, &account_id).await {
@@ -2456,14 +2563,15 @@ pub(crate) async fn set_execution_mode(
                     return retry.reconciled(&state, &ctx, entity).await;
                 }
             }
-            if let Err(resp) = retry.record(&state, &ctx, None).await {
-                return resp;
+            match retry.record(&state, &ctx, None).await {
+                Ok(writer) => Some(writer),
+                Err(resp) => return resp,
             }
         }
-        Ok(IntentDecision::ProceedFresh) => {}
+        Ok(IntentDecision::ProceedFresh(writer)) => Some(writer),
         Err(Ok(resp)) => return resp,
         Err(Err(err)) => return db_unavailable_response(err),
-    }
+    };
 
     let upstream_req = models::SetExecutionModeRequest {
         sub_account_id: req.sub_account_id.clone().map(Some),
@@ -2485,7 +2593,7 @@ pub(crate) async fn set_execution_mode(
         .await;
 
     settle_upstream_result(
-        &state,
+        writer,
         &ctx,
         res,
         |view| view.account_id == account_id && validate_entity_view(view),
@@ -2653,7 +2761,7 @@ pub(crate) async fn strategy_switch(
         }),
     };
 
-    match begin_audit_intent(&state, &ctx).await {
+    let writer = match begin_audit_intent(&state, &ctx).await {
         Ok(IntentDecision::Replayed(snapshot)) => return Json(snapshot).into_response(),
         Ok(IntentDecision::NeedsReadBeforeRetry(retry)) => {
             let detail = match fetch_validated_detail(&state, &account_id).await {
@@ -2685,14 +2793,15 @@ pub(crate) async fn strategy_switch(
                     "Switch state changed. Inspect the account detail before issuing another switch",
                 );
             }
-            if let Err(resp) = retry.record(&state, &ctx, None).await {
-                return resp;
+            match retry.record(&state, &ctx, None).await {
+                Ok(writer) => Some(writer),
+                Err(resp) => return resp,
             }
         }
-        Ok(IntentDecision::ProceedFresh) => {}
+        Ok(IntentDecision::ProceedFresh(writer)) => Some(writer),
         Err(Ok(resp)) => return resp,
         Err(Err(err)) => return db_unavailable_response(err),
-    }
+    };
 
     let sub_id_expected = req.sub_account_id.clone();
     let upstream_req = models::StrategySwitchRequest {
@@ -2714,7 +2823,7 @@ pub(crate) async fn strategy_switch(
         .await;
 
     settle_upstream_result(
-        &state,
+        writer,
         &ctx,
         res,
         |view| validate_switch_view(view, &account_id, &sub_id_expected),
@@ -2859,7 +2968,7 @@ pub(crate) async fn stop_new_orders(
         }),
     };
 
-    match begin_audit_intent(&state, &ctx).await {
+    let writer = match begin_audit_intent(&state, &ctx).await {
         Ok(IntentDecision::Replayed(snapshot)) => return Json(snapshot).into_response(),
         Ok(IntentDecision::NeedsReadBeforeRetry(retry)) => {
             let overview = state
@@ -2897,11 +3006,12 @@ pub(crate) async fn stop_new_orders(
                 Ok(_) => return Fault::invalid_response().into_response(),
                 Err(fault) => return fault.into_response(),
             }
-            if let Err(resp) = retry.record(&state, &ctx, None).await {
-                return resp;
+            match retry.record(&state, &ctx, None).await {
+                Ok(writer) => Some(writer),
+                Err(resp) => return resp,
             }
         }
-        Ok(IntentDecision::ProceedFresh) => {}
+        Ok(IntentDecision::ProceedFresh(writer)) => Some(writer),
         Err(Ok(resp)) => return resp,
         Err(Err(err)) if req.action == "trigger" => {
             // Emergency stop_new_orders trigger MUST remain available even if PostgreSQL is down!
@@ -2912,9 +3022,10 @@ pub(crate) async fn stop_new_orders(
                 sub_account_id = %sid,
                 "audit database unavailable during emergency stop_new_orders trigger; forwarding fence"
             );
+            None
         }
         Err(Err(err)) => return db_unavailable_response(err),
-    }
+    };
 
     let upstream_req = models::StopNewOrdersRequest {
         scope: req.scope,
@@ -2934,7 +3045,7 @@ pub(crate) async fn stop_new_orders(
         .await;
 
     settle_upstream_result(
-        &state,
+        writer,
         &ctx,
         res,
         validate_stop_fence_response,
