@@ -233,6 +233,15 @@ pub(crate) async fn get(db: &Database, id: Uuid) -> Result<Integration, Error> {
     fetch_integration(&mut connection, id).await
 }
 
+pub(super) async fn connector(db: &Database, id: Uuid) -> Result<String, Error> {
+    let mut connection = db.connection().await?;
+    sqlx::query_scalar("SELECT connector FROM app.integration_configs WHERE id = $1")
+        .bind(id)
+        .fetch_optional(&mut *connection)
+        .await?
+        .ok_or(Error::Missing)
+}
+
 pub(crate) async fn create(
     db: &Database,
     connector: &str,
