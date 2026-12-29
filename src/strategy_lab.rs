@@ -1,4 +1,5 @@
 //! Offline experiments, local signals and controls for a pre-bound execution worker.
+mod account_strategies;
 mod execution;
 pub(crate) use execution::{EXECUTION, EXECUTION_HINT, START, STOP};
 mod keys;
@@ -21,6 +22,7 @@ use serde_json::value::RawValue;
 use utoipa::OpenApi;
 use wire::*;
 
+pub(crate) const ACCOUNT_STRATEGIES: &str = "/api/v1/strategy-lab/account-strategies";
 pub(crate) const FEEDBACK: &str = "/api/v1/strategy-lab/feedback";
 pub(crate) const STUDIES: &str = "/api/v1/strategy-lab/studies";
 pub(crate) const CATALOG: &str = "/api/v1/strategy-lab";
@@ -34,6 +36,7 @@ pub(crate) fn routes() -> Router<AppState> {
     Router::new()
         .route(CATALOG, get(catalog))
         .route(STUDIES, get(studies::read))
+        .route(ACCOUNT_STRATEGIES, get(account_strategies::read))
         .route(FEEDBACK, get(feedback::read))
         .route(BACKTEST, post(backtest))
         .route(ACTIVATE, post(activate))
@@ -49,6 +52,7 @@ pub(crate) fn routes() -> Router<AppState> {
     paths(
         catalog,
         studies::read,
+        account_strategies::read,
         feedback::read,
         backtest,
         activate,
@@ -66,6 +70,7 @@ enum Action {
     Catalog,
     Studies,
     Feedback,
+    AccountStrategies,
     Backtest,
     Activate,
     Deactivate,
@@ -78,6 +83,7 @@ enum Action {
 impl Action {
     fn name(self) -> &'static str {
         match self {
+            Self::AccountStrategies => "account-strategies",
             Self::Feedback => "feedback",
             Self::Studies => "studies",
             Self::Catalog => "catalog",
