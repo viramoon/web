@@ -152,8 +152,10 @@ class SubaccountFinanceStub(BaseHTTPRequestHandler):
                     entities = [e for e in entities if e["account_id"] == query["account"][0]]
                 if "environment" in query:
                     entities = [e for e in entities if e["environment"] == query["environment"][0]]
+                if self.server.overview_override is not None:
+                    entities = self.server.overview_override
                 return self.respond(200, {
-                    "state": "available",
+                    "state": "available" if entities else "unconfigured",
                     "generated_ms": 1766700000000,
                     "global_fence": self.server.global_fence,
                     "entities": entities,
@@ -203,6 +205,7 @@ class StatefulSubaccountEngine(ThreadingHTTPServer):
         self.post_calls = []
         self.leaked_headers = []
         self.corrupt_hypothetical_pnl = False
+        self.overview_override = None
         self.sync_reads = None
         self.next_post_timeout_mode = None
         self.global_fence = None
@@ -420,11 +423,10 @@ class StatefulSubaccountEngine(ThreadingHTTPServer):
             "attribution": {
                 "signal_hypothetical": make_bucket(
                     "signal_hypothetical",
-                    "hypothetical",
+                    "hypothetical_unfilled",
                     False,
                     fees=None,
                     pnl=None,
-                    reasons=["unfilled_signal_never_realized"],
                     events=5,
                     filled=0,
                     shares=0,
@@ -684,7 +686,7 @@ def query_pg(socket_dir, sql):
 
 
 @contextmanager
-def booted_web(root, mock, socket_dir):
+def booted_web(root, mock, socket_dir, *, enabled=True):
     static = root / "dist"
     static.mkdir(exist_ok=True)
     (static / "index.html").write_text("<!doctype html>")
@@ -705,7 +707,7 @@ def booted_web(root, mock, socket_dir):
             "finance": {"request_timeout_ms": 300, "max_retries": 0, "backoff_ms": 10},
         },
     )
-    env["FERTILE_ENABLE_ACCOUNTS"] = "1"
+    env["FERTILE_ENABLE_ACCOUNTS"] = "1" if enabled else "0"
     binary = os.environ["WEB_BIN"]
     subprocess.run([binary, "migrate"], env=env, check=True)
     with (root / "web.out").open("ab") as log:
@@ -787,10 +789,19 @@ def run_suite(root, mock, socket_dir):
         assert overview["entities"][0]["verified_capital"] == "100000.000000000001"
         assert overview["entities"][0]["reconciliation"]["external_quarantined"] is True
         assert overview["entities"][0]["reconciliation"]["external_unassigned_positions"] == {"TSLA": "5"}
+        for query in ("account=paper_other", "environment=simulate"):
+            st, _, empty = call_http(port, "/api/v1/accounts/subaccounts?" + query, headers=bearer)
+            assert st == 200 and empty["state"] == "unconfigured" and empty["entities"] == []
+        for query, count in (("account=paper_other", 1), ("environment=simulate", 1), ("", 2)):
+            mock.overview_override = [mock.entities["paper_main"]] * count
+            st, _, err = call_http(port, "/api/v1/accounts/subaccounts?" + query, headers=bearer)
+            assert st == 502 and err["error"]["code"] == "finance_invalid_response"
+        mock.overview_override = None
 
         st, h, detail = call_http(port, "/api/v1/accounts/subaccounts/paper_main", headers=sess_read_headers)
         assert st == 200 and h["Cache-Control"] == "no-store"
         attr = detail["attribution"]
+        assert attr["signal_hypothetical"]["completeness_status"] == "hypothetical_unfilled"
         assert attr["signal_hypothetical"]["counts_toward_realized_pnl"] is False
         assert attr["signal_hypothetical"]["net_realized_pnl"] is None
         assert attr["live"]["completeness_status"] == "unknown"

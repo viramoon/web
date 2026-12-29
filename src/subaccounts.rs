@@ -416,21 +416,22 @@ fn validate_attribution_bucket(
     if b.venue_bucket != expected_name {
         return false;
     }
-    if !matches!(
-        b.completeness_status.as_str(),
-        "complete" | "unknown" | "hypothetical" | "empty"
-    ) {
-        return false;
+    match b.completeness_status.as_str() {
+        // "hypothetical" is the older wire spelling. Neither spelling is
+        // meaningful for an actual or simulated fill.
+        "hypothetical_unfilled" | "hypothetical" if must_be_hypothetical => {}
+        "complete" | "empty" if !must_be_hypothetical && b.unknown_reasons.is_empty() => {}
+        "unknown"
+            if !b.unknown_reasons.is_empty() && opt_double_str(&b.net_realized_pnl).is_none() => {}
+        _ => return false,
     }
     if must_be_hypothetical
-        && (b.counts_toward_realized_pnl || opt_double_str(&b.net_realized_pnl).is_some())
+        && (b.counts_toward_realized_pnl
+            || opt_double_str(&b.net_realized_pnl).is_some()
+            || b.filled_event_count != 0
+            || b.total_filled_shares_abs != 0)
     {
         // Unfilled / hypothetical signals MUST NEVER be counted as realized return.
-        return false;
-    }
-    if b.completeness_status == "unknown"
-        && (opt_double_str(&b.net_realized_pnl).is_some() || b.unknown_reasons.is_empty())
-    {
         return false;
     }
     b.unknown_reasons.iter().all(|r| valid_slug_reason(r))
@@ -444,16 +445,19 @@ fn validate_overview(
     account_filter: Option<&str>,
     env_filter: Option<&str>,
 ) -> bool {
-    if !matches!(overview.state.as_str(), "disconnected" | "available") {
-        return false;
-    }
-    if overview
+    let fence = overview
         .global_fence
         .as_ref()
-        .and_then(|inner| inner.as_deref())
-        .is_some_and(|f| !validate_stop_fence(f))
-    {
+        .and_then(|inner| inner.as_deref());
+    if fence.is_some_and(|f| f.scope != "global" || !validate_stop_fence(f)) {
         return false;
+    }
+    match overview.state.as_str() {
+        // A filter can leave an empty page with an active global fence.
+        "unconfigured" => return overview.entities.is_empty(),
+        "disabled" | "disconnected" => return overview.entities.is_empty() && fence.is_none(),
+        "available" if !overview.entities.is_empty() => {}
+        _ => return false,
     }
     let mut seen = std::collections::BTreeSet::new();
     overview.entities.len() <= 32
@@ -1397,9 +1401,12 @@ async fn overview(
         })
         .await
     {
-        Ok(result)
+        Ok(mut result)
             if validate_overview(&result, q.account.as_deref(), q.environment.as_deref()) =>
         {
+            if result.state == "disabled" {
+                result.state = "disconnected".into();
+            }
             Json(result).into_response()
         }
         Ok(_) => Fault::invalid_response().into_response(),
@@ -3064,6 +3071,53 @@ mod tests {
         assert!(!valid_grant_ref("grant-du1234567"));
         let bad_pw = format!("ib_{}_ref", "pass".to_owned() + "word");
         assert!(!valid_grant_ref(&bad_pw));
+    }
+
+    #[test]
+    fn overview_accepts_empty_upstream_states_without_accepting_bogus_entities() {
+        let mut page = models::SubAccountOverview::default();
+        for state in ["unconfigured", "disabled", "disconnected"] {
+            page.state = state.into();
+            assert!(validate_overview(&page, Some("other"), Some("paper")));
+            page.entities.push(Default::default());
+            assert!(!validate_overview(&page, None, None));
+            page.entities.clear();
+        }
+        for state in ["available", "unknown"] {
+            page.state = state.into();
+            assert!(!validate_overview(&page, None, None));
+        }
+        page.state = "unconfigured".into();
+        page.global_fence = Some(Some(Default::default()));
+        assert!(!validate_overview(&page, None, None));
+    }
+
+    #[test]
+    fn finance_attribution_statuses_require_matching_venue_and_missing_evidence() {
+        let mut b = models::AttributionBucketView {
+            venue_bucket: "signal_hypothetical".into(),
+            completeness_status: "hypothetical_unfilled".into(),
+            net_realized_pnl: Some(None),
+            ..Default::default()
+        };
+        assert!(validate_attribution_bucket(&b, "signal_hypothetical", true));
+        b.total_filled_shares_abs = 1;
+        assert!(!validate_attribution_bucket(
+            &b,
+            "signal_hypothetical",
+            true
+        ));
+        b.total_filled_shares_abs = 0;
+        b.venue_bucket = "simulation".into();
+        assert!(!validate_attribution_bucket(&b, "simulation", false));
+        b.completeness_status = "unknown".into();
+        assert!(!validate_attribution_bucket(&b, "simulation", false));
+        for reason in ["missing_quote", "missing_realized_pnl", "missing_fee"] {
+            b.unknown_reasons = vec![reason.into()];
+            assert!(validate_attribution_bucket(&b, "simulation", false));
+        }
+        b.completeness_status = "complete".into();
+        assert!(!validate_attribution_bucket(&b, "simulation", false));
     }
 
     #[test]
