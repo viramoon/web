@@ -288,6 +288,7 @@ class StatefulSubaccountEngine(ThreadingHTTPServer):
                     "strategy_version_ref": None,
                     "strategy_digest": None,
                     "pending_strategy_ref": None,
+                    "pending_strategy_digest": None,
                     "legacy_strategy_ref": None,
                     "legacy_positions": {},
                     "risk_profile": None,
@@ -490,6 +491,7 @@ class StatefulSubaccountEngine(ThreadingHTTPServer):
                         "strategy_version_ref": None,
                         "strategy_digest": None,
                         "pending_strategy_ref": None,
+                        "pending_strategy_digest": None,
                         "legacy_strategy_ref": None,
                         "legacy_positions": {},
                         "risk_profile": None,
@@ -528,7 +530,9 @@ class StatefulSubaccountEngine(ThreadingHTTPServer):
             if st:
                 sref = f"{st['strategy_id']}@v{st['strategy_version']}"
                 if not body.get("dry_run"):
-                    if sub["strategy_version_ref"] and sub["strategy_version_ref"] != sref:
+                    if sub["strategy_version_ref"] and (
+                        sub["strategy_version_ref"] != sref or sub["strategy_digest"] != st["strategy_digest"]
+                    ):
                         return 409, {"error": {"code": "strategy_switch_required", "message": "switch required"}}
                     sub["strategy_version_ref"] = sref
                     sub["strategy_digest"] = st["strategy_digest"]
@@ -551,6 +555,13 @@ class StatefulSubaccountEngine(ThreadingHTTPServer):
             ent = self.entities[aid]
             mode = body["mode"]
             sid = body.get("sub_account_id")
+            fields = ("strategy_version_ref", "strategy_digest", "binding_revision")
+            if sid and mode == "execution_enabled":
+                child = next(s for s in ent["sub_accounts"] if s["sub_account_id"] == sid)
+                if any(body.get(field) != child[field] for field in fields):
+                    return 409, {"error": {"code": "confirmation_mismatch", "message": "refresh"}}
+            elif any(field in body for field in fields):
+                return 400, {"error": {"code": "invalid_subaccount_request", "message": "unexpected identity"}}
             if body.get("live_grant"):
                 g = body["live_grant"]
                 ent["live_authorized"] = mode == "execution_enabled"
@@ -573,12 +584,20 @@ class StatefulSubaccountEngine(ThreadingHTTPServer):
             sub = next(s for s in ent["sub_accounts"] if s["sub_account_id"] == sid)
             act = body["action"]
             open_res = [r for r in self.in_flight.get(aid, []) if r["sub_account_id"] == sid]
+            ns = body["new_strategy"]
+            target = f"{ns['strategy_id']}@v{ns['strategy_version']}"
+            if body.get("binding_revision") != sub["binding_revision"] or (
+                act == "begin" and sub["switch_state"] != "steady"
+            ) or (act != "begin" and (
+                target != sub["pending_strategy_ref"] or ns["strategy_digest"] != sub["pending_strategy_digest"]
+            )):
+                return 409, {"error": {"code": "switch_state_changed_read_first", "message": "refresh"}}
             if act == "begin":
-                ns = body["new_strategy"]
                 sub["execution_enabled"] = False
                 sub["execution_mode"] = "pausing_old_binding"
                 sub["switch_state"] = "pausing_old_binding" if open_res else "awaiting_handoff"
-                sub["pending_strategy_ref"] = f"{ns['strategy_id']}@v{ns['strategy_version']}"
+                sub["pending_strategy_ref"] = target
+                sub["pending_strategy_digest"] = ns["strategy_digest"]
             elif act == "complete":
                 if open_res:
                     return 409, {"error": {"code": "in_flight_orders_pending", "message": "orders open"}}
@@ -590,15 +609,14 @@ class StatefulSubaccountEngine(ThreadingHTTPServer):
                     sub["legacy_strategy_ref"] = None
                     sub["legacy_positions"] = {}
                 sub["strategy_version_ref"] = sub["pending_strategy_ref"]
-                sub["pending_strategy_ref"] = None
+                sub["strategy_digest"] = sub["pending_strategy_digest"]
+            if act in ("complete", "abort"):
+                sub["pending_strategy_ref"] = sub["pending_strategy_digest"] = None
                 sub["binding_revision"] += 1
+                sub["latest_signal"] = None
                 sub["switch_state"] = "steady"
-                sub["execution_mode"] = "signal_only"
+                sub["execution_mode"] = "signal_only" if sub["strategy_version_ref"] else "disabled"
                 sub["execution_enabled"] = False
-            elif act == "abort":
-                sub["pending_strategy_ref"] = None
-                sub["switch_state"] = "steady"
-                sub["execution_mode"] = "signal_only"
             return 200, {
                 "account_id": aid,
                 "sub_account_id": sid,
@@ -608,7 +626,7 @@ class StatefulSubaccountEngine(ThreadingHTTPServer):
                 "binding_revision": sub["binding_revision"],
                 "active_strategy_ref": sub["strategy_version_ref"],
                 "pending_strategy_ref": sub["pending_strategy_ref"],
-                "pending_strategy_digest": DIGEST_STRAT_V2 if sub["pending_strategy_ref"] else None,
+                "pending_strategy_digest": sub["pending_strategy_digest"],
                 "legacy_strategy_ref": sub["legacy_strategy_ref"],
                 "legacy_positions": sub["legacy_positions"],
                 "in_flight_orders": open_res,
@@ -687,7 +705,7 @@ def query_pg(socket_dir, sql):
 
 
 @contextmanager
-def booted_web(root, mock, socket_dir, *, enabled=True, profile=None):
+def booted_web(root, mock, socket_dir, *, enabled=True, profile=None, lab=None):
     static = root / "dist"
     static.mkdir(exist_ok=True)
     (static / "index.html").write_text("<!doctype html>")
@@ -710,6 +728,9 @@ def booted_web(root, mock, socket_dir, *, enabled=True, profile=None):
         },
     )
     env["FERTILE_ENABLE_ACCOUNTS"] = "1" if enabled else "0"
+    if lab is not None:
+        launcher, lab_root = lab
+        env.update(WEB_STRATEGY_LAB_PYTHON=str(launcher), FERTILE_LAB_ROOT=str(lab_root))
     binary = os.environ["WEB_BIN"]
     subprocess.run([binary, "migrate"], env=env, check=True)
     with (root / "web.out").open("ab") as log:
@@ -978,6 +999,8 @@ def run_suite(root, mock, socket_dir):
             "masked_account_id": "paper_main",
             "sub_account_id": "alpha_sub",
             "strategy_version_ref": "alpha_trend@v1.0.0",
+            "strategy_digest": DIGEST_STRAT_V1,
+            "binding_revision": 1,
             "capital": "40000.00",
             "risk_limits_digest": DIGEST_CHILD_PAPER,
             "max_order_notional": "10000",
@@ -1015,6 +1038,12 @@ def run_suite(root, mock, socket_dir):
         assert st == 200
         alpha = next(s for s in armed_paper["sub_accounts"] if s["sub_account_id"] == "alpha_sub")
         assert alpha["execution_enabled"] is True and alpha["execution_mode"] == "execution_enabled"
+
+        assert mock.post_calls[-1][1] == {
+            "mode": "execution_enabled", "sub_account_id": "alpha_sub",
+            "strategy_version_ref": "alpha_trend@v1.0.0", "strategy_digest": DIGEST_STRAT_V1,
+            "binding_revision": 1,
+        }
 
         # An already armed account cannot bypass the confirmation check.
         posts_before_mismatch = len(mock.post_calls)
@@ -1072,6 +1101,19 @@ def run_suite(root, mock, socket_dir):
         )
         assert st == 200 and armed_live["live_authorized"] is True and armed_live["execution_enabled"] is True
 
+        # A downgrade cannot smuggle in a grant or refresh its issuance.
+        before = len(mock.post_calls)
+        for downgrade in ("disabled", "signal_only"):
+            st, _, denial = call_http(
+                port, "/api/v1/execution/subaccounts/live_main/mode", method="POST",
+                headers={**sess_write_headers, "Idempotency-Key": "grant-on-" + downgrade},
+                payload={"mode": downgrade, "live_grant": {
+                    "operator": "ops_admin", "issued_ns": issued_ns, "ttl_ns": ttl_ns,
+                }},
+            )
+            assert st == 400 and denial["error"]["code"] == "live_grant_requires_enable"
+        assert len(mock.post_calls) == before
+
         # Disarming Live needs no confirmation and revokes live_authorized
         st, _, disarmed_live = call_http(
             port,
@@ -1091,6 +1133,7 @@ def run_suite(root, mock, socket_dir):
             payload={
                 "sub_account_id": "alpha_sub",
                 "action": "begin",
+                "binding_revision": 1,
                 "operator": "ops_admin",
                 "new_strategy": {
                     "strategy_id": "alpha_trend",
@@ -1100,6 +1143,8 @@ def run_suite(root, mock, socket_dir):
             },
         )
         assert st == 200 and sw_begin["switch_state"] == "pausing_old_binding"
+        assert sw_begin["binding_revision"] == 1 and sw_begin["pending_strategy_digest"] == DIGEST_STRAT_V2
+        assert mock.post_calls[-1][1]["binding_revision"] == 1
         assert len(sw_begin["in_flight_orders"]) == 1
         assert sw_begin["residual_positions"] == {"SPY": "10"}
         assert sw_begin["daily_orders_used"] == 2 and sw_begin["daily_buy_notional_used"] == "4500.25"
@@ -1113,6 +1158,11 @@ def run_suite(root, mock, socket_dir):
             payload={
                 "sub_account_id": "alpha_sub",
                 "action": "complete",
+                "binding_revision": 1,
+                "new_strategy": {
+                    "strategy_id": "alpha_trend", "strategy_version": "2.0.0",
+                    "strategy_digest": DIGEST_STRAT_V2,
+                },
                 "operator": "ops_admin",
                 "handoff_mode": "retain_legacy",
             },
@@ -1130,11 +1180,18 @@ def run_suite(root, mock, socket_dir):
             payload={
                 "sub_account_id": "alpha_sub",
                 "action": "complete",
+                "binding_revision": 1,
+                "new_strategy": {
+                    "strategy_id": "alpha_trend", "strategy_version": "2.0.0",
+                    "strategy_digest": DIGEST_STRAT_V2,
+                },
                 "operator": "ops_admin",
                 "handoff_mode": "retain_legacy",
             },
         )
         assert st == 200 and sw_done["switch_state"] == "steady"
+        assert sw_done["binding_revision"] == 2 and sw_done.get("pending_strategy_digest") is None
+        assert mock.post_calls[-1][1]["new_strategy"]["strategy_digest"] == DIGEST_STRAT_V2
         assert sw_done["active_strategy_ref"] == "alpha_trend@v2.0.0"
         assert sw_done["legacy_strategy_ref"] == "alpha_trend@v1.0.0"
         assert sw_done["legacy_positions"] == {"SPY": "10"}
@@ -1289,6 +1346,7 @@ def run_suite(root, mock, socket_dir):
                 "/api/v1/execution/subaccounts/paper_main/strategy-switch",
                 {
                     "action": "begin", "operator": "ops_admin", "sub_account_id": "alpha_sub",
+                    "binding_revision": 2,
                     "new_strategy": {
                         "strategy_id": "alpha_trend", "strategy_version": "3.0.0", "strategy_digest": "c" * 64,
                     },

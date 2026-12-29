@@ -1,5 +1,6 @@
 """Offline compatibility check with the actual Finance and Web executables."""
 
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 import os
 from pathlib import Path
@@ -18,10 +19,11 @@ EXECUTION = "/api/v1/execution/subaccounts/paper_main"
 
 
 @contextmanager
-def isolated_finance(root, enabled):
-    data, registry = root / "data", root / "registry"
-    for directory in (data, registry):
-        directory.mkdir(mode=0o700)
+def isolated_finance(root, enabled, *, fixture_data=None):
+    data, registry = fixture_data or root / "data", root / "registry"
+    if fixture_data is None:
+        data.mkdir(mode=0o700)
+    registry.mkdir(mode=0o700)
     upstream = reserve_port()
     with subprocess.Popen(
         [os.environ["FINANCE_BIN"], "serve-isolated", data, registry, str(upstream)],
@@ -94,6 +96,7 @@ def exercise(root, socket_dir, web_on, finance_on):
         assert send(OVERVIEW)["entities"][0]["sub_accounts"][0]["strategy_version_ref"] == bind["strategy_version_ref"]
         confirm = {
             "environment": "paper", "masked_account_id": "paper_main", "sub_account_id": "alpha_sub",
+            "strategy_digest": "a" * 64, "binding_revision": 1,
             "strategy_version_ref": bind["strategy_version_ref"], "capital": "40000",
             "risk_limits_digest": bind["risk_profile_digest"],
             **{k: child[k] for k in ("max_order_notional", "max_gross_exposure", "max_daily_loss", "max_drawdown_bps")},
@@ -104,12 +107,47 @@ def exercise(root, socket_dir, web_on, finance_on):
         assert mode["sub_accounts"][0]["execution_mode"] == "execution_enabled"
         switch = EXECUTION + "/strategy-switch"
         target = {"strategy_id": "y" * 79, "strategy_version": "2" * 32, "strategy_digest": "b" * 64}
-        base = {"operator": "test", "sub_account_id": "alpha_sub"}
-        started = send(switch, "long-switch", {**base, "action": "begin", "new_strategy": target})
+        base = {"operator": "test", "sub_account_id": "alpha_sub", "binding_revision": 1, "new_strategy": target}
+        started = send(switch, "long-switch", {**base, "action": "begin"})
         assert len(started["pending_strategy_ref"]) == 113
-        assert send(DETAIL)["entity"]["sub_accounts"][0]["pending_strategy_ref"] == started["pending_strategy_ref"]
+        pending = send(DETAIL)["entity"]["sub_accounts"][0]
+        assert pending["pending_strategy_ref"] == started["pending_strategy_ref"]
+        assert pending["pending_strategy_digest"] == started["pending_strategy_digest"] == "b" * 64
         aborted = send(switch, "abort", {**base, "action": "abort"})
         assert aborted["switch_state"] == "steady" and not aborted.get("pending_strategy_ref")
+        assert aborted["binding_revision"] == 2 and aborted["execution_mode"] == "signal_only"
+        stale = send(EXECUTION + "/mode", "confirm", {
+            "sub_account_id": "alpha_sub", "mode": "execution_enabled", "confirmation": confirm,
+        }, expected=409)
+        assert stale["error"]["code"] == "confirmation_mismatch"
+
+        # Reopen a handoff begun outside this Web instance. Only the ledger
+        # knows the pending digest. An earlier audit must not authorize it.
+        external = {**base, "binding_revision": 2, "new_strategy": {**target, "strategy_digest": "c" * 64}}
+        status, _, result = call_http(upstream.server_port, switch, "POST", payload={**external, "action": "begin"})
+        assert status == 200 and result["pending_strategy_digest"] == "c" * 64
+        complete = {**external, "action": "complete", "handoff_mode": "transfer_to_new_binding"}
+        stale = send(switch, "wrong-run", {**complete, "new_strategy": target}, expected=409)
+        assert stale["error"]["code"] == "switch_state_changed_read_first"
+        assert send(switch, "external", complete)["binding_revision"] == 3
+        current = send(DETAIL)["entity"]["sub_accounts"][0]
+        assert current["strategy_digest"] == "c" * 64 and current.get("latest_signal") is None
+        assert not current["execution_enabled"]
+
+        # Concurrent requests must not replace a pending same-version target.
+        def begin(digest):
+            request = {**base, "action": "begin", "binding_revision": 3,
+                       "new_strategy": {**target, "strategy_digest": digest * 64}}
+            status, _, reply = call_http(port, switch, "POST",
+                                         {**bearer, "Idempotency-Key": "concurrent-" + digest}, request)
+            return status, reply, request
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            outcomes = list(pool.map(begin, ("d", "e")))
+        (ok, receipt, winner), (conflict, refusal, _) = sorted(outcomes, key=lambda result: result[0])
+        assert ok == 200 and conflict == 409 and refusal["error"]["code"] == "switch_state_changed_read_first"
+        assert receipt["pending_strategy_digest"] == winner["new_strategy"]["strategy_digest"]
+        assert send(switch, "cancel-winner", {**winner, "action": "abort"})["binding_revision"] == 4
 
 
 if __name__ == "__main__":

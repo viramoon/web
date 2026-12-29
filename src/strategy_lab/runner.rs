@@ -10,6 +10,8 @@ use tokio::{
 };
 
 const MAX_OUTPUT: usize = 4 * 1024 * 1024;
+// Both account lists may have 512 entries with 32 long instrument IDs each.
+const MAX_ACCOUNT_OUTPUT: usize = 6 * 1024 * 1024;
 
 pub(super) async fn run(
     config: &StrategyLab,
@@ -49,13 +51,18 @@ pub(super) async fn run(
         input.write_all(request).await?;
         input.shutdown().await
     };
+    let limit = if matches!(action, Action::AccountStrategies) {
+        MAX_ACCOUNT_OUTPUT
+    } else {
+        MAX_OUTPUT
+    };
     let receive = async move {
         let mut bytes = Vec::new();
         output
-            .take(MAX_OUTPUT as u64 + 1)
+            .take(limit as u64 + 1)
             .read_to_end(&mut bytes)
             .await?;
-        if bytes.len() > MAX_OUTPUT {
+        if bytes.len() > limit {
             return Err(io::Error::from(io::ErrorKind::InvalidData));
         }
         Ok(bytes)

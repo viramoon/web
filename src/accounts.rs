@@ -97,16 +97,20 @@ pub(crate) fn name(s: &str) -> bool {
         && s.as_bytes()[0].is_ascii_alphanumeric()
         && s.bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"_./:+@ -".contains(&b))
-        && !s.split(|c: char| !c.is_ascii_alphanumeric()).any(|term| {
-            let lower = term.to_ascii_lowercase();
-            lower
-                .strip_prefix("0x")
-                .is_some_and(|v| v.len() == 40 && v.bytes().all(|b| b.is_ascii_hexdigit()))
-                || lower
-                    .strip_prefix("du")
-                    .or_else(|| lower.strip_prefix('u'))
-                    .is_some_and(|v| v.len() >= 4 && v.bytes().all(|b| b.is_ascii_digit()))
-        })
+        && !contains_account_identifier(s)
+}
+
+pub(crate) fn contains_account_identifier(s: &str) -> bool {
+    s.split(|c: char| !c.is_ascii_alphanumeric()).any(|term| {
+        let lower = term.to_ascii_lowercase();
+        lower
+            .strip_prefix("0x")
+            .is_some_and(|v| v.len() == 40 && v.bytes().all(|b| b.is_ascii_hexdigit()))
+            || lower
+                .strip_prefix("du")
+                .or_else(|| lower.strip_prefix('u'))
+                .is_some_and(|v| v.len() >= 4 && v.bytes().all(|b| b.is_ascii_digit()))
+    })
 }
 
 fn fingerprint(s: &str) -> bool {
