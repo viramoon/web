@@ -38,6 +38,12 @@
 | 需配置 · `calendar_ai.rs::{run,external_calendar}`、`calendar_ai/openai.rs` | 后台读取已启用的外部提供方，按四小时间隔刷新缓存。管理员读 `/market/calendar/external`，与本地确定性日历分开 | 查断开、空、过期和上游余额耗尽状态。未经授权勿开启外部付费请求 | `calendar_ai` |
 | 可用 · `web openai-usage` | [前 30 个完整 UTC 日的用量](macro-evidence.md#查询最近-30-天) | 只读 `app.openai_usage_30d`，先核对未知尝试数 | `postgres_openai_usage` |
 
+### 合约名称与核验路径
+
+- [名称投影](../src/market-names.json) 仅含公开语法、历史兼容名和策略摘要，不含持有者清单。按 `openapi/finance.commit` 检出 Finance 后运行 `python -B ../finance/scripts/export_market_reference.py --check src/market-names.json`。需更新时用相同导出器去掉 `--check`。`scripts/gen-finance-client.sh from-finance` 一并生成上游客户端和名称表，CI 从同一提交复核。
+- [逐笔及金额](../src/market_options/radar/terms.rs) 和[时点叠加](../src/market_options/radar/watermarks/series.rs) 核对实际系列、底层、规格、可用时间和金额覆盖。见 [API 说明](api.md#本地期权研究与时点一致pit叠加)。回归可分别执行 `cargo test --locked watermarks_overlay`、`cargo test --locked market_controls`、`cargo test --locked exact_contract_amount`。
+- [受限管理操作](api.md#受管生产机配置页) 由主机处理。可选的[上市事件候选核对](macro-evidence.md#上市事件) 使用本机命令。两处均不提供新的游客接口。
+
 ## 研究与回测
 
 | 状态和入口 | 调用、存储、权限与最小检查 | 失败与恢复 | 过滤词 |

@@ -24,18 +24,41 @@ fn rate(value: &Option<Option<String>>, n: Decimal, d: Decimal) -> bool {
     })
 }
 fn comparison(c: &PairComparison) -> bool {
-    let Some((sum, agreed)) = decimal(&c.premium).zip(decimal(&c.agreed_premium)) else {
-        return false;
-    };
-    if agreed < Decimal::ZERO
-        || agreed > sum
-        || c.matched
-            .checked_add(c.conflicts)
-            .is_none_or(|n| n > c.base.min(c.other))
+    if c.matched
+        .checked_add(c.conflicts)
+        .is_none_or(|n| n > c.base.min(c.other))
         || c.quoted > c.matched
         || c.same_quote > c.quoted
         || c.signed > c.quoted
         || c.agreed > c.signed
+        || !rate(&c.coverage, c.matched.into(), c.other.into())
+        || !rate(&c.quote_rate, c.same_quote.into(), c.quoted.into())
+        || !rate(&c.signed_rate, c.signed.into(), c.matched.into())
+        || !rate(&c.agreement, c.agreed.into(), c.signed.into())
+    {
+        return false;
+    }
+    let missing = c.unpriced.unwrap_or_default();
+    if missing > 0 {
+        return missing <= c.signed
+            && [
+                &c.premium,
+                &c.agreed_premium,
+                &c.weighted,
+                &c.max_weight,
+                &c.effective,
+            ]
+            .into_iter()
+            .all(|n| opt(n).is_none());
+    }
+    let Some((sum, agreed)) = opt(&c.premium)
+        .and_then(|v| decimal(v))
+        .zip(opt(&c.agreed_premium).and_then(|v| decimal(v)))
+    else {
+        return false;
+    };
+    if agreed < Decimal::ZERO
+        || agreed > sum
         || (c.signed == 0 && !sum.is_zero())
         || (c.agreed == 0 && !agreed.is_zero())
     {
@@ -50,12 +73,7 @@ fn comparison(c: &PairComparison) -> bool {
         }
         _ => false,
     };
-    bounded
-        && rate(&c.coverage, c.matched.into(), c.other.into())
-        && rate(&c.quote_rate, c.same_quote.into(), c.quoted.into())
-        && rate(&c.signed_rate, c.signed.into(), c.matched.into())
-        && rate(&c.agreement, c.agreed.into(), c.signed.into())
-        && rate(&c.weighted, agreed, sum)
+    bounded && rate(&c.weighted, agreed, sum)
 }
 
 pub(super) fn valid(s: &OptionSession, summary: bool) -> bool {
@@ -65,6 +83,11 @@ pub(super) fn valid(s: &OptionSession, summary: bool) -> bool {
         || s.business_date != s.prior_date
         || s.prior_date >= s.session_date
         || !nanos(&s.generated_ns)
+        || match (opt(&s.priced_contracts), opt(&s.unpriced_contracts)) {
+            (None, None) => false,
+            (Some(a), Some(b)) => a.checked_add(*b).is_none_or(|v| v > (1u64 << 53) - 1),
+            _ => true,
+        }
         || s.live.checked_add(s.recovered) != Some(s.trades)
         || [s.missing, s.same_ms, s.unstable, s.signed, s.unusual]
             .into_iter()

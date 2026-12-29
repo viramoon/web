@@ -623,3 +623,130 @@ async fn dated_ib_reference_keeps_exact_gap_sample_and_overnight_receipt() {
     }
     f.upstream_expectations_met();
 }
+
+fn series_overlay(root: &str, id: &str, asset: &str) -> (String, Value) {
+    let query = format!(
+        "{}&listing_root={root}&underlying_id={id}&asset_class={asset}",
+        OVERLAY_QUERY.replace("TEST", root)
+    );
+    let mut row = synthetic_overlay_payload();
+    let idx = asset == "index";
+    row["symbol"] = json!(root);
+    row["listing_root"] = json!(root);
+    row["underlying_id"] = json!(id);
+    row["asset_class"] = json!(if asset == "equity" { "etf" } else { asset });
+    if !idx {
+        row["underlying_access"] = synthetic_access("databento", "equs.mini", true);
+    }
+    row["reference_source"] = json!(if idx {
+        "ibkr.index"
+    } else {
+        "databento.equs.mini"
+    });
+    row["reference_available_ns"] = row["bar_close_ns"].clone();
+    let native = format!("{root}:2025-12-19:410000:C");
+    let act = &mut row["activity_summary"];
+    act["priced_contracts"] = json!("123");
+    act["unpriced_contracts"] = json!("2");
+    act["amount_reason"] = json!("unknown_multiplier");
+    act["known_premium"] = json!("53505");
+    act["call_premium"] = Value::Null;
+    let first = &mut row["chain"][0];
+    first["contract_id"] = json!(native);
+    first["listing_root"] = json!(root);
+    first["unpriced_contracts"] = json!("2");
+    first["amount_reason"] = json!("unknown_multiplier");
+    first["known_premium"] = json!("53505");
+    first["spec_version"] = json!("a".repeat(64));
+    row["smile_points"] = json!([{"listing_root":root,"contract_id":native,"expiry":"2025-12-19","strike":"410","right":"C","iv":"0.1845"}]);
+    row["term_structure"] = json!([{"listing_root":root,"contract_id":native,"expiry":"2025-12-19","atm_strike":"410","atm_iv":"0.1845"}]);
+    (query, row)
+}
+
+#[tokio::test]
+async fn native_series_binds_private_licenses_time_membership_and_amount_coverage() {
+    let (query, orig) = series_overlay("SPXW", "SPX", "index");
+    let (mini_query, mini) = series_overlay("TEST", "TEST", "equity");
+    let mut rejected = mini.clone();
+    rejected["underlying_access"]["display_live"] = json!(false);
+    let mut wrong = mini.clone();
+    wrong["underlying_access"] = synthetic_access("ibkr", "underlying", true);
+    let mut exchanges = vec![
+        Exchange::ok(query.clone(), orig.clone()),
+        Exchange::ok(mini_query.clone(), mini.clone()),
+        Exchange::ok(mini_query.clone(), rejected),
+        Exchange::ok(mini_query.clone(), wrong),
+    ];
+    for (key, bad) in [
+        ("/underlying_id", json!("SPXW")),
+        ("/reference_source", json!("legacy_v1.indicative_greek")),
+        ("/reference_available_ns", json!(1764340560000000001_i64)),
+        ("/bar_minute", json!(580)),
+        ("/skew_summary/reference_spot", json!("100")),
+        ("/chain/0/contract_id", json!("SPX:2025-12-19:410000:C")),
+        ("/chain/0/spec_version", json!("bad")),
+        ("/chain/0/unpriced_contracts", json!("126")),
+        ("/term_structure/0/listing_root", json!("SPX")),
+        (
+            "/smile_points/0/contract_id",
+            json!("SPXW:2025-12-19:410000:P"),
+        ),
+        ("/term_structure/0/atm_iv", json!("0.99")),
+        ("/activity_summary/priced_contracts", json!("122")),
+        ("/activity_summary/call_premium", json!("0")),
+        ("/activity_summary/known_premium", Value::Null),
+    ] {
+        let mut invalid = orig.clone();
+        *invalid.pointer_mut(key).unwrap() = bad;
+        exchanges.push(Exchange::ok(query.clone(), invalid));
+    }
+    let n = exchanges.len() - 4;
+    let f = Fixture::start(exchanges).await;
+    for method in [Method::GET, Method::HEAD] {
+        assert_eq!(
+            f.gateway.request(method, &query, false).await.status(),
+            StatusCode::UNAUTHORIZED
+        );
+    }
+    for bad in [
+        query.replace("&asset_class=index", ""),
+        query.replace("id=SPX", "id=SPXW"),
+        query.replace("root=SPXW", "root=SPX"),
+        query.replace("=index", "=stock"),
+        mini_query.replace("TEST", "TEST1"),
+        mini_query.replace("=equity", "=index"),
+    ] {
+        f.get_json(&bad, StatusCode::BAD_REQUEST).await;
+    }
+    assert_eq!(f.get_json(&query, StatusCode::OK).await, orig);
+    assert_eq!(f.get_json(&mini_query, StatusCode::OK).await, mini);
+    f.get_json(&mini_query, StatusCode::FORBIDDEN).await;
+    f.get_json(&mini_query, StatusCode::BAD_GATEWAY).await;
+    for _ in 0..n {
+        f.get_json(&query, StatusCode::BAD_GATEWAY).await;
+    }
+    f.upstream_expectations_met();
+}
+
+#[tokio::test]
+async fn adjusted_native_series_never_silently_borrows_the_unadjusted_spot() {
+    let (query, mut row) = series_overlay("QQQ1", "QQQ1", "unknown");
+    row["missing_reason"] = json!("unknown_underlying");
+    row["underlying_bar"] = Value::Null;
+    row["reference_available_ns"] = Value::Null;
+    row["skew_summary"]["reference_spot"] = Value::Null;
+    row["skew_summary"]["atm_iv"] = Value::Null;
+    row.as_object_mut().unwrap().remove("term_structure");
+    let mut injected = row.clone();
+    injected["skew_summary"]["reference_spot"] = json!("410.8");
+    let f = Fixture::start(vec![
+        Exchange::ok(query.clone(), row.clone()),
+        Exchange::ok(query.clone(), injected),
+    ])
+    .await;
+    f.get_json(&query.replace("id=QQQ1", "id=QQQ"), StatusCode::BAD_REQUEST)
+        .await;
+    assert_eq!(f.get_json(&query, StatusCode::OK).await, row);
+    f.get_json(&query, StatusCode::BAD_GATEWAY).await;
+    f.upstream_expectations_met();
+}

@@ -56,10 +56,10 @@
       "source": "运行 cargo test --locked --offline --lib f10c_。期权、深度、敞口、历史、预算、覆盖和版本 3.0 的证据都在测试运行时构造。回环替身按固定错误码构造读源未接入响应，随后返回空产品目录，核对六条查询路径。 合成持仓量比较跨美东夏令时并保留超过安全整数的张数。"
     },
     "openapi/finance.openapi.json": {
-      "sha256": "feaf7acdcf7d4d95ee7ec1b1e74d1527f92448c51a4607ea99d2f04fd51eb412",
+      "sha256": "5e6066977dc900cdd59fadf7e6d06e84b95d94fca86f341733dbfecb50c10af9",
       "generator": "scripts/gen-finance-client.sh",
       "seed": "openapi/finance.commit 记录的 Finance 提交",
-      "source": "运行 scripts/gen-finance-client.sh from-finance LOCAL_FINANCE SHA，其中 SHA 取自 openapi/finance.commit。finance-api 从 handler 和类型紧凑导出 HTTP 契约，包含指标目录、逐笔与跨市场分析、索引行情分区查询、回测轻量列表与复盘，以及自选订阅的部分接受结果。 新增同一到期日的两日持仓量窗口、市场雷达、按日大单归档和 Theta 公布日比较。扫描器增加只读榜单、名次、筛选与实时覆盖结构。账户总览、精确十进制、敞口、对账和明细分页查询，以及多实体账户与虚拟子账户分配归因、父子双层风控与三级停发新单围栏契约。 PaperStrategy v1 和 v2 仅导出校验、登记、摘要和指定版本预览契约，不包含实际策略。v2 预览可带上游的指数类型校验范围。 研究计划仅保留只读任务列表和匿名报告结构，不含任何外部计划或结果。 新增事件完成摘要与无评分阶段诊断契约，不含数据。"
+      "source": "运行 scripts/gen-finance-client.sh from-finance LOCAL_FINANCE SHA，其中 SHA 取自 openapi/finance.commit。finance-api 从 handler 和类型紧凑导出 HTTP 契约，包含指标目录、逐笔与跨市场分析、索引行情分区查询、回测轻量列表与复盘，以及自选订阅的部分接受结果。 新增同一到期日的两日持仓量窗口、市场雷达、按日大单归档和 Theta 公布日比较。扫描器增加只读榜单、名次、筛选与实时覆盖结构。账户总览、精确十进制、敞口、对账和明细分页查询，以及多实体账户与虚拟子账户分配归因、父子双层风控与三级停发新单围栏契约。 PaperStrategy v1 和 v2 仅导出校验、登记、摘要和指定版本预览契约，不包含实际策略。v2 预览可带上游的指数类型校验范围。 研究计划仅保留只读任务列表和匿名报告结构，不含任何外部计划或结果。 新增事件完成摘要与无评分阶段诊断契约，不含数据。 新增实际系列、逐笔规格、可计价张数、底层回执和持仓单位契约。"
     },
     "openapi/finance.option-flow-stream-examples.json": {
       "sha256": "ccaa760e1b7f854a9a612df0053d4660f73592839bb5100241a84b3d77399450",
@@ -188,16 +188,40 @@
       "source": "用 mapped_example 构造合成研究卡，并在 drive_status 中按固定时刻、任务名、摘要和虚构分区计数构造 ThetaData 补数状态。设置 WEB_BIN 后运行 python3 -B tests/api/study_evidence.py，核对管理员只读回查、会话到期、撤权和写方法不可达。仅使用临时目录与回环测试服务。 双进程模式由 tests/api/study_history.py 在全新的私有临时目录构造旧版合成账本，检查 Finance CLI 拒绝写入，逐条比对只读列表。"
     },
     "src/w1_http_tests.rs": {
-      "sha256": "4d1ab05fab5fc216d8b3ece9e86ab50e07eec4aa18c665c15d2db9f7ad673b24",
+      "sha256": "508c6d0139bb496410137b592e56c38849875655b44cfebd6cbbb1e770cae995",
       "generator": "src/lib.rs",
       "seed": "fixed",
-      "source": "运行 cargo test --lib --locked w1_http_tests。用固定的合成 OHLC 探针检查脱敏，临时文件、隔离套接字与内存路由验证管理员会话、游客和主机配置。策略实验室子模块用隔离的合成进程验证信号与执行回执。"
+      "source": "运行 cargo test --lib --locked w1_http_tests。用固定的合成 OHLC 探针检查脱敏，临时文件、隔离套接字与内存路由验证管理员会话、游客和主机配置。策略实验室子模块用隔离的合成进程验证信号与执行回执。 新增 market_controls 子模块，用内存路由和本机临时套接字核验清单及许可写操作的会话、来源和防重放要求。"
     },
     "src/market_options/radar/coverage.rs": {
-      "sha256": "dc4e8a294eea61b0ee6db2e5e328ac7cbd55879713f801e42a83e4fde2cc35f1",
+      "sha256": "3e0d345fa8aa723c392b8685915830fb3b70cd716f8a9b2ce85c954f633e98e1",
       "generator": "src/market_reads/tests/minute_coverage.rs",
       "seed": "fixed",
-      "source": "运行 cargo test --locked --offline market_options::radar::coverage 与 market_reads::tests::minute_coverage。通过回环替身构建固定日期和精确 OHLC，另在查询层核对纽约开盘前后的日期上限。"
+      "source": "运行 cargo test --locked --offline market_options::radar::coverage 与 market_reads::tests::minute_coverage。通过回环替身构建固定日期和精确 OHLC，另在查询层核对纽约开盘前后的日期上限。 使用名称投影验证所有已支持的定月格式和历史指数。"
+    },
+    "src/market-names.json": {
+      "sha256": "66b0b18d0062fbb83b4ecc0ae74c3d7c64b09853350c700516bad8346239268c",
+      "generator": "scripts/gen-finance-client.sh",
+      "seed": "openapi/finance.commit 记录的 Finance 提交",
+      "source": "在该 Finance 提交运行 python -B scripts/export_market_reference.py LOCAL_WEB/src/market-names.json，仅导出公开名称语法、结算类别及策略摘要。脚本使用 --check 核验。没有配置盘内容、账户、订阅意向或真实行情。"
+    },
+    "src/subaccounts.rs": {
+      "sha256": "cda063a5062b77c144aa0a585908eee21beb15f727e57df96fe408f1f49f6b53",
+      "generator": "src/lib.rs",
+      "seed": "fixed",
+      "source": "运行 cargo test --locked --offline subaccounts::tests::exact_contract_amount。固定合成定点数、单位与日期在内存构造，验证带方向名义金额、非整数合约、乘数、原币市值与截断。 运行 cargo test --locked --offline --lib subaccounts::tests，使用固定的策略版本、合成摘要和命名字段检查绑定请求、执行确认及回读。"
+    },
+    "src/market_reads/tests/watermarks_overlay.rs": {
+      "sha256": "95508a55ce742044d46de0941f3e6c72212ac60de8645cf2129343e393b76786",
+      "generator": "src/market_reads/tests.rs",
+      "seed": "fixed",
+      "source": "运行 cargo test --locked --offline watermarks_overlay。用固定日期和合成只读路由校验实际根、关联底层、精确时间、行情许可、未计价张数与曲面观测。"
+    },
+    "src/w1_http_tests/market_controls.rs": {
+      "sha256": "fd333cf5991c64bf5a0349b4fca7f8c7eb5526dcab6e6c21e3b1cd75e6dc60c2",
+      "generator": "src/w1_http_tests.rs",
+      "seed": "fixed",
+      "source": "运行 cargo test --locked --offline market_controls。进程内会话、临时 Unix 套接字、虚构确认字符串和拒绝响应验证两项管理操作。"
     }
   }
 }

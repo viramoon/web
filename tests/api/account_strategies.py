@@ -77,6 +77,20 @@ def exercise(fixture, port, token, socket_dir):
         assert receipt["account_id"] == channel + "_desk" and receipt["sub_account_id"] == SID
         return receipt
 
+    def positions(channel):
+        entity = send(OVERVIEW + "/" + channel + "_desk")["entity"]
+        return entity["sub_accounts"][0]["positions"]
+
+    def assert_equity_holding(channel):
+        (holding,) = positions(channel)
+        assert (holding["symbol"], holding["quantity_unit"]) == (SYMBOL, "share")
+        assert (Decimal(holding["quantity"]), Decimal(holding["multiplier"])) == (20, 1)
+        if holding.get("mark_price") is None:
+            assert holding.get("mark_amount") is None and holding.get("market_value") is None
+        else:
+            amount = 20 * Decimal(holding["mark_price"])
+            assert Decimal(holding["mark_amount"]) == Decimal(holding["market_value"]) == amount
+
     visitor, headers, denial = call_http(port, CATALOG)
     assert visitor == 401 and headers["Cache-Control"] == "no-store" and "pair" not in str(denial)
     assert send(OVERVIEW)["entities"] == []
@@ -159,6 +173,7 @@ def exercise(fixture, port, token, socket_dir):
         assert fill["last_order"] == order
         held = observe(channel, permits[channel])
         assert held["status"] == "holding" and held["last_order"] == order
+        assert_equity_holding(channel)
     assert [m.account for m in fixture.messages] == list(ACCOUNTS.values())
     assert all((m.action, m.tif, m.totalQuantity) == ("BUY", "IOC", "20") for m in fixture.messages)
     assert len({m.orderRef for m in fixture.messages}) == 2
@@ -202,6 +217,8 @@ def exercise(fixture, port, token, socket_dir):
         status="filled", side="sell", requested=20, filled=20, at_ns=str(fixture.now)
     )
     assert len(fixture.messages) == 3 and fixture.messages[-1].account == ACCOUNTS["live"]
+    assert positions("live") == []
+    assert_equity_holding("paper")
     # Even a newly withdrawn pending target must be safe to abort. Approval
     # withdrawal cannot silently replace the bound digest or block disarming.
     returning = dict(base, new_strategy=strategy(a), binding_revision=2)

@@ -13,9 +13,21 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize)]
 pub struct OptionOverlayActivitySummary {
+    #[serde(
+        rename = "amount_reason",
+        default,
+        with = "::serde_with::rust::double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub amount_reason: Option<Option<String>>,
     /// Exact fixed-point Decimal string for market prices, strikes, volumes, OI, IV, and skew.
-    #[serde(rename = "call_premium")]
-    pub call_premium: String,
+    #[serde(
+        rename = "call_premium",
+        default,
+        with = "::serde_with::rust::double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub call_premium: Option<Option<String>>,
     /// Exact fixed-point Decimal string for market prices, strikes, volumes, OI, IV, and skew.
     #[serde(rename = "call_volume")]
     pub call_volume: String,
@@ -24,8 +36,24 @@ pub struct OptionOverlayActivitySummary {
     #[serde(rename = "excluded_future_quotes")]
     pub excluded_future_quotes: u64,
     /// Exact fixed-point Decimal string for market prices, strikes, volumes, OI, IV, and skew.
+    #[serde(
+        rename = "known_premium",
+        default,
+        with = "::serde_with::rust::double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub known_premium: Option<Option<String>>,
+    /// Exact fixed-point Decimal string for market prices, strikes, volumes, OI, IV, and skew.
     #[serde(rename = "net_signed_volume")]
     pub net_signed_volume: String,
+    /// Exact fixed-point Decimal string for market prices, strikes, volumes, OI, IV, and skew.
+    #[serde(
+        rename = "priced_contracts",
+        default,
+        with = "::serde_with::rust::double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub priced_contracts: Option<Option<String>>,
     /// Exact fixed-point Decimal string for market prices, strikes, volumes, OI, IV, and skew.
     #[serde(
         rename = "put_call_oi_ratio",
@@ -43,8 +71,13 @@ pub struct OptionOverlayActivitySummary {
     )]
     pub put_call_volume_ratio: Option<Option<String>>,
     /// Exact fixed-point Decimal string for market prices, strikes, volumes, OI, IV, and skew.
-    #[serde(rename = "put_premium")]
-    pub put_premium: String,
+    #[serde(
+        rename = "put_premium",
+        default,
+        with = "::serde_with::rust::double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub put_premium: Option<Option<String>>,
     /// Exact fixed-point Decimal string for market prices, strikes, volumes, OI, IV, and skew.
     #[serde(rename = "put_volume")]
     pub put_volume: String,
@@ -54,6 +87,14 @@ pub struct OptionOverlayActivitySummary {
     /// Exact fixed-point Decimal string for market prices, strikes, volumes, OI, IV, and skew.
     #[serde(rename = "total_volume")]
     pub total_volume: String,
+    /// Exact fixed-point Decimal string for market prices, strikes, volumes, OI, IV, and skew.
+    #[serde(
+        rename = "unpriced_contracts",
+        default,
+        with = "::serde_with::rust::double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub unpriced_contracts: Option<Option<String>>,
     /// Exact fixed-point Decimal string for market prices, strikes, volumes, OI, IV, and skew.
     #[serde(rename = "visible_call_oi")]
     pub visible_call_oi: String,
@@ -66,12 +107,10 @@ pub struct OptionOverlayActivitySummary {
 
 impl OptionOverlayActivitySummary {
     pub fn new(
-        call_premium: String,
         call_volume: String,
         excluded_future_oi: u64,
         excluded_future_quotes: u64,
         net_signed_volume: String,
-        put_premium: String,
         put_volume: String,
         total_visible_oi: String,
         total_volume: String,
@@ -80,17 +119,21 @@ impl OptionOverlayActivitySummary {
         visible_put_oi: String,
     ) -> OptionOverlayActivitySummary {
         OptionOverlayActivitySummary {
-            call_premium,
+            amount_reason: None,
+            call_premium: None,
             call_volume,
             excluded_future_oi,
             excluded_future_quotes,
+            known_premium: None,
             net_signed_volume,
+            priced_contracts: None,
             put_call_oi_ratio: None,
             put_call_volume_ratio: None,
-            put_premium,
+            put_premium: None,
             put_volume,
             total_visible_oi,
             total_volume,
+            unpriced_contracts: None,
             visible_call_oi,
             visible_contracts,
             visible_put_oi,

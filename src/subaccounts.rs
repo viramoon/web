@@ -258,7 +258,48 @@ fn validate_risk_utilization(u: &models::RiskUtilizationView) -> bool {
         && opt_double_decimal_ok(&u.max_drawdown_bps)
 }
 
+// Mirror Finance ScaledDec::quote_amount. All three operands retain their
+// full precision until the signed division at the 32-place reporting boundary.
+fn matches_mark(qty: &str, price: &str, multiple: &str, amount: &str) -> bool {
+    use crate::market_types::scaled_amount;
+    use num_bigint_dig::BigInt;
+    let [Some(q), Some(p), Some(m), Some(a)] = [qty, price, multiple, amount].map(scaled_amount)
+    else {
+        return false;
+    };
+    let one = BigInt::from(10_u128.pow(32));
+    let scale = &one * &one;
+    (q * p * m) / scale == a
+}
+
 fn validate_holding(h: &models::SubAccountHoldingView) -> bool {
+    let unit = opt_double_str(&h.quantity_unit);
+    let multiple = opt_double_str(&h.multiplier);
+    let marked = opt_double_str(&h.mark_amount);
+    if unit.is_some() || multiple.is_some() || marked.is_some() {
+        let expected = match h.asset.as_str() {
+            "stock" | "etf" => Some("share"),
+            "option" | "future" | "fop" => Some("contract"),
+            _ => None,
+        };
+        if unit != expected
+            || !multiple.is_some_and(is_positive_decimal)
+            || unit == Some("share") && multiple.is_none_or(|m| !same_decimal(m, "1"))
+            || unit == Some("contract")
+                && canonical_decimal(&h.quantity).is_none_or(|s| s.contains('.'))
+            || marked.is_some() != opt_double_str(&h.mark_price).is_some()
+            || marked
+                .zip(opt_double_str(&h.mark_price))
+                .is_some_and(|(a, p)| !multiple.is_some_and(|m| matches_mark(&h.quantity, p, m, a)))
+            || !opt_double_decimal_ok(&h.mark_amount)
+            || matches!(h.asset.as_str(), "future" | "fop")
+                && opt_double_str(&h.market_value).is_some()
+            || opt_double_str(&h.market_value)
+                .is_some_and(|mv| !marked.is_some_and(|v| same_decimal(v, mv)))
+        {
+            return false;
+        }
+    }
     valid_symbol(&h.symbol)
         && valid_ref_token(&h.asset)
         && valid_currency(&h.currency)
@@ -3404,6 +3445,45 @@ pub(crate) fn register_openapi(spec: &mut Value, upstream: &Value) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exact_contract_amount_is_not_future_equity_or_an_option_underlying() {
+        assert!(matches_mark("-2", "1.25", "50", "-125.000"));
+        assert!(!matches_mark("-2", "1.25", "50", "250"));
+        assert!(matches_mark(
+            "9007199254740993",
+            "0.00000000000000000000000000000001",
+            "1",
+            "0.00000000000000009007199254740993"
+        ));
+        assert!(matches_mark(
+            "0.25",
+            "0.00000000000000000000000000000006",
+            "1",
+            "0.00000000000000000000000000000001"
+        ));
+        let mut row = serde_json::json!({
+            "symbol":"ES-20270319","asset":"future","quantity_unit":"contract","quantity":"1","currency":"USD",
+            "multiplier":"50","mark_price":"6000.25","cost_basis":"300000","mark_amount":"300012.5","market_value":null,
+            "unrealized_pnl":"12.5"
+        });
+        let check = |v: serde_json::Value| validate_holding(&serde_json::from_value(v).unwrap());
+        assert!(check(row.clone()));
+        for (key, value) in [
+            ("quantity_unit", "share"),
+            ("multiplier", "1"),
+            ("mark_amount", "6000.25"),
+            ("market_value", "300012.5"),
+            ("quantity", "0.5"),
+        ] {
+            let mut bad = row.clone();
+            bad[key] = value.into();
+            assert!(!check(bad), "{key}");
+        }
+        row["asset"] = "option".into();
+        row["market_value"] = "300012.50".into();
+        assert!(check(row));
+    }
 
     #[test]
     fn canonical_decimal_normalizes_exact_strings_without_float() {

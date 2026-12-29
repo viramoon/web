@@ -15,6 +15,13 @@ use serde::{Deserialize, Serialize};
 pub struct OptionOverlayResponse {
     #[serde(rename = "activity_summary")]
     pub activity_summary: Box<models::OptionOverlayActivitySummary>,
+    #[serde(
+        rename = "asset_class",
+        default,
+        with = "::serde_with::rust::double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub asset_class: Option<Option<String>>,
     #[serde(rename = "bar_close_ns")]
     pub bar_close_ns: i64,
     #[serde(rename = "bar_minute")]
@@ -23,8 +30,36 @@ pub struct OptionOverlayResponse {
     pub bar_open_ns: i64,
     #[serde(rename = "chain")]
     pub chain: Vec<models::OptionOverlayContractRow>,
+    #[serde(
+        rename = "listing_root",
+        default,
+        with = "::serde_with::rust::double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub listing_root: Option<Option<String>>,
+    #[serde(
+        rename = "missing_reason",
+        default,
+        with = "::serde_with::rust::double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub missing_reason: Option<Option<String>>,
     #[serde(rename = "options_access")]
     pub options_access: Box<models::ProductPolicy>,
+    #[serde(
+        rename = "reference_available_ns",
+        default,
+        with = "::serde_with::rust::double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub reference_available_ns: Option<Option<i64>>,
+    #[serde(
+        rename = "reference_source",
+        default,
+        with = "::serde_with::rust::double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub reference_source: Option<Option<String>>,
     #[serde(rename = "session_date")]
     pub session_date: String,
     #[serde(rename = "skew_summary")]
@@ -45,6 +80,13 @@ pub struct OptionOverlayResponse {
         skip_serializing_if = "Option::is_none"
     )]
     pub underlying_bar: Option<Option<Box<models::UnderlyingOverlayBar>>>,
+    #[serde(
+        rename = "underlying_id",
+        default,
+        with = "::serde_with::rust::double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub underlying_id: Option<Option<String>>,
 }
 
 impl OptionOverlayResponse {
@@ -62,11 +104,16 @@ impl OptionOverlayResponse {
     ) -> OptionOverlayResponse {
         OptionOverlayResponse {
             activity_summary: Box::new(activity_summary),
+            asset_class: None,
             bar_close_ns,
             bar_minute,
             bar_open_ns,
             chain,
+            listing_root: None,
+            missing_reason: None,
             options_access: Box::new(options_access),
+            reference_available_ns: None,
+            reference_source: None,
             session_date,
             skew_summary: Box::new(skew_summary),
             smile_points: None,
@@ -74,6 +121,7 @@ impl OptionOverlayResponse {
             term_structure: None,
             underlying_access: Box::new(underlying_access),
             underlying_bar: None,
+            underlying_id: None,
         }
     }
 }

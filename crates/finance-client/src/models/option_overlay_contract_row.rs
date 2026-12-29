@@ -13,6 +13,13 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize)]
 pub struct OptionOverlayContractRow {
+    #[serde(
+        rename = "amount_reason",
+        default,
+        with = "::serde_with::rust::double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub amount_reason: Option<Option<String>>,
     /// Exact fixed-point Decimal string for market prices, strikes, volumes, OI, IV, and skew.
     #[serde(
         rename = "ask",
@@ -29,6 +36,13 @@ pub struct OptionOverlayContractRow {
         skip_serializing_if = "Option::is_none"
     )]
     pub bid: Option<Option<String>>,
+    #[serde(
+        rename = "contract_id",
+        default,
+        with = "::serde_with::rust::double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub contract_id: Option<Option<String>>,
     /// Exact fixed-point Decimal string for market prices, strikes, volumes, OI, IV, and skew.
     #[serde(rename = "cumulative_volume")]
     pub cumulative_volume: String,
@@ -52,12 +66,27 @@ pub struct OptionOverlayContractRow {
     pub iv: Option<Option<String>>,
     /// Exact fixed-point Decimal string for market prices, strikes, volumes, OI, IV, and skew.
     #[serde(
+        rename = "known_premium",
+        default,
+        with = "::serde_with::rust::double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub known_premium: Option<Option<String>>,
+    /// Exact fixed-point Decimal string for market prices, strikes, volumes, OI, IV, and skew.
+    #[serde(
         rename = "last_trade_price",
         default,
         with = "::serde_with::rust::double_option",
         skip_serializing_if = "Option::is_none"
     )]
     pub last_trade_price: Option<Option<String>>,
+    #[serde(
+        rename = "listing_root",
+        default,
+        with = "::serde_with::rust::double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub listing_root: Option<Option<String>>,
     /// Exact fixed-point Decimal string for market prices, strikes, volumes, OI, IV, and skew.
     #[serde(
         rename = "mid",
@@ -82,11 +111,26 @@ pub struct OptionOverlayContractRow {
     pub quote_ts_ns: Option<Option<i64>>,
     #[serde(rename = "right")]
     pub right: String,
+    #[serde(
+        rename = "spec_version",
+        default,
+        with = "::serde_with::rust::double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub spec_version: Option<Option<String>>,
     /// Exact fixed-point Decimal string for market prices, strikes, volumes, OI, IV, and skew.
     #[serde(rename = "strike")]
     pub strike: String,
     #[serde(rename = "trade_count")]
     pub trade_count: u64,
+    /// Exact fixed-point Decimal string for market prices, strikes, volumes, OI, IV, and skew.
+    #[serde(
+        rename = "unpriced_contracts",
+        default,
+        with = "::serde_with::rust::double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub unpriced_contracts: Option<Option<String>>,
     /// Exact fixed-point Decimal string for market prices, strikes, volumes, OI, IV, and skew.
     #[serde(
         rename = "visible_oi",
@@ -106,19 +150,25 @@ impl OptionOverlayContractRow {
         trade_count: u64,
     ) -> OptionOverlayContractRow {
         OptionOverlayContractRow {
+            amount_reason: None,
             ask: None,
             bid: None,
+            contract_id: None,
             cumulative_volume,
             expiry,
             gamma: None,
             iv: None,
+            known_premium: None,
             last_trade_price: None,
+            listing_root: None,
             mid: None,
             oi_available_ts_ns: None,
             quote_ts_ns: None,
             right,
+            spec_version: None,
             strike,
             trade_count,
+            unpriced_contracts: None,
             visible_oi: None,
         }
     }

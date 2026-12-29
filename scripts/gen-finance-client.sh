@@ -45,6 +45,10 @@ case "$mode" in
         sha=$(git -C "$2" rev-parse --verify "$sha^{commit}")
         # Commit timestamps can predate a cached exporter from a different revision.
         git -C "$2" archive "$sha" | tar -xm -C "$work/finance"
+        python3 -I -B "$work/finance/scripts/export_market_reference.py" "$work/market-names.json"
+        if [[ $mode == --check-from-finance ]]; then
+            cmp -- "$work/market-names.json" "$root/src/market-names.json"
+        fi
         (cd "$work/finance" && cargo run --locked --quiet -p finance-api -- export-openapi) > "$work/finance.json"
         input="$work/finance.json"
         stream_input="$work/read-stream"
@@ -119,6 +123,9 @@ if [[ $mode == --check* ]]; then
 else
     mkdir -p "$client" "$(dirname "$snapshot")"
     if [[ ! $input -ef $snapshot ]]; then cp -- "$input" "$snapshot"; fi
+    if [[ $mode == from-finance ]]; then
+        cp -- "$work/market-names.json" "$root/src/market-names.json"
+    fi
     if [[ -n $stream_input ]]; then
         for file in "${stream_files[@]}"; do
             cp -- "$stream_input/$file" "$root/openapi/finance.$file"

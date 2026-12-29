@@ -107,6 +107,8 @@ fn supported(action: &str) -> bool {
             | "theta"
             | "databento"
             | "market-availability"
+            | "market-intent"
+            | "market-permission"
             | "drive"
             | "library"
             | "remove-credential"

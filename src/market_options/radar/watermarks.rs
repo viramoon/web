@@ -1,5 +1,6 @@
 //! Administrator-only radar 3-tier watermarks, gap-to-partition receipt drilldown,
 //! and point-in-time (PIT) underlying + option overlay gateway reads.
+mod series;
 use super::{
     AppState, DateTime, HashSet, Json, MarketReadError, NaiveDate, New_York, OptionReadError,
     ProductPolicy, Query, QueryRejection, State, Utc, future_expiry, grant, invalid, opt, parsed,
@@ -65,6 +66,9 @@ pub(crate) struct OptionOverlayQuery {
     bar_close_ns: Option<i64>,
     expiry: Option<NaiveDate>,
     max_contracts: Option<u16>,
+    listing_root: Option<String>,
+    underlying_id: Option<String>,
+    asset_class: Option<String>,
 }
 
 pub(super) fn hex64(s: &str) -> bool {
@@ -420,7 +424,7 @@ impl OptionOverlayQuery {
         let first = NaiveDate::from_ymd_opt(2012, 1, 1).unwrap();
         let max_contracts = self.max_contracts.unwrap_or(DEFAULT_OVERLAY_CONTRACTS);
         valid_gap_symbol(&self.symbol, false)
-            && !self.symbol.starts_with("VX-")
+            && self.valid_identity()
             && (first..=today).contains(&self.session_date)
             && self.expiry.is_none_or(|exp| exp >= self.session_date)
             && self.minute.is_none_or(|m| (570..960).contains(&m))
@@ -476,13 +480,9 @@ impl OptionOverlayQuery {
     }
 
     fn validate(&self, resp: &OptionOverlayResponse) -> Result<(), OptionReadError> {
-        grant(&resp.underlying_access)?;
+        self.check_reference(resp)?;
         grant(&resp.options_access)?;
-        if resp.underlying_access.source != "ibkr"
-            || resp.underlying_access.product != "underlying"
-            || resp.options_access.source != "thetadata"
-            || resp.options_access.product != "options"
-        {
+        if resp.options_access.source != "thetadata" || resp.options_access.product != "options" {
             return Err(invalid());
         }
         let max_contracts = usize::from(self.max_contracts.unwrap_or(DEFAULT_OVERLAY_CONTRACTS));
@@ -531,11 +531,10 @@ impl OptionOverlayQuery {
             &act.visible_call_oi,
             &act.visible_put_oi,
             &act.total_visible_oi,
-            &act.call_premium,
-            &act.put_premium,
         ]
         .into_iter()
         .any(|v| !exact_nonnegative(v))
+            || !self.valid_amounts(act)
             || exact_decimal(&act.net_signed_volume).is_none()
             || [&act.put_call_volume_ratio, &act.put_call_oi_ratio]
                 .into_iter()
@@ -577,6 +576,7 @@ impl OptionOverlayQuery {
                 || self.expiry.is_some_and(|expected| exp != expected)
                 || !matches!(row.right.as_str(), "C" | "P")
                 || !seen_contracts.insert((exp, strike_dec, row.right.as_str()))
+                || !self.valid_contract(row)
                 || !exact_nonnegative(&row.cumulative_volume)
                 || row.trade_count > MAX_SAFE_INT
                 || [
@@ -604,7 +604,7 @@ impl OptionOverlayQuery {
                 return Err(invalid());
             }
         }
-        Ok(())
+        self.check_surface(resp)
     }
 }
 
@@ -623,6 +623,9 @@ pub(crate) async fn option_overlay(
     let bar_close_ns = q.bar_close_ns;
     let expiry = q.expiry.map(|d| d.to_string());
     let max_contracts = q.max_contracts.map(u32::from);
+    let listing_root = q.listing_root.as_deref();
+    let underlying_id = q.underlying_id.as_deref();
+    let asset_class = q.asset_class.as_deref();
     let resp = state
         .finance
         .radar()
@@ -637,6 +640,9 @@ pub(crate) async fn option_overlay(
                     bar_close_ns,
                     expiry,
                     max_contracts,
+                    listing_root,
+                    underlying_id,
+                    asset_class,
                 )
                 .await
             }

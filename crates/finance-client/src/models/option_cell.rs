@@ -14,6 +14,13 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize)]
 pub struct OptionCell {
     #[serde(
+        rename = "amount_reason",
+        default,
+        with = "::serde_with::rust::double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub amount_reason: Option<Option<String>>,
+    #[serde(
         rename = "buy",
         default,
         with = "::serde_with::rust::double_option",
@@ -27,6 +34,13 @@ pub struct OptionCell {
         skip_serializing_if = "Option::is_none"
     )]
     pub change: Option<Option<String>>,
+    #[serde(
+        rename = "contract_id",
+        default,
+        with = "::serde_with::rust::double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub contract_id: Option<Option<String>>,
     #[serde(
         rename = "dealer",
         default,
@@ -92,8 +106,29 @@ pub struct OptionCell {
         skip_serializing_if = "Option::is_none"
     )]
     pub iv: Option<Option<String>>,
+    #[serde(
+        rename = "known_premium",
+        default,
+        with = "::serde_with::rust::double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub known_premium: Option<Option<String>>,
     #[serde(rename = "last_trade")]
     pub last_trade: String,
+    #[serde(
+        rename = "multiplier",
+        default,
+        with = "::serde_with::rust::double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub multiplier: Option<Option<u32>>,
+    #[serde(
+        rename = "native_id",
+        default,
+        with = "::serde_with::rust::double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub native_id: Option<Option<String>>,
     #[serde(
         rename = "oi",
         default,
@@ -139,6 +174,13 @@ pub struct OptionCell {
     )]
     pub sell: Option<Option<String>>,
     #[serde(
+        rename = "spec_version",
+        default,
+        with = "::serde_with::rust::double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub spec_version: Option<Option<String>>,
+    #[serde(
         rename = "spot",
         default,
         with = "::serde_with::rust::double_option",
@@ -162,12 +204,33 @@ pub struct OptionCell {
     )]
     pub tape_volume: Option<Option<String>>,
     #[serde(
+        rename = "underlying_id",
+        default,
+        with = "::serde_with::rust::double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub underlying_id: Option<Option<String>>,
+    #[serde(
         rename = "unknown",
         default,
         with = "::serde_with::rust::double_option",
         skip_serializing_if = "Option::is_none"
     )]
     pub unknown: Option<Option<String>>,
+    #[serde(
+        rename = "unpriced",
+        default,
+        with = "::serde_with::rust::double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub unpriced: Option<Option<String>>,
+    #[serde(
+        rename = "verified_last_trade",
+        default,
+        with = "::serde_with::rust::double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub verified_last_trade: Option<Option<String>>,
     #[serde(
         rename = "volume",
         default,
@@ -180,8 +243,10 @@ pub struct OptionCell {
 impl OptionCell {
     pub fn new(expiry: String, last_trade: String, right: String, strike: String) -> OptionCell {
         OptionCell {
+            amount_reason: None,
             buy: None,
             change: None,
+            contract_id: None,
             dealer: None,
             eod_volume: None,
             expiry,
@@ -192,7 +257,10 @@ impl OptionCell {
             greek_ns: None,
             greek_source: None,
             iv: None,
+            known_premium: None,
             last_trade,
+            multiplier: None,
+            native_id: None,
             oi: None,
             oi_ns: None,
             premium: None,
@@ -200,11 +268,15 @@ impl OptionCell {
             publication_ms: None,
             right,
             sell: None,
+            spec_version: None,
             spot: None,
             spot_ms: None,
             strike,
             tape_volume: None,
+            underlying_id: None,
             unknown: None,
+            unpriced: None,
+            verified_last_trade: None,
             volume: None,
         }
     }

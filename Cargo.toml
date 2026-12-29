@@ -37,6 +37,7 @@ utoipa = { version = "5", features = ["chrono"] }
 uuid = { version = "1", features = ["v4"] }
 zeroize = "1"
 tempfile = "3"
+num-bigint-dig = { version = "=0.8.6", default-features = false, features = ["u64_digit"] }
 
 [dev-dependencies]
 tokio = { version = "1", features = ["test-util"] }

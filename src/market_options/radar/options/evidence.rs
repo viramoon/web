@@ -17,7 +17,8 @@ fn minute(row: &OptionMinute) -> bool {
     row.minute < 1440
         && (g.is_some() || f.is_some())
         && f.is_none_or(|v| {
-            chain::amounts(opt(&v.premium), opt(&v.buy), opt(&v.sell))
+            super::super::terms::minute(v)
+                && chain::amounts(opt(&v.premium), opt(&v.buy), opt(&v.sell))
                 && chain::signed_quantity(&v.volume, &v.unknown, opt(&v.dealer))
         })
         && g.is_none_or(|v| {
@@ -301,6 +302,7 @@ impl Prints {
                 .is_some_and(|d| (0..62).contains(&(self.session_date - d).num_days()))
                 && self.contract(&h.cell.expiry, &h.cell.strike, &h.cell.right)
                 && chain::cell(&h.cell, &h.session_date)
+                && super::super::terms::cell(&p.root, &h.cell)
         }) && p.rows.iter().all(|r| {
             clock(r.ms)
                 && before.is_none_or(|b| r.ms <= b.0)
@@ -319,6 +321,7 @@ impl Prints {
                     r.exchange,
                 ))
                 && (!self.unusual.unwrap_or(false) || r.unusual)
+                && super::super::terms::print(&p.root, r)
                 && evidence(r)
         })
     }

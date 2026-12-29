@@ -39,12 +39,10 @@ impl Request {
         if future_expiry(&self.symbol).is_some() {
             return "future";
         }
-        match self.symbol.as_str() {
-            "VIX" | "SPX" | "VVIX" | "NDX" | "XSP" | "RUT" | "INDU" | "TICK-NASD" | "TRIN-NASD"
-            | "AD-NASD" | "VOL-NASD" | "TICK-NYSE" | "TRIN-NYSE" | "AD-NYSE" | "VOL-NYSE" => {
-                "index"
-            }
-            _ => "equity",
+        if crate::market_types::historical_index(&self.symbol) {
+            "index"
+        } else {
+            "equity"
         }
     }
     fn last_day(&self, now: DateTime<chrono_tz::Tz>) -> NaiveDate {
@@ -59,10 +57,11 @@ impl Request {
         let first = NaiveDate::from_ymd_opt(2007, 1, 1).unwrap();
         let valid_contract = match (self.expiry, self.strike.as_deref(), self.right.as_deref()) {
             (None, None, None) => {
-                !self.symbol.starts_with("VX-") || future_expiry(&self.symbol).is_some()
+                !crate::market_types::dated_candidate(&self.symbol)
+                    || future_expiry(&self.symbol).is_some()
             }
             (Some(day), Some(s), Some("C" | "P")) => {
-                !self.symbol.starts_with("VX-")
+                !crate::market_types::dated_candidate(&self.symbol)
                     && future_expiry(&self.symbol).is_none()
                     && strike(s)
                     && (first..=NaiveDate::from_ymd_opt(9999, 12, 31).unwrap()).contains(&day)
@@ -80,9 +79,7 @@ impl Request {
     }
     fn outside(&self, date: NaiveDate) -> bool {
         if let Some(exp) = self.expiry {
-            return date > exp
-                || (date == exp
-                    && matches!(self.symbol.as_str(), "SPX" | "VIX" | "VIXW" | "NDX" | "RUT"));
+            return date > exp || (date == exp && super::am_settlement(&self.symbol));
         }
         future_expiry(&self.symbol).is_some_and(|exp| date >= exp)
     }
