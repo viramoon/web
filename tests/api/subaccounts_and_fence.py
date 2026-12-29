@@ -12,6 +12,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
+import re
 import secrets
 import shutil
 import subprocess
@@ -730,6 +731,27 @@ def run_suite(root, mock, socket_dir):
     with booted_web(root, mock, socket_dir) as (port, token):
         bearer = {"Authorization": "Bearer " + token}
         host_origin = f"http://127.0.0.1:{port}"
+
+        # The exported contract and the actual request parser agree, including
+        # values that parse successfully but exceed available synthetic funds.
+        spec = json.loads(subprocess.check_output([os.environ["WEB_BIN"], "export-openapi"]))
+        schemas = spec["components"]["schemas"]
+        pattern = schemas["PortfolioDecimal"]["pattern"]
+        assert pattern == schemas["MoneyText"]["pattern"]
+        for idx, (amount, valid) in enumerate([
+            ("0", True), ("0.00", True), ("01.0", False),
+            ("9" * 48, True), ("9" * 49, False),
+            ("1." + "2" * 32, True), ("1." + "2" * 33, False),
+        ]):
+            assert bool(re.fullmatch(pattern, amount)) == valid
+            before = len(mock.post_calls)
+            status, _, _ = call_http(
+                port, "/api/v1/accounts/subaccounts/paper_main/allocations", method="POST",
+                headers={**bearer, "Idempotency-Key": f"decimal-{idx}"},
+                payload={"mode": "fixed", "merge": True, "allocations": {"boundary": amount}},
+            )
+            assert status in ((200, 409) if valid else (400,)), (status, amount)
+            assert len(mock.post_calls) == before + int(valid)
 
         # 1. Existing routes & readiness remain 100% intact
         code, hdrs, body = call_http(port, "/api/v1/accounts", headers=bearer)

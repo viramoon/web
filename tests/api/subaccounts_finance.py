@@ -79,10 +79,19 @@ def exercise(root, socket_dir, web_on, finance_on):
         signal = detail["attribution"]["signal_hypothetical"]
         assert signal["completeness_status"] == "hypothetical_unfilled"
         assert not signal["counts_toward_realized_pnl"] and signal.get("net_realized_pnl") is None
+        for length, expected in [(76, 200), (77, 200), (80, 400)]:
+            preview = send(DETAIL + "/bindings", f"preview-{length}", {
+                "target": "sub_account", "sub_account_id": "alpha_sub", "dry_run": True,
+                "strategy": {"strategy_id": "z" * length, "strategy_version": "1", "strategy_digest": "a" * 64},
+            }, expected=expected)
+            if expected == 200:
+                assert preview["strategy_version_ref"] == "z" * length + "@v1" and not preview["applied"]
         bind = send(DETAIL + "/bindings", "child", {
             "target": "sub_account", "sub_account_id": "alpha_sub", "risk_profile": child,
-            "strategy": {"strategy_id": "alpha", "strategy_version": "1", "strategy_digest": "a" * 64},
+            "strategy": {"strategy_id": "z" * 77, "strategy_version": "1", "strategy_digest": "a" * 64},
         })
+        assert bind["strategy_version_ref"] == "z" * 77 + "@v1"
+        assert send(OVERVIEW)["entities"][0]["sub_accounts"][0]["strategy_version_ref"] == bind["strategy_version_ref"]
         confirm = {
             "environment": "paper", "masked_account_id": "paper_main", "sub_account_id": "alpha_sub",
             "strategy_version_ref": bind["strategy_version_ref"], "capital": "40000",
@@ -93,6 +102,14 @@ def exercise(root, socket_dir, web_on, finance_on):
             "sub_account_id": "alpha_sub", "mode": "execution_enabled", "confirmation": confirm,
         })
         assert mode["sub_accounts"][0]["execution_mode"] == "execution_enabled"
+        switch = EXECUTION + "/strategy-switch"
+        target = {"strategy_id": "y" * 79, "strategy_version": "2" * 32, "strategy_digest": "b" * 64}
+        base = {"operator": "test", "sub_account_id": "alpha_sub"}
+        started = send(switch, "long-switch", {**base, "action": "begin", "new_strategy": target})
+        assert len(started["pending_strategy_ref"]) == 113
+        assert send(DETAIL)["entity"]["sub_accounts"][0]["pending_strategy_ref"] == started["pending_strategy_ref"]
+        aborted = send(switch, "abort", {**base, "action": "abort"})
+        assert aborted["switch_state"] == "steady" and not aborted.get("pending_strategy_ref")
 
 
 if __name__ == "__main__":

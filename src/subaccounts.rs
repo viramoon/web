@@ -163,6 +163,15 @@ fn valid_strategy_version(s: &str) -> bool {
         && valid_ref_token(s)
 }
 
+// A reference contains two separately validated fields plus the literal "@v".
+// Historical opaque labels remain subject to the original 79-byte guard.
+fn valid_strategy_ref(s: &str) -> bool {
+    match s.split_once("@v") {
+        Some((id, version)) => valid_strategy_id(id) && valid_strategy_version(version),
+        None => valid_ref_token(s),
+    }
+}
+
 fn valid_grant_ref(s: &str) -> bool {
     if !valid_ref_token(s) {
         return false;
@@ -278,10 +287,10 @@ fn validate_virtual_subaccount(sub: &models::VirtualSubAccountView) -> bool {
             "steady" | "pausing_old_binding" | "awaiting_handoff"
         )
         && sub.binding_revision >= 1
-        && opt_double_str(&sub.strategy_version_ref).is_none_or(valid_ref_token)
+        && opt_double_str(&sub.strategy_version_ref).is_none_or(valid_strategy_ref)
         && opt_double_str(&sub.strategy_digest).is_none_or(valid_hex64)
-        && opt_double_str(&sub.pending_strategy_ref).is_none_or(valid_ref_token)
-        && opt_double_str(&sub.legacy_strategy_ref).is_none_or(valid_ref_token)
+        && opt_double_str(&sub.pending_strategy_ref).is_none_or(valid_strategy_ref)
+        && opt_double_str(&sub.legacy_strategy_ref).is_none_or(valid_strategy_ref)
         && sub
             .legacy_positions
             .iter()
@@ -385,7 +394,7 @@ fn validate_coordinated_order(o: &models::CoordinatedOrderView) -> bool {
                 && c.requested_quantity >= 0
                 && c.filled_quantity >= 0
                 && is_non_negative_decimal(&c.apportioned_fee)
-                && opt_double_str(&c.strategy_version_ref).is_none_or(valid_ref_token)
+                && opt_double_str(&c.strategy_version_ref).is_none_or(valid_strategy_ref)
         })
 }
 
@@ -507,7 +516,7 @@ fn validate_binding_response(
         && matches!(resp.target.as_str(), "entity" | "sub_account")
         && opt_double_str(&resp.sub_account_id).is_none_or(alias)
         && opt_double_str(&resp.risk_profile_digest).is_none_or(valid_hex64)
-        && opt_double_str(&resp.strategy_version_ref).is_none_or(valid_ref_token)
+        && opt_double_str(&resp.strategy_version_ref).is_none_or(valid_strategy_ref)
         && resp
             .dominance_violations
             .iter()
@@ -531,10 +540,10 @@ fn validate_switch_view(
             "disabled" | "signal_only" | "execution_enabled" | "pausing_old_binding"
         )
         && view.binding_revision >= 1
-        && opt_double_str(&view.active_strategy_ref).is_none_or(valid_ref_token)
-        && opt_double_str(&view.pending_strategy_ref).is_none_or(valid_ref_token)
+        && opt_double_str(&view.active_strategy_ref).is_none_or(valid_strategy_ref)
+        && opt_double_str(&view.pending_strategy_ref).is_none_or(valid_strategy_ref)
         && opt_double_str(&view.pending_strategy_digest).is_none_or(valid_hex64)
-        && opt_double_str(&view.legacy_strategy_ref).is_none_or(valid_ref_token)
+        && opt_double_str(&view.legacy_strategy_ref).is_none_or(valid_strategy_ref)
         && view
             .legacy_positions
             .iter()
@@ -670,12 +679,21 @@ impl GatewayRiskProfileSpec {
 #[derive(Clone, Debug, Deserialize, Serialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct GatewayStrategyBindingSpec {
+    #[schema(pattern = r"^[a-z][a-z0-9_.-]{0,78}$")]
     pub strategy_id: String,
+    #[schema(pattern = r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,31}$")]
     pub strategy_version: String,
     pub strategy_digest: String,
 }
 
 impl GatewayStrategyBindingSpec {
+    fn valid(&self) -> bool {
+        valid_strategy_id(&self.strategy_id)
+            && valid_strategy_version(&self.strategy_version)
+            && valid_hex64(&self.strategy_digest)
+            && valid_strategy_ref(&self.version_ref())
+    }
+
     fn to_finance_model(&self) -> models::StrategyBindingSpec {
         models::StrategyBindingSpec {
             strategy_id: self.strategy_id.clone(),
@@ -1782,9 +1800,7 @@ pub(crate) async fn bind(
         );
     }
     if let Some(st) = &req.strategy
-        && (!valid_strategy_id(&st.strategy_id)
-            || !valid_strategy_version(&st.strategy_version)
-            || !valid_hex64(&st.strategy_digest))
+        && !st.valid()
     {
         return api_error(
             StatusCode::BAD_REQUEST,
@@ -2576,10 +2592,7 @@ pub(crate) async fn strategy_switch(
                 "new_strategy is required when action is 'begin'",
             );
         };
-        if !valid_strategy_id(&st.strategy_id)
-            || !valid_strategy_version(&st.strategy_version)
-            || !valid_hex64(&st.strategy_digest)
-        {
+        if !st.valid() {
             return api_error(
                 StatusCode::BAD_REQUEST,
                 "invalid_strategy_binding",
@@ -3044,6 +3057,34 @@ mod tests {
         assert_eq!(canonical_decimal("NaN"), None);
         assert_eq!(canonical_decimal("1e5"), None);
         assert_eq!(canonical_decimal("01.5"), None);
+    }
+
+    #[test]
+    fn strategy_ref_limits_apply_to_each_part_for_writes_and_readback() {
+        let valid = |id_len, ver_len| {
+            let strategy = GatewayStrategyBindingSpec {
+                strategy_id: "z".repeat(id_len),
+                strategy_version: "1".repeat(ver_len),
+                strategy_digest: "a".repeat(64),
+            };
+            assert_eq!(valid_strategy_ref(&strategy.version_ref()), strategy.valid());
+            strategy.valid()
+        };
+        assert!(valid(76, 1)); // 79 in total
+        assert!(valid(77, 1)); // previously rejected at 80
+        assert!(valid(79, 32));
+        assert!(!valid(80, 1));
+        assert!(!valid(1, 33));
+        for invalid in [
+            "u1234567@v1",
+            "name@v",
+            "name@v1@v2",
+            "name@vdu123456",
+            &"x".repeat(80),
+        ] {
+            assert!(!valid_strategy_ref(invalid), "{invalid}");
+        }
+        assert!(valid_strategy_ref("legacy_label"));
     }
 
     #[test]
