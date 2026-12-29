@@ -19,8 +19,22 @@ pub struct OptionTermPoint {
     /// Exact fixed-point Decimal string for market prices, strikes, volumes, OI, IV, and skew.
     #[serde(rename = "atm_strike")]
     pub atm_strike: String,
+    #[serde(
+        rename = "contract_id",
+        default,
+        with = "::serde_with::rust::double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub contract_id: Option<Option<String>>,
     #[serde(rename = "expiry")]
     pub expiry: String,
+    #[serde(
+        rename = "listing_root",
+        default,
+        with = "::serde_with::rust::double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub listing_root: Option<Option<String>>,
 }
 
 impl OptionTermPoint {
@@ -28,7 +42,9 @@ impl OptionTermPoint {
         OptionTermPoint {
             atm_iv,
             atm_strike,
+            contract_id: None,
             expiry,
+            listing_root: None,
         }
     }
 }

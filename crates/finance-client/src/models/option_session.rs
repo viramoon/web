@@ -55,6 +55,13 @@ pub struct OptionSession {
     pub pending: bool,
     #[serde(rename = "positive_oi")]
     pub positive_oi: u32,
+    #[serde(
+        rename = "priced_contracts",
+        default,
+        with = "::serde_with::rust::double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub priced_contracts: Option<Option<u64>>,
     #[serde(rename = "prior_date")]
     pub prior_date: String,
     #[serde(rename = "recovered")]
@@ -103,6 +110,13 @@ pub struct OptionSession {
     pub stream_open: Option<Option<bool>>,
     #[serde(rename = "trades")]
     pub trades: u64,
+    #[serde(
+        rename = "unpriced_contracts",
+        default,
+        with = "::serde_with::rust::double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub unpriced_contracts: Option<Option<u64>>,
     #[serde(rename = "unstable")]
     pub unstable: u64,
     #[serde(rename = "unusual")]
@@ -161,6 +175,7 @@ impl OptionSession {
             multiplier: None,
             pending,
             positive_oi,
+            priced_contracts: None,
             prior_date,
             recovered,
             rejected,
@@ -174,6 +189,7 @@ impl OptionSession {
             stream_invalid: None,
             stream_open: None,
             trades,
+            unpriced_contracts: None,
             unstable,
             unusual,
             valuation_ms: None,

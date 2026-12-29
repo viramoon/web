@@ -24,6 +24,7 @@ enum Command<'a> {
     Serve,
     Migrate,
     OpenAiUsage,
+    ListingCandidate(&'a Path),
     PublishQuality(&'a Path),
     MacroEvidence(&'a Path, &'a Path, Option<&'a Path>),
 }
@@ -591,6 +592,9 @@ fn run() -> Result<(), Failure> {
         [] => Command::Serve,
         [command] if command == "serve" => Command::Serve,
         [command] if command == "migrate" => Command::Migrate,
+        [command, config] if command == "listing-candidate" => {
+            Command::ListingCandidate(Path::new(config))
+        }
         [command] if command == "openai-usage" => Command::OpenAiUsage,
         [command, job, output, rest @ ..] if command == "macro-evidence" && rest.len() <= 1 => {
             Command::MacroEvidence(
@@ -604,7 +608,7 @@ fn run() -> Result<(), Failure> {
         }
         _ => {
             eprintln!(
-                "usage: web [serve|migrate|export-openapi|openai-usage|publish-quality INPUTS|macro-evidence JOB OUT [WEB_ENV]]"
+                "usage: web [serve|migrate|export-openapi|openai-usage|listing-candidate WEB_ENV|publish-quality INPUTS|macro-evidence JOB OUT [WEB_ENV]]"
             );
             return Err(("command_line", None));
         }
@@ -617,6 +621,20 @@ fn run() -> Result<(), Failure> {
 }
 
 async fn execute(command: Command<'_>) -> Result<(), Failure> {
+    if let Command::ListingCandidate(env) = command {
+        use std::io::Read;
+        let mut raw = Vec::new();
+        io::stdin()
+            .lock()
+            .take(1025)
+            .read_to_end(&mut raw)
+            .map_err(|_| ("listing_candidate", Some("invalid_input")))?;
+        let candidate = web::calendar_ai::listing_candidate(&raw, env)
+            .await
+            .map_err(|reason| ("listing_candidate", Some(reason)))?;
+        println!("{candidate}");
+        return Ok(());
+    }
     if let Command::OpenAiUsage = command {
         let url = zeroize::Zeroizing::new(
             std::env::var("DATABASE_URL")

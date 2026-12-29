@@ -19,6 +19,14 @@ pub struct SubAccountHoldingView {
     pub cost_basis: String,
     #[serde(rename = "currency")]
     pub currency: String,
+    /// Signed local quote value. For options this is premium, not underlying exposure.
+    #[serde(
+        rename = "mark_amount",
+        default,
+        with = "::serde_with::rust::double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub mark_amount: Option<Option<String>>,
     #[serde(
         rename = "mark_price",
         default,
@@ -33,8 +41,23 @@ pub struct SubAccountHoldingView {
         skip_serializing_if = "Option::is_none"
     )]
     pub market_value: Option<Option<String>>,
+    #[serde(
+        rename = "multiplier",
+        default,
+        with = "::serde_with::rust::double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub multiplier: Option<Option<String>>,
     #[serde(rename = "quantity")]
     pub quantity: String,
+    /// Native whole-contract units or shares. No margin inference from entry cost.
+    #[serde(
+        rename = "quantity_unit",
+        default,
+        with = "::serde_with::rust::double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub quantity_unit: Option<Option<String>>,
     #[serde(rename = "symbol")]
     pub symbol: String,
     #[serde(
@@ -58,9 +81,12 @@ impl SubAccountHoldingView {
             asset,
             cost_basis,
             currency,
+            mark_amount: None,
             mark_price: None,
             market_value: None,
+            multiplier: None,
             quantity,
+            quantity_unit: None,
             symbol,
             unrealized_pnl: None,
         }

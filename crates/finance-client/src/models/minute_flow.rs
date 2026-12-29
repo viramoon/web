@@ -28,12 +28,26 @@ pub struct MinuteFlow {
     )]
     pub dealer: Option<Option<String>>,
     #[serde(
+        rename = "known_premium",
+        default,
+        with = "::serde_with::rust::double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub known_premium: Option<Option<String>>,
+    #[serde(
         rename = "premium",
         default,
         with = "::serde_with::rust::double_option",
         skip_serializing_if = "Option::is_none"
     )]
     pub premium: Option<Option<String>>,
+    #[serde(
+        rename = "priced",
+        default,
+        with = "::serde_with::rust::double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub priced: Option<Option<String>>,
     #[serde(
         rename = "sell",
         default,
@@ -43,6 +57,13 @@ pub struct MinuteFlow {
     pub sell: Option<Option<String>>,
     #[serde(rename = "unknown")]
     pub unknown: String,
+    #[serde(
+        rename = "unpriced",
+        default,
+        with = "::serde_with::rust::double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub unpriced: Option<Option<String>>,
     #[serde(rename = "volume")]
     pub volume: String,
 }
@@ -52,9 +73,12 @@ impl MinuteFlow {
         MinuteFlow {
             buy: None,
             dealer: None,
+            known_premium: None,
             premium: None,
+            priced: None,
             sell: None,
             unknown,
+            unpriced: None,
             volume,
         }
     }

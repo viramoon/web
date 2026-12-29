@@ -2940,6 +2940,7 @@ dependencies = [
  "finance-client",
  "futures-util",
  "libc",
+ "num-bigint-dig",
  "openssl",
  "percent-encoding",
  "regex",

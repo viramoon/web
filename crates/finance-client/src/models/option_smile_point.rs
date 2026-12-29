@@ -13,11 +13,25 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize)]
 pub struct OptionSmilePoint {
+    #[serde(
+        rename = "contract_id",
+        default,
+        with = "::serde_with::rust::double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub contract_id: Option<Option<String>>,
     #[serde(rename = "expiry")]
     pub expiry: String,
     /// Exact fixed-point Decimal string for market prices, strikes, volumes, OI, IV, and skew.
     #[serde(rename = "iv")]
     pub iv: String,
+    #[serde(
+        rename = "listing_root",
+        default,
+        with = "::serde_with::rust::double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub listing_root: Option<Option<String>>,
     #[serde(rename = "right")]
     pub right: String,
     /// Exact fixed-point Decimal string for market prices, strikes, volumes, OI, IV, and skew.
@@ -28,8 +42,10 @@ pub struct OptionSmilePoint {
 impl OptionSmilePoint {
     pub fn new(expiry: String, iv: String, right: String, strike: String) -> OptionSmilePoint {
         OptionSmilePoint {
+            contract_id: None,
             expiry,
             iv,
+            listing_root: None,
             right,
             strike,
         }

@@ -14,6 +14,13 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize)]
 pub struct OptionPrint {
     #[serde(
+        rename = "amount_reason",
+        default,
+        with = "::serde_with::rust::double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub amount_reason: Option<Option<String>>,
+    #[serde(
         rename = "cluster",
         default,
         with = "::serde_with::rust::double_option",
@@ -22,6 +29,13 @@ pub struct OptionPrint {
     pub cluster: Option<Option<String>>,
     #[serde(rename = "condition")]
     pub condition: u32,
+    #[serde(
+        rename = "contract_id",
+        default,
+        with = "::serde_with::rust::double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub contract_id: Option<Option<String>>,
     #[serde(rename = "exchange")]
     pub exchange: u32,
     #[serde(rename = "expiry")]
@@ -43,6 +57,20 @@ pub struct OptionPrint {
     #[serde(rename = "ms")]
     pub ms: u32,
     #[serde(
+        rename = "multiplier",
+        default,
+        with = "::serde_with::rust::double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub multiplier: Option<Option<u32>>,
+    #[serde(
+        rename = "native_id",
+        default,
+        with = "::serde_with::rust::double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub native_id: Option<Option<String>>,
+    #[serde(
         rename = "ordered",
         default,
         with = "::serde_with::rust::double_option",
@@ -56,6 +84,13 @@ pub struct OptionPrint {
     #[serde(rename = "sequence")]
     pub sequence: String,
     #[serde(
+        rename = "spec_version",
+        default,
+        with = "::serde_with::rust::double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub spec_version: Option<Option<String>>,
+    #[serde(
         rename = "strict",
         default,
         with = "::serde_with::rust::double_option",
@@ -64,6 +99,13 @@ pub struct OptionPrint {
     pub strict: Option<Option<Box<models::QuoteMatch>>>,
     #[serde(rename = "strike")]
     pub strike: String,
+    #[serde(
+        rename = "underlying_id",
+        default,
+        with = "::serde_with::rust::double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub underlying_id: Option<Option<String>>,
     #[serde(rename = "unusual")]
     pub unusual: bool,
 }
@@ -81,19 +123,25 @@ impl OptionPrint {
         unusual: bool,
     ) -> OptionPrint {
         OptionPrint {
+            amount_reason: None,
             cluster: None,
             condition,
+            contract_id: None,
             exchange,
             expiry,
             inclusive: None,
             live: None,
             ms,
+            multiplier: None,
+            native_id: None,
             ordered: None,
             quality,
             right,
             sequence,
+            spec_version: None,
             strict: None,
             strike,
+            underlying_id: None,
             unusual,
         }
     }

@@ -1,0 +1,59 @@
+{
+  "dated": [
+    "6B",
+    "6E",
+    "6J",
+    "CL",
+    "ES",
+    "GC",
+    "HG",
+    "NG",
+    "NQ",
+    "RTY",
+    "SI",
+    "SOFR",
+    "VX",
+    "VXM",
+    "YM",
+    "ZB",
+    "ZF",
+    "ZN",
+    "ZT"
+  ],
+  "indices": [
+    "INDU",
+    "NDX",
+    "RUT",
+    "SPX",
+    "VIX",
+    "VVIX"
+  ],
+  "legacy_indices": [
+    "AD-NASD",
+    "AD-NYSE",
+    "TICK-NASD",
+    "TICK-NYSE",
+    "TRIN-NASD",
+    "TRIN-NYSE",
+    "VOL-NASD",
+    "VOL-NYSE",
+    "XSP"
+  ],
+  "morning": [
+    "SPX",
+    "VIX",
+    "VIXW",
+    "NDX",
+    "RUT"
+  ],
+  "policy_sha256": "3aa670b10e2face9b65c49f634eb4f886ba0fc71d8d275ba9f5d2d29fb74a60a",
+  "schema": "market-names.v1",
+  "series": {
+    "NDXP": "NDX",
+    "RUTW": "RUT",
+    "SPXPM": "SPX",
+    "SPXQ": "SPX",
+    "SPXW": "SPX",
+    "VIXW": "VIX"
+  }
+}
