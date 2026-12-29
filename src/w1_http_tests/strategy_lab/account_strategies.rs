@@ -1,6 +1,94 @@
 use super::*;
 use crate::strategy_lab::ACCOUNT_STRATEGIES as PATH;
 
+#[tokio::test]
+async fn disabled_accounts_never_invoke_the_lab() {
+    let (app, admin, dir) = fixture(None);
+    let r = send(
+        &app,
+        Request::get(ACCOUNT_STRATEGIES).header(header::AUTHORIZATION, &admin),
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(r.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_no_store(&r);
+    assert!(!dir.path().join("invoked").exists());
+}
+
+#[tokio::test]
+async fn account_strategy_receipts_are_private_exact_and_read_only() {
+    let (app, admin, dir) = fixture_for(None, true);
+    let get = |uri: &str| Request::get(uri).header(header::AUTHORIZATION, &admin);
+    let r = send(
+        &app,
+        get(&format!("{ACCOUNT_STRATEGIES}?channel=live")),
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(r.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(!dir.path().join("invoked").exists());
+
+    let file = dir.path().join("account-strategies.json");
+    let data = json!({
+        "schema":"account-strategies.v1",
+        "strategies":[{"strategy_id":"test.minute","strategy_version":"1.0","strategy_digest":"a".repeat(64),
+            "title":"Minute","kind":"minute","instrument":"SYN.XNYS","frequency":"1m",
+            "holding_bars":null,"inputs":["SYN.XNYS","ALT.XNAS"]}],
+        "receipts":[{"channel":"live","account_id":"desk","sub_account_id":"alpha",
+            "strategy_id":"test.minute","strategy_version":"1.0","strategy_digest":"a".repeat(64),
+            "binding_revision":4,"instrument":"SYN.XNYS","inputs":["SYN.XNYS","ALT.XNAS"],
+            "status":"partially_filled_cancelled","reason":"ioc_remainder_cancelled",
+            "at_ns":"1771597800123456789","signal_ns":"1771597800000000000","held":7,"target":20,
+            "stop_price":"90.000000000000000001","last_order":{"status":"partially_filled_cancelled",
+                "side":"buy","requested":20,"filled":7,"at_ns":"1771597800123456789"}}]
+    });
+    fs::write(&file, data.to_string()).unwrap();
+    let r = send(&app, get(ACCOUNT_STRATEGIES), Body::empty()).await;
+    assert_eq!(r.status(), StatusCode::OK);
+    assert_no_store(&r);
+    assert_eq!(response_json(r).await, data);
+
+    for (path, value) in [
+        ("/receipts/0/last_order/filled", json!(20)),
+        ("/receipts/0/last_order/status", json!("cancelled")),
+        ("/receipts/0/held", json!(9007199254740992u64)),
+        ("/receipts/0/stop_price", json!("-1")),
+        ("/receipts/0/at_ns", json!(1234)),
+        ("/receipts/0/reason", json!("PRIVATE/raw")),
+        ("/receipts/0/account_id", json!("u123456")),
+        ("/receipts/0/channel", json!("simulate")),
+        ("/strategies/0/inputs", json!(["ALT.XNAS"])),
+        ("/strategies/0/strategy_digest", json!("bad")),
+        (
+            "/receipts",
+            json!([data["receipts"][0], data["receipts"][0]]),
+        ),
+        ("/receipts/0/last_order", json!({"raw":"PRIVATE"})),
+    ] {
+        let mut bad = data.clone();
+        *bad.pointer_mut(path).unwrap() = value;
+        fs::write(&file, bad.to_string()).unwrap();
+        let r = send(&app, get(ACCOUNT_STRATEGIES), Body::empty()).await;
+        assert_eq!(r.status(), StatusCode::BAD_GATEWAY, "{path}");
+        assert_no_store(&r);
+        assert!(!response_json(r).await.to_string().contains("PRIVATE"));
+    }
+    let mut old = data;
+    old["receipts"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("last_order");
+    old["receipts"][0]["status"] = json!("submitted");
+    old["receipts"][0]["channel"] = json!("paper");
+    fs::write(&file, old.to_string()).unwrap();
+    assert_eq!(
+        send(&app, get(ACCOUNT_STRATEGIES), Body::empty())
+            .await
+            .status(),
+        StatusCode::OK
+    );
+}
+
 fn projection() -> Value {
     let strategy = json!({
         "strategy_id":"trend.rule", "strategy_version":"2.1", "strategy_digest":"a".repeat(64),
@@ -14,7 +102,7 @@ fn projection() -> Value {
         "channel":"paper", "account_id":"desk_one", "sub_account_id":"alpha",
         "strategy_id":"trend.rule", "strategy_version":"2.1", "strategy_digest":"a".repeat(64),
         "binding_revision":2, "instrument":"SYN.XNYS", "inputs":["SYN.XNYS","REF.XNAS"],
-        "status":"holding", "reason":null, "at_ns":"1799000000000000999",
+        "status":"holding", "reason":null, "last_order":null, "at_ns":"1799000000000000999",
         "signal_ns":"1799000000000000001", "held":17, "target":17,
         "stop_price":format!("1.{}1","0".repeat(127))
     });
@@ -53,7 +141,7 @@ async fn account_strategy_access_precedes_input_and_does_not_require_a_legacy_wi
     }
     assert!(!dir.path().join("invoked").exists());
     let page = json!({"schema":"account-strategies.v1","strategies":[],"receipts":[]});
-    fs::write(dir.path().join("projection.json"), page.to_string()).unwrap();
+    fs::write(dir.path().join("account-strategies.json"), page.to_string()).unwrap();
     let ok = send(&app, get(PATH), Body::empty()).await;
     assert_eq!(ok.status(), StatusCode::OK);
     assert_no_store(&ok);
@@ -70,7 +158,7 @@ async fn account_strategy_access_precedes_input_and_does_not_require_a_legacy_wi
         Body::empty(),
     )
     .await;
-    assert_eq!(r.status(), StatusCode::FORBIDDEN);
+    assert_eq!(r.status(), StatusCode::SERVICE_UNAVAILABLE);
     assert_no_store(&r);
     assert!(!disabled_dir.path().join("invoked").exists());
 
@@ -84,6 +172,39 @@ async fn account_strategy_access_precedes_input_and_does_not_require_a_legacy_wi
     .await;
     assert_eq!(r.status(), StatusCode::SERVICE_UNAVAILABLE);
     assert_no_store(&r);
+}
+
+#[tokio::test]
+async fn managed_bindings_cannot_treat_a_missing_lab_as_a_standalone_ledger() {
+    let (mut state, token, dir) = test_state(None);
+    let config = Arc::make_mut(&mut state.config);
+    config.accounts_enabled = true;
+    config.ops.production_dir = Some(dir.path().into());
+    let app = router(state);
+    let binding =
+        json!({"strategy_id":"pair","strategy_version":"1","strategy_digest":"a".repeat(64)});
+    for (path, request) in [
+        (
+            "/api/v1/accounts/subaccounts/desk/bindings",
+            json!({"target":"sub_account","sub_account_id":"alpha","strategy":binding,"dry_run":true}),
+        ),
+        (
+            "/api/v1/accounts/subaccounts/desk/bindings",
+            json!({"target":"sub_account","sub_account_id":"alpha","strategy":binding}),
+        ),
+        (
+            "/api/v1/execution/subaccounts/desk/strategy-switch",
+            json!({"sub_account_id":"alpha","action":"begin","new_strategy":binding,"binding_revision":1,"operator":"owner"}),
+        ),
+    ] {
+        let r = send(&app, post(path, &token), request.to_string()).await;
+        assert_eq!(r.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_no_store(&r);
+        assert_eq!(
+            response_json(r).await["error"]["code"],
+            "strategy_lab_unavailable"
+        );
+    }
 }
 
 #[tokio::test]
@@ -118,12 +239,13 @@ async fn account_strategies_preserve_exact_runs_and_distinct_account_observation
     page["strategies"][1]["kind"] = json!("minute");
     page["strategies"][1]["holding_bars"] = Value::Null;
     page["strategies"][1]["frequency"] = json!("1m");
-    let file = dir.path().join("projection.json");
+    let file = dir.path().join("account-strategies.json");
     for (status, reason) in [
         ("holding", Value::Null),
         ("signal_only", json!("signal_only")),
         ("submitted", json!("ioc_remainder_cancelled")),
         ("filled", json!("stop_loss")),
+        ("cancelled", json!("ioc_remainder_cancelled")),
         ("blocked", json!("stale_quote")),
         ("blocked", json!("invalid_fee_reserve")),
         ("blocked", json!("insufficient_cash")),
@@ -140,6 +262,9 @@ async fn account_strategies_preserve_exact_runs_and_distinct_account_observation
     ] {
         page["receipts"][0]["status"] = json!(status);
         page["receipts"][0]["reason"] = reason;
+        if status == "cancelled" {
+            page["receipts"][0]["last_order"] = json!({"status":"cancelled","side":"sell","requested":17,"filled":0,"at_ns":"1799000000000000999"});
+        }
         if page["receipts"][0]["reason"] == "reconcile_required" {
             // Restarted workers can report a reconciliation reason without
             // knowing the current holdings or the target in either account.
@@ -177,7 +302,7 @@ async fn account_strategies_preserve_exact_runs_and_distinct_account_observation
 #[tokio::test]
 async fn account_strategy_wire_rejects_unverifiable_or_private_data() {
     let (app, token, dir) = fixture_for(None, true);
-    let file = dir.path().join("projection.json");
+    let file = dir.path().join("account-strategies.json");
     let page = projection();
     let duplicate =
         page.to_string()
@@ -250,6 +375,19 @@ async fn account_strategy_wire_rejects_unverifiable_or_private_data() {
         ("/receipts/0/signal_ns", json!(1789000000000000000_u64)),
         ("/receipts/0/held", json!(-1)),
         ("/receipts/0/target", json!(9007199254740992_u64)),
+        (
+            "/receipts/0/last_order",
+            json!(["filled", "buy", 1, 1, "1"]),
+        ),
+        (
+            "/receipts/0/last_order",
+            json!({"status":"cancelled","side":"buy","requested":0,"filled":0,"at_ns":"1"}),
+        ),
+        (
+            "/receipts/0/last_order",
+            json!({"status":"filled","side":"sell","requested":9007199254740992u64,"filled":9007199254740992u64,"at_ns":"1"}),
+        ),
+        ("/receipts/0/stop_price", json!("01.10")),
         ("/receipts/0/stop_price", json!(98)),
         ("/receipts/0/stop_price", json!("0.00")),
         ("/receipts/0/stop_price", json!("1e-12")),
@@ -296,7 +434,7 @@ async fn account_strategy_capacity_includes_both_bounded_lists() {
     }
     let data = serde_json::to_vec(&page).unwrap();
     assert!(data.len() > 4 * 1024 * 1024);
-    fs::write(dir.path().join("projection.json"), data).unwrap();
+    fs::write(dir.path().join("account-strategies.json"), data).unwrap();
     let r = send(
         &app,
         Request::get(PATH).header(header::AUTHORIZATION, &token),
@@ -321,7 +459,10 @@ fn account_strategy_contract_keeps_legacy_window_types_separate() {
     assert!(spec["paths"][PATH]["post"].is_null());
     let schemas = &spec["components"]["schemas"];
     for (name, row) in [
-        ("AccountStrategy", projection()["strategies"][0].clone()),
+        (
+            "AccountStrategyChoice",
+            projection()["strategies"][0].clone(),
+        ),
         (
             "AccountStrategyReceipt",
             projection()["receipts"][0].clone(),
@@ -329,7 +470,11 @@ fn account_strategy_contract_keeps_legacy_window_types_separate() {
     ] {
         let required = schemas[name]["required"].as_array().unwrap();
         for key in row.as_object().unwrap().keys() {
-            assert!(required.contains(&json!(key)), "{name}.{key}");
+            assert_eq!(
+                required.contains(&json!(key)),
+                key != "last_order",
+                "{name}.{key}"
+            );
         }
     }
     assert_eq!(

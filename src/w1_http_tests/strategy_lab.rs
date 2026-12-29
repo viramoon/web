@@ -1,6 +1,7 @@
 use super::*;
 use crate::strategy_lab::{
-    ACTIVATE, BACKTEST, CATALOG as LAB, DEACTIVATE, EXECUTION, FEEDBACK, START, STOP, STUDIES,
+    ACCOUNT_STRATEGIES, ACTIVATE, BACKTEST, CATALOG as LAB, DEACTIVATE, EXECUTION, FEEDBACK, START,
+    STOP, STUDIES,
 };
 use std::fs;
 
@@ -34,8 +35,7 @@ if mode=='oversize':print('x'*4194305);sys.exit()
 if mode=='failure':print('PRIVATE_ERROR');sys.exit(1)
 if mode=='forbidden':print('{"error":"forbidden"}');sys.exit(2)
 if op=='account-strategies':
-    assert p=={}
-    print((root/'projection.json').read_text());sys.exit()
+    print((root/'account-strategies.json').read_text());sys.exit()
 if op=='feedback':
     assert p=={}
     print((root/'feedback.json').read_text());sys.exit()
@@ -149,6 +149,8 @@ async fn admin_only_even_in_unmanaged_development() {
         Request::head(LAB),
         Request::get(STUDIES),
         Request::head(STUDIES),
+        Request::get(ACCOUNT_STRATEGIES),
+        Request::head(ACCOUNT_STRATEGIES),
         Request::get(FEEDBACK),
         Request::head(FEEDBACK),
         Request::get(EXECUTION),

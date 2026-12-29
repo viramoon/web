@@ -123,6 +123,7 @@ def exercise(fixture, port, token, socket_dir):
         assert confirmation(account)["strategy_digest"] == a
         receipt = observe(channel)
         assert receipt["status"] == "blocked" and receipt["reason"] == "local_quote_unavailable"
+        assert receipt["last_order"] is None
 
     paper, live = "paper_desk", "live_desk"
     first = confirmation(paper)
@@ -154,7 +155,10 @@ def exercise(fixture, port, token, socket_dir):
         fill = observe(channel, permits[channel])
         assert (fill["held"], fill["target"], fill["status"]) == (20, 20, "filled")
         assert fill["strategy_digest"] == a and Decimal(fill["stop_price"]) == Decimal("90")
-        assert observe(channel, permits[channel])["status"] == "holding"
+        order = dict(status="filled", side="buy", requested=20, filled=20, at_ns=str(fixture.now))
+        assert fill["last_order"] == order
+        held = observe(channel, permits[channel])
+        assert held["status"] == "holding" and held["last_order"] == order
     assert [m.account for m in fixture.messages] == list(ACCOUNTS.values())
     assert all((m.action, m.tif, m.totalQuantity) == ("BUY", "IOC", "20") for m in fixture.messages)
     assert len({m.orderRef for m in fixture.messages}) == 2
@@ -188,11 +192,15 @@ def exercise(fixture, port, token, socket_dir):
     observed = observe("paper")
     assert observed["binding_revision"] == 2 and observed["strategy_digest"] == b
     assert observed["status"] == "signal_only" and Decimal(observed["stop_price"]) == Decimal("80")
+    assert observed["last_order"] is None
     fixture.run_once("paper", permits["paper"], ok=False)
     fixture.now += SECOND
     fixture.publish(price=89)
     stopped = observe("live", permits["live"])
     assert (stopped["reason"], stopped["held"], stopped["stop_price"]) == ("stop_loss", 0, None)
+    assert stopped["last_order"] == dict(
+        status="filled", side="sell", requested=20, filled=20, at_ns=str(fixture.now)
+    )
     assert len(fixture.messages) == 3 and fixture.messages[-1].account == ACCOUNTS["live"]
     # Even a newly withdrawn pending target must be safe to abort. Approval
     # withdrawal cannot silently replace the bound digest or block disarming.
@@ -231,6 +239,29 @@ def exercise(fixture, port, token, socket_dir):
     assert len(fixture.messages) == 3
 
 
+def cancellations(fixture, port, token, _socket_dir):
+    from test_accounts_execution import ACCOUNTS, DAY, SECOND
+
+    for channel in ACCOUNTS:
+        fixture.entity(channel)
+    permits = {channel: fixture.permit(channel) for channel in ACCOUNTS}
+    fixture.now = DAY.opens + SECOND
+    fixture.publish()
+    for channel, shares, outcome in (("paper", 7, "partially_filled_cancelled"), ("live", 0, "cancelled")):
+        fixture.partial = Decimal(shares)
+        order = dict(status=outcome, side="buy", requested=20, filled=shares, at_ns=str(fixture.now))
+        for tick in range(2):
+            row = fixture.run_once(channel, permits[channel])
+            if tick == 0:
+                assert row["status"] == outcome and row["held"] == shares
+            status, headers, results = call_http(port, CATALOG, headers={"Authorization": "Bearer " + token})
+            assert status == 200 and headers["Cache-Control"] == "no-store"
+            assert not any(number in str(results) for number in ACCOUNTS.values())
+            assert [r for r in results["receipts"] if r["channel"] == channel] == [row]
+            assert row["last_order"] == order
+    assert [m.account for m in fixture.messages] == list(ACCOUNTS.values())
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--finance", type=Path, required=True)
@@ -254,22 +285,24 @@ def main():
         tempfile.TemporaryDirectory() as tmp,
         postgres(Path(tmp)) as socket_dir,
     ):
-        root = Path(tmp)
-        fixture = sdk.AccountWorker()
-        try:
-            fixture.setUp()
-            assert fixture.native.called is False and fixture.root != finance
-            with (
-                patch.dict(os.environ, binaries),
-                isolated_finance(root, True, fixture_data=fixture.root) as upstream,
-                booted_web(root, upstream, socket_dir, lab=(launcher, fixture.lab)) as (port, token),
-            ):
-                exercise(fixture, port, token, socket_dir)
-            logs = (root / "web.out").read_text()
-            assert token not in logs and fixture.run_id not in logs and str(fixture.lab) not in logs
-        finally:
-            fixture.doCleanups()
-    print("PASS isolated account choices, Web confirmations, Paper/Live worker, exact handoff, stop and withdrawal")
+        for check in (exercise, cancellations):
+            root = Path(tmp) / check.__name__
+            root.mkdir(mode=0o700)
+            fixture = sdk.AccountWorker()
+            try:
+                fixture.setUp()
+                assert fixture.native.called is False and fixture.root != finance
+                with (
+                    patch.dict(os.environ, binaries),
+                    isolated_finance(root, True, fixture_data=fixture.root) as upstream,
+                    booted_web(root, upstream, socket_dir, lab=(launcher, fixture.lab)) as (port, token),
+                ):
+                    check(fixture, port, token, socket_dir)
+                logs = (root / "web.out").read_text()
+                assert token not in logs and fixture.run_id not in logs and str(fixture.lab) not in logs
+            finally:
+                fixture.doCleanups()
+    print("PASS isolated account choices, Web confirmations, Paper/Live worker, exact handoff, stop, withdrawal and IOC outcomes")
 
 
 if __name__ == "__main__":

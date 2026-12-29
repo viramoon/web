@@ -1,9 +1,13 @@
 //! The owner projection is independent of the research catalog and of legacy
 //! single-window execution. No broker account, path or raw input is returned.
-use super::{Action, Failure, invoke, wire::sha};
+use super::{
+    Action, Failure, invoke,
+    wire::{decimal, sha},
+};
 use crate::{
     AppState, ErrorBody,
     accounts::{alias, contains_account_identifier},
+    decisions::is_u64_text,
     subaccounts::{valid_strategy_id, valid_strategy_version},
 };
 use axum::{
@@ -17,7 +21,6 @@ use serde_json::value::RawValue;
 use std::collections::{HashMap, HashSet};
 use utoipa::ToSchema;
 
-pub(crate) const ACCOUNT_STRATEGIES: &str = "/api/v1/strategy-lab/account-strategies";
 const MAX_ROWS: usize = 512;
 const MAX_EXACT_INTEGER: u64 = (1 << 53) - 1;
 
@@ -40,13 +43,13 @@ fn rows<'de, D: Deserializer<'de>, T: Deserialize<'de>>(d: D) -> Result<Vec<T>, 
 
 #[derive(Serialize, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
-pub(super) struct AccountStrategies {
+pub(super) struct AccountStrategyCatalog {
     #[schema(pattern = r"^account-strategies\.v1$")]
     schema: String,
     /// Approved choices shared by both channels, independent of order permissions.
     #[serde(deserialize_with = "rows")]
     #[schema(max_items = 512)]
-    strategies: Vec<AccountStrategy>,
+    strategies: Vec<AccountStrategyChoice>,
     /// Last observation per channel and account pair. May predate a switch.
     #[serde(deserialize_with = "rows")]
     #[schema(max_items = 512)]
@@ -62,16 +65,8 @@ enum AccountStrategyKind {
 }
 
 #[derive(Serialize, Deserialize, ToSchema)]
-enum AccountStrategyFrequency {
-    #[serde(rename = "1d")]
-    Daily,
-    #[serde(rename = "1m")]
-    Minute,
-}
-
-#[derive(Serialize, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
-struct AccountStrategy {
+struct AccountStrategyChoice {
     strategy_id: String,
     strategy_version: String,
     /// Exact selected run ID or independently approved declaration digest.
@@ -81,7 +76,8 @@ struct AccountStrategy {
     title: String,
     kind: AccountStrategyKind,
     instrument: String,
-    frequency: AccountStrategyFrequency,
+    #[schema(pattern = r"^(1d|1m)$")]
+    frequency: String,
     /// Null for a variable holding period.
     #[serde(deserialize_with = "Deserialize::deserialize")]
     #[schema(required = true, minimum = 1, maximum = 100000)]
@@ -106,8 +102,63 @@ enum AccountStrategyStatus {
     Submitted,
     Holding,
     Filled,
+    PartiallyFilledCancelled,
+    Cancelled,
     Blocked,
     ReconcileRequired,
+}
+
+#[derive(Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+enum AccountOrderSide {
+    Buy,
+    Sell,
+}
+
+#[derive(Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+enum AccountOrderResult {
+    Filled,
+    PartiallyFilledCancelled,
+    Cancelled,
+}
+
+#[derive(Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+struct AccountLastOrder {
+    status: AccountOrderResult,
+    side: AccountOrderSide,
+    #[schema(minimum = 1, maximum = 9007199254740991_u64)]
+    requested: u64,
+    #[schema(maximum = 9007199254740991_u64)]
+    filled: u64,
+    #[schema(pattern = r"^[1-9][0-9]{0,18}$")]
+    at_ns: String,
+}
+
+impl AccountLastOrder {
+    fn valid(&self) -> bool {
+        valid_time(&self.at_ns)
+            && (1..=MAX_EXACT_INTEGER).contains(&self.requested)
+            && match self.status {
+                AccountOrderResult::Filled => self.filled == self.requested,
+                AccountOrderResult::Cancelled => self.filled == 0,
+                AccountOrderResult::PartiallyFilledCancelled => {
+                    (1..self.requested).contains(&self.filled)
+                }
+            }
+    }
+}
+
+fn last_order<'de, D: Deserializer<'de>>(d: D) -> Result<Option<AccountLastOrder>, D::Error> {
+    Option::<&RawValue>::deserialize(d)?
+        .map(|raw| {
+            if !raw.get().starts_with('{') {
+                return Err(D::Error::custom("order object required"));
+            }
+            serde_json::from_str(raw.get()).map_err(D::Error::custom)
+        })
+        .transpose()
 }
 
 #[derive(Serialize, Deserialize, ToSchema)]
@@ -148,6 +199,9 @@ struct AccountStrategyReceipt {
     #[serde(deserialize_with = "Deserialize::deserialize")]
     #[schema(required = true, pattern = r"^[0-9]{1,64}(\.[0-9]{1,128})?$")]
     stop_price: Option<String>,
+    /// Last terminal order for this binding. Older workers may omit it.
+    #[serde(default, deserialize_with = "last_order")]
+    last_order: Option<AccountLastOrder>,
 }
 
 fn title(s: &str) -> bool {
@@ -182,18 +236,16 @@ fn dependencies(instrument: Option<&str>, inputs: &[String]) -> bool {
 }
 
 fn positive_price(s: &str) -> bool {
-    let (whole, fraction) = s.split_once('.').unwrap_or((s, "0"));
-    (1..=64).contains(&whole.len())
-        && (1..=128).contains(&fraction.len())
-        && whole
-            .bytes()
-            .chain(fraction.bytes())
-            .all(|b| b.is_ascii_digit())
+    let (whole, fraction) = s.split_once('.').unwrap_or((s, ""));
+    decimal(s)
+        && whole.len() <= 64
+        && fraction.len() <= 128
+        && !s.starts_with('-')
         && s.bytes().any(|b| matches!(b, b'1'..=b'9'))
 }
 
-fn timestamp(s: &str) -> bool {
-    (1..=19).contains(&s.len()) && !s.starts_with('0') && s.bytes().all(|b| b.is_ascii_digit())
+fn valid_time(s: &str) -> bool {
+    s.len() <= 19 && s != "0" && is_u64_text(s)
 }
 
 fn reason(s: &str) -> bool {
@@ -204,7 +256,7 @@ fn reason(s: &str) -> bool {
         && !contains_account_identifier(s)
 }
 
-impl AccountStrategies {
+impl AccountStrategyCatalog {
     fn valid(&self) -> bool {
         let mut choices = HashMap::new();
         let mut receipts = HashSet::new();
@@ -214,6 +266,7 @@ impl AccountStrategies {
                     && valid_strategy_version(&s.strategy_version)
                     && sha(&s.strategy_digest)
                     && title(&s.title)
+                    && matches!(s.frequency.as_str(), "1d" | "1m")
                     && s.holding_bars.is_none_or(|n| (1..=100000).contains(&n))
                     && dependencies(Some(&s.instrument), &s.inputs)
                     && choices
@@ -240,25 +293,26 @@ impl AccountStrategies {
                     && r.reason.as_deref().is_none_or(reason)
                     && (r.reason.as_deref() != Some("commission_over_reserve")
                         || matches!(r.status, AccountStrategyStatus::ReconcileRequired))
-                    && timestamp(&r.at_ns)
-                    && r.signal_ns.as_deref().is_none_or(timestamp)
+                    && valid_time(&r.at_ns)
+                    && r.signal_ns.as_deref().is_none_or(valid_time)
                     && r.held.is_none_or(|n| n <= MAX_EXACT_INTEGER)
                     && r.target.is_none_or(|n| n <= MAX_EXACT_INTEGER)
                     && r.stop_price.as_deref().is_none_or(positive_price)
+                    && r.last_order.as_ref().is_none_or(AccountLastOrder::valid)
                     && receipts.insert((&r.channel, &r.account_id, &r.sub_account_id))
             })
     }
 }
 
-async fn catalog(s: &AppState) -> Result<Json<AccountStrategies>, Failure> {
+async fn catalog(s: &AppState) -> Result<Json<AccountStrategyCatalog>, Failure> {
     if !s.config.accounts_enabled {
-        return Err(Failure::Forbidden);
+        return Err(Failure::Unavailable);
     }
     invoke(
         s,
         Action::AccountStrategies,
         b"{}",
-        AccountStrategies::valid,
+        AccountStrategyCatalog::valid,
     )
     .await
 }
@@ -278,14 +332,14 @@ pub(crate) async fn approved_strategy(
 
 #[utoipa::path(get,path="/api/v1/strategy-lab/account-strategies",operation_id="strategyLabAccountStrategies",security(("adminBearer"=[]),("adminSession"=[])),
     description="Read approved account strategies and last observations. Match channel, entity, sub-account, strategy, digest and revision before displaying a receipt. Does not authorize or submit orders.",
-    responses((status=200,body=AccountStrategies),(status=401,body=ErrorBody),(status=403,body=ErrorBody),
+    responses((status=200,body=AccountStrategyCatalog),(status=401,body=ErrorBody),(status=403,body=ErrorBody),
     (status=404,body=ErrorBody),(status=409,body=ErrorBody),(status=422,body=ErrorBody),
     (status=429,body=ErrorBody),(status=502,body=ErrorBody),(status=503,body=ErrorBody),(status=504,body=ErrorBody)))]
 pub(super) async fn read(
     State(s): State<AppState>,
     RawQuery(query): RawQuery,
     body: Result<Bytes, BytesRejection>,
-) -> Result<Json<AccountStrategies>, Failure> {
+) -> Result<Json<AccountStrategyCatalog>, Failure> {
     if query.is_some() || !body.is_ok_and(|b| b.is_empty()) {
         return Err(Failure::Invalid);
     }

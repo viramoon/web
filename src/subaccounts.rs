@@ -2162,15 +2162,14 @@ async fn reject_confirmation(
     }
 }
 
-// Older installations may have a standalone ledger with no account worker.
-// When the bridge is configured, never substitute a registered name, earlier
-// review or cached receipt for current approval of the requested digest.
+// Only the legacy standalone ledger can run without a lab. Losing the
+// managed bridge must not turn a production deployment into that mode.
 async fn require_approval(
     state: &AppState,
     ctx: &AuditContext,
     digest: &str,
 ) -> Result<(), Response> {
-    if state.config.strategy_lab.is_some()
+    if (state.config.ops.managed() || state.config.strategy_lab.is_some())
         && !crate::strategy_lab::approved_strategy(
             state,
             ctx.binding_version.as_deref().unwrap_or_default(),

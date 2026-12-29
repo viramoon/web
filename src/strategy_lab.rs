@@ -1,6 +1,6 @@
 //! Private experiments, account strategy projections and legacy window controls.
 mod account_strategies;
-pub(crate) use account_strategies::{ACCOUNT_STRATEGIES, approved_strategy};
+pub(crate) use account_strategies::approved_strategy;
 mod curve;
 mod execution;
 pub(crate) use execution::{EXECUTION, EXECUTION_HINT, START, STOP};
@@ -25,6 +25,7 @@ use serde_json::value::RawValue;
 use utoipa::OpenApi;
 use wire::*;
 
+pub(crate) const ACCOUNT_STRATEGIES: &str = "/api/v1/strategy-lab/account-strategies";
 pub(crate) const FEEDBACK: &str = "/api/v1/strategy-lab/feedback";
 pub(crate) const STUDY_CURVE: &str = "/api/v1/strategy-lab/study-curve";
 pub(crate) const STUDIES: &str = "/api/v1/strategy-lab/studies";
@@ -39,12 +40,12 @@ pub(crate) fn routes() -> Router<AppState> {
     Router::new()
         .route(CATALOG, get(catalog))
         .route(STUDIES, get(studies::read))
+        .route(ACCOUNT_STRATEGIES, get(account_strategies::read))
         .route(STUDY_CURVE, get(curve::read))
         .route(FEEDBACK, get(feedback::read))
         .route(BACKTEST, post(backtest))
         .route(ACTIVATE, post(activate))
         .route(DEACTIVATE, post(deactivate))
-        .route(ACCOUNT_STRATEGIES, get(account_strategies::read))
         .route(EXECUTION, get(execution::state))
         .route(START, post(execution::start))
         .route(STOP, post(execution::stop))
@@ -56,12 +57,12 @@ pub(crate) fn routes() -> Router<AppState> {
     paths(
         catalog,
         studies::read,
+        account_strategies::read,
         curve::read,
         feedback::read,
         backtest,
         activate,
         deactivate,
-        account_strategies::read,
         execution::state,
         execution::start,
         execution::stop
@@ -76,10 +77,10 @@ enum Action {
     Studies,
     StudyCurve,
     Feedback,
+    AccountStrategies,
     Backtest,
     Activate,
     Deactivate,
-    AccountStrategies,
     Execution,
     Start,
     StartPaper,
@@ -89,6 +90,7 @@ enum Action {
 impl Action {
     fn name(self) -> &'static str {
         match self {
+            Self::AccountStrategies => "account-strategies",
             Self::Feedback => "feedback",
             Self::StudyCurve => "study-curve",
             Self::Studies => "studies",
@@ -96,7 +98,6 @@ impl Action {
             Self::Backtest => "backtest",
             Self::Activate => "activate",
             Self::Deactivate => "deactivate",
-            Self::AccountStrategies => "account-strategies",
             Self::Execution => "execution",
             Self::Start | Self::StartPaper => "execution-start",
             Self::Stop => "execution-stop",

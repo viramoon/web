@@ -22,7 +22,7 @@
 | 可用 · `blog/mod.rs::routes` | 公开 `GET /blog/posts?limit=1`、按 slug 读正文。受控数据库角色维护已发布、定时或撤下文章，UTC 发布时点，纯文本 | 404 核状态与发布时间，503 恢复数据库 | `blog` |
 | 需配置 · `accounts.rs::read`、`portfolio.rs::portfolio` | 组合与账户页管理员只读 `/accounts` 和组合快照。双方 `FERTILE_ENABLE_ACCOUNTS=1` 才启用，要求回环。上游负责采集、币种、估值、账户日和持仓 | 断开状态也可返回 200。核对双端开关、账户范围、最后可用余额与时间，禁止推导实时交易能力 | `account` |
 | 需配置 · `subaccounts.rs::account_routes`、`subaccounts.rs::execution_routes` | 双端启用账户后，管理员可[调整分配、绑定、模式与策略或停发新单](api.md#多账户虚拟子账户父子双层风控与三级停发新单围栏)。Live 还需有效授权，网关不直接下单或撤单 | 写入超时先按账户和幂等键查详情与审计，停发后另查在途单和持仓 | `subaccounts` |
-| 需配置 · `strategy_lab/account_strategies.rs::read` | 持有者读 [账户策略与回执](api.md#账户策略与执行回执)。同一摘要可用于 Paper 和 Live。绑定与换绑须核对完整摘要，启用还须核对修订号 | 未核验或观察受阻时保留原状态和原因，检查私有实验室、主机授权及对应账户详情 | `account_strateg` |
+| 需配置 · `strategy_lab/account_strategies.rs::read` | 持有者读 [账户策略与回执](api.md#账户执行回执)。同一摘要可用于 Paper 和 Live。绑定与换绑须核对完整摘要，启用还须核对修订号 | 未核验或观察受阻时保留原状态和原因，检查私有实验室、主机授权及对应账户详情 | `account_strategies` |
 | 需配置 · `subaccounts/audit.rs::audit` | 管理员读 `GET /accounts/subaccounts/audit`，按幂等键聚合 `app.subaccount_execution_audit` 并只返回白名单字段，支持账户、子账户、动作筛选与 `before` 游标。编译期 SQLx 查询登记在 `.sqlx/` | 403 核对双端开关，400 核对筛选，503 恢复数据库。读取不改台账 | `subaccounts::audit` |
 
 ## 行情、期权与消息

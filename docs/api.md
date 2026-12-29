@@ -96,7 +96,7 @@ GET /api/v1/backtests/sample 使用锁定版本的 finance 客户端转发回测
 
 原写入者仍持有数据库会话锁时，同键请求返回 `409 write_in_progress_read_first`。若外层超时取消请求，或 Finance 已确认成功而网关未能保存回执（`503 audit_outcome_unknown`），先回读账户状态，再携原键和原请求核对。对已失去写入者的 `intent`，网关仅允许核实后结算。证据不足时返回 `409 write_outcome_unknown_read_first`，不会再次提交。
 
-配置了私有实验室时，策略绑定、预检、开始与完成换绑、启用子账户均须命中[账户策略目录](#账户策略与执行回执)的完整三元组。审批撤销或摘要不存在返回 `409 strategy_approval_required`。查询失败时停止这些写入，仍允许降级、停发新单或中止换绑。未配实验室的旧账本保留原有管理路径，不能据此推断策略可以执行。
+在受管主机上或已配置私有实验室时，策略绑定、预检、开始与完成换绑、启用子账户均须命中[账户策略目录](#账户执行回执)的完整三元组。审批撤销或摘要不存在返回 `409 strategy_approval_required`。查询失败时停止这些写入，仍允许降级、停发新单或中止换绑。受管主机缺少实验室时返回 503。只有未受管且未配实验室的独立旧账本保留原有管理路径，不能据此推断策略可以执行。
 
 策略绑定、预检与换绑按 `strategy_id`（最多 79 个 ASCII 字符）和 `strategy_version`（最多 32 个 ASCII 字符）分别校验。组合引用 `ID@v版本` 最长 113 个字符，当前、待交接、保留旧仓及历史记录均按此规则回读。超过任一分段上限的写入返回 400。金额字符串的整数部分最多 48 位，除零外不得有前导零，小数部分如存在须为 1 至 32 位。精度超限时拒绝请求。
 
@@ -199,13 +199,14 @@ finance 未发布已批准计划（缺少 `read-v1.json` 或许可不满足本�
 
 本机信号的启用与停用只接受 `strategy_id`、`version`、64 位小写十六进制 `run_id` 和 `confirm: true`。安装方还需允许本机信号。信号与执行分别启停。切换信号不会提交订单、切换账户、申请 Paper 或 Live 权限。接口不接收路径、脚本、模型文件、行情记录或交易凭据。
 
-### 账户策略与执行回执
+### 账户执行回执
 
-已登录的持有者通过 `GET /api/v1/strategy-lab/account-strategies` 查询 `account-strategies.v1`，无需查询参数、请求体、券商连接或历史执行窗口。Web 须启用账户功能（`FERTILE_ENABLE_ACCOUNTS=1`），否则返回 403。未配置实验室返回 503，无法核验回答返回 502。合法空页的 `strategies` 和 `receipts` 都是空数组。已审核的策略在首次分配账户前即可查看。仅观察、暂停新单、未获得临时许可或策略已撤销时仍可读取现有回执。
+已登录的持有者通过 `GET /api/v1/strategy-lab/account-strategies` 查询 `account-strategies.v1`，无需查询参数、请求体、券商连接或历史执行窗口。Web 向本机 Finance 的 `account-strategies` 传递空对象，不读取账户数据库或真实账号。账户功能未启用（未设置 `FERTILE_ENABLE_ACCOUNTS=1`）或未配置实验室返回 503。非预期字段、重复回执或无效数值返回 502。合法空页的 `strategies` 和 `receipts` 都是空数组。已审核的策略在首次分配账户前即可查看。仅观察、暂停新单、未获得临时许可或策略已撤销时仍可读取现有回执。
 
 - `strategies` 最多 512 项。Paper 和 Live 共用同一个目录，包含已选回测（`lab`）、独立批准的声明（`declaration`）和分钟计划（`minute`）。同时核对 `strategy_id`、`strategy_version`、`strategy_digest`。回测的摘要为 `run_id`，同一版本可并存不同参数，`active` 仅表示当前预览。撤销一个摘要不影响其他摘要。检查目标 `instrument`、全部 `inputs`、`frequency` 与可能为空的 `holding_bars`，通过[原有账户控制接口](#多账户虚拟子账户父子双层风控与三级停发新单围栏)预检、绑定或换绑后刷新详情。每个通道由持有者单独授权和启用。
 - `receipts` 最多 512 项。仅当 `channel`、`account_id`、`sub_account_id`、上述三元组及整数 `binding_revision` 全部吻合才展示在当前绑定下。保留未知的 `reason` 机器码并提示核实。按 UTC 纳秒文本 `at_ns`、`signal_ns` 标注时效，`held` 与 `target` 为整股数，`stop_price` 为精确十进制文本。缺失值保留 `null`。未解析标的时 `inputs` 为空。
 - `disabled`、`signal_only`、`waiting`、`holding`、`blocked` 与 `reconcile_required` 分别表示停用、仅观察、等待、持有、受阻与待对账。`submitted` 表示已提交，`ioc_remainder_cancelled` 表示余量已撤销，`filled` 表示全部成交。回执记录观察时的状态。当前许可、真实持仓和成交仍需查主机授权与对应账户账本。研究计划始终只读。
+- 可选的 `last_order` 独立保留该绑定最近一笔已结委托的 `side`、申请股数 `requested`、成交股数 `filled`、结果 `status` 和纳秒时间文本 `at_ns`。全成、部分成交后撤余单、零成交撤单分别为 `filled`、`partially_filled_cancelled`、`cancelled`。旧回执可能缺少该项。最新观察可能已经变为持仓、等待或阻断，不应覆盖已有的委托结果。过期回执不证明进程在线。
 - 实际佣金超过预留时，已入账的成交返回 `status=reconcile_required` 和 `reason=commission_over_reserve`。先核对成交、费用与资金，再重新授权。缺少佣金等情况仍按普通待对账处理，不能把缺失值当成零或重发旧单。
 - 受阻时，`invalid_fee_reserve` 和 `insufficient_cash` 表示费用预留无效或资金不足。`wrong_quote_source`、`quote_changed`、`quote_changed_before_send` 表示行情来源不符或报价已变。`position_changed` 和 `stale_signal_before_send` 表示持仓已变或发单前信号过期。
 
