@@ -545,6 +545,8 @@ WS 与 SSE 共享 16 条并发连接及每分钟 120 次建立请求的限额。
 
 所有集成接口需要管理员权限，路径参数 ID 采用 UUID。
 
+受管生产机按主机配置决定可用目录。设置生产目录、同站管理目录或游客看板目录后，即使状态文件缺失或过期，`licensed_options` 和 `ibkr_paper` 也不会出现在 catalog。创建这两类集成或对其重新配置、写入令牌、发起测试、启用、回滚时，合法身份和格式的请求返回 422。列表、详情和历史测试仍可读取，`rollback_versions` 为空。持有者可以停用活动版本、撤销旧凭据，操作继续校验修订并记录审计。详见[生产机账户与旧配置](../RUNBOOK.md#集成配置及凭据)。
+
 | 方法与路径 | 请求及响应 |
 | --- | --- |
 | GET /api/v1/integrations/catalog | 200 返回 connector、产品、授权类型、允许字段、标的或配置槽、文件类型、测试方式与可用状态、费用类别、自动回补能力 |
@@ -562,7 +564,7 @@ WS 与 SSE 共享 16 条并发连接及每分钟 120 次建立请求的限额。
 
 更新、吊销、发起测试、启用与回滚需要 `If-Match: "1"` 形式的当前配置 revision。缺失返回 428，格式错误返回 422，旧版本或状态冲突返回 409。HTTP 请求达到时限时返回 504 和 `error.code=request_timeout`。发起测试超时后先读取配置的 revision 和最新测试 ID，再查询该测试。启用或回滚超时后先核对 revision 和活动版本。创建超时先读取集成列表，其他修改超时先检查配置 revision。替换候选或再次开始测试时，原待定测试会被标记为 `superseded`。回滚时同样使待定测试失效，并保留历史版本与审计。已吊销凭据关联的版本无法回滚。
 
-行情卡以 `symbol` 选择 catalog 中的固定标的，覆盖 IBKR Paper、Binance Spot、Binance USDⓈ-M、Hyperliquid Perp 和授权期权占位。策略文件、研究文件、SMTP 和 Google Drive 使用 `{"profile":"primary"}` 或 `{"profile":"secondary"}` 选择部署端配置槽。两个 Binance 探测默认关闭。`configure` 只允许 `action` 和 `settings`，`disable` 只允许 `action`。多余字段返回 422。
+行情卡以 `symbol` 选择 catalog 中的固定标的，覆盖 Binance Spot、Binance USDⓈ-M 和 Hyperliquid Perp。仅未受管开发环境保留旧 IBKR Paper 抽样和授权期权占位的兼容行为。策略文件、研究文件、SMTP 和 Google Drive 使用 `{"profile":"primary"}` 或 `{"profile":"secondary"}` 选择部署端配置槽。两个 Binance 探测默认关闭。`configure` 只允许 `action` 和 `settings`，`disable` 只允许 `action`。多余字段返回 422。
 
 `test_available` 根据数据库就绪和配置前置条件计算。各槽位、行情生产者和 SMTP notifier 的实际可用性以测试证据为准。
 

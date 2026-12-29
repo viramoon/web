@@ -112,6 +112,159 @@ async fn checked_response(
 }
 
 #[tokio::test]
+async fn postgres_managed_market_integrations_are_cleanup_only() {
+    let pg = Cluster::create();
+    let (public, port, base, client) = http_fixture();
+    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    let fixture = CredentialFixture::new(temp.path());
+    let mut command = fixture.command(&pg, public.path(), port);
+    // A missing snapshot must not bring back the legacy catalog.
+    command.env("WEB_PRODUCTION_DIR", temp.path().join("production"));
+    checked(fixture.command(&pg, public.path(), port).arg("migrate"));
+    let options = Uuid::new_v4();
+    let paper = Uuid::new_v4();
+    let passed = Uuid::new_v4();
+    let credential = Uuid::new_v4();
+    // Upgrade fixture with a credential, an active version, a passed candidate
+    // and a previously active version that could otherwise be restored.
+    checked(pg.client("psql").args([
+        "-XAt", "-v", "ON_ERROR_STOP=1", "-d", "web_test_db", "-c",
+        &format!(r#"
+            BEGIN;
+            INSERT INTO app.integration_configs (id, connector, latest_version)
+                VALUES ('{options}', 'licensed_options', 1), ('{paper}', 'ibkr_paper', 3);
+            INSERT INTO app.integration_credentials (id, integration_id, version, format, mask)
+                VALUES ('{credential}', '{options}', 1, 'jwe', '********');
+            INSERT INTO app.integration_versions
+                (integration_id, version, state, settings, credential_id, activated_at) VALUES
+                ('{options}', 1, 'draft', '{{"symbol":"SPX"}}', '{credential}', NULL),
+                ('{paper}', 1, 'disabled', '{{"symbol":"SPY"}}', NULL, now()),
+                ('{paper}', 2, 'active', '{{"symbol":"QQQ"}}', NULL, now()),
+                ('{paper}', 3, 'candidate', '{{"symbol":"SPY"}}', NULL, NULL);
+            INSERT INTO app.integration_tests (id, integration_id, config_version, status, finished_at)
+                VALUES ('{passed}', '{paper}', 3, 'passed', now());
+            COMMIT;"#),
+    ]));
+    let _server = Server(command.arg("serve").stdout(Stdio::null()).spawn().unwrap());
+    expect_http(&client, &format!("{base}/healthz/live"), 200).await;
+    // Cover the other managed deployment as well. Each instance stays within
+    // its ten-write admin limit while sharing the same upgrade fixture.
+    let (board, board_port, board_base, _) = http_fixture();
+    let _board_server = Server(
+        fixture
+            .command(&pg, board.path(), board_port)
+            .env("WEB_GUEST_BOARD_DIR", temp.path().join("board"))
+            .arg("serve")
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    expect_http(&client, &format!("{board_base}/healthz/live"), 200).await;
+    let board_url = format!("{board_base}/api/v1/integrations");
+    let url = format!("{base}/api/v1/integrations");
+    let auth = |request: RequestBuilder| request.bearer_auth(&fixture.bearer);
+    let marker = format!("retired-{}", Uuid::new_v4());
+    let catalog = format!("{url}/catalog");
+    response(client.get(&catalog), StatusCode::UNAUTHORIZED, &marker).await;
+    for root in [&url, &board_url] {
+        let (_, entries) = response(
+            auth(client.get(format!("{root}/catalog"))),
+            StatusCode::OK,
+            &marker,
+        )
+        .await;
+        let entries = entries.as_array().unwrap();
+        assert!(entries.iter().any(|entry| entry["connector"] == "smtp"));
+        for connector in ["licensed_options", "ibkr_paper"] {
+            assert!(!entries.iter().any(|entry| entry["connector"] == connector));
+        }
+    }
+    let (_, items) = response(auth(client.get(&url)), StatusCode::OK, &marker).await;
+    assert_eq!(items.as_array().unwrap().len(), 2);
+    assert!(
+        items
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|item| item["rollback_versions"] == json!([]))
+    );
+    let before = persisted_integrations(&pg);
+    for (root, id, connector, symbol) in [
+        (&board_url, options, "licensed_options", "SPX"),
+        (&url, paper, "ibkr_paper", "QQQ"),
+    ] {
+        let path = format!("{root}/{id}");
+        let (headers, item) = response(auth(client.get(&path)), StatusCode::OK, &marker).await;
+        assert_eq!(item["rollback_versions"], json!([]));
+        let settings = json!({"symbol": symbol});
+        response(
+            auth(client.post(root)).json(&json!({"connector":connector, "settings":settings})),
+            StatusCode::UNPROCESSABLE_ENTITY,
+            &marker,
+        )
+        .await;
+        for request in [
+            client
+                .patch(&path)
+                .json(&json!({"action":"configure","settings":settings})),
+            client
+                .put(format!("{path}/credential"))
+                .json(&json!({"api_token":marker})),
+            client.post(format!("{path}/tests")),
+            client
+                .post(format!("{path}/activate"))
+                .json(&json!({"test_id":passed.to_string()})),
+            client
+                .post(format!("{path}/rollback"))
+                .json(&json!({"version":1})),
+        ] {
+            response(
+                auth(request).header(IF_MATCH, headers[ETAG].clone()),
+                StatusCode::UNPROCESSABLE_ENTITY,
+                &marker,
+            )
+            .await;
+        }
+    }
+    assert_eq!(persisted_integrations(&pg), before);
+    assert_eq!(fs::read_dir(&fixture.envelopes).unwrap().count(), 0);
+    let (_, evidence) = response(
+        auth(client.get(format!("{url}/{paper}/tests/{passed}"))),
+        StatusCode::OK,
+        &marker,
+    )
+    .await;
+    assert_eq!(evidence["status"], "passed");
+    let (_, disabled) = response(
+        auth(client.patch(format!("{url}/{paper}")))
+            .header(IF_MATCH, "\"1\"")
+            .json(&json!({"action":"disable"})),
+        StatusCode::OK,
+        &marker,
+    )
+    .await;
+    assert!(disabled["active"].is_null());
+    assert_eq!(disabled["rollback_versions"], json!([]));
+    let (_, revoked) = response(
+        auth(client.delete(format!("{url}/{options}/credential"))).header(IF_MATCH, "\"1\""),
+        StatusCode::OK,
+        &marker,
+    )
+    .await;
+    assert!(revoked["latest"]["credential"].is_null());
+    let persisted: Value = serde_json::from_str(&persisted_integrations(&pg)).unwrap();
+    assert!(persisted["credentials"][0]["revoked_at"].is_string());
+    assert_eq!(persisted["audit"].as_array().unwrap().len(), 2);
+    response(
+        auth(client.post(&url))
+            .json(&json!({"connector":"strategy_file","settings":{"profile":"primary"}})),
+        StatusCode::CREATED,
+        &marker,
+    )
+    .await;
+}
+
+#[tokio::test]
 async fn postgres_integration_http_permissions_conflicts_and_secret_redaction() {
     let pg = Cluster::create();
     let (public, port, base, client) = http_fixture();

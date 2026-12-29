@@ -4,9 +4,11 @@ Web 将候选 UUID、版本和标的交给 finance 的行情所有者，由该�
 
 | `connector` | `symbol` |
 | --- | --- |
-| `ibkr_paper` | `SPY`、`QQQ` |
+| `ibkr_paper`（仅未受管开发环境） | `SPY`、`QQQ` |
 | `hyperliquid_perp` | `BTC`、`ETH` |
 | `binance_spot`、`binance_usd_m` | `BTCUSDT`、`ETHUSDT` |
+
+受管生产机在「双通道与停单」按 Paper 或 Live 账户做只读检查。历史抽样记录仅供核对和清理，不能作为当前账户的检查结果或委托许可。见[集成配置](api.md#集成配置)。
 
 `WEB_BINANCE_PROBES_ENABLED` 默认为 `false`。此时两个 Binance 连接器在发出本机 finance 请求前结束，结果为 `disabled`。配置及测试请求只选择表内固定产品和标的。
 
