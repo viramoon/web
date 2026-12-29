@@ -946,3 +946,6 @@ fn exported_openapi_includes_all_w4a_endpoints_with_zero_float_money_or_metrics(
         assert_no_float(&schemas[name], name);
     }
 }
+
+mod precision;
+mod projections;

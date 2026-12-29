@@ -1,11 +1,13 @@
 //! Private experiments, account strategy projections and legacy window controls.
 mod account_strategies;
 pub(crate) use account_strategies::{ACCOUNT_STRATEGIES, approved_strategy};
+mod curve;
 mod execution;
 pub(crate) use execution::{EXECUTION, EXECUTION_HINT, START, STOP};
 mod keys;
 pub(crate) use keys::RequestKeys;
 mod feedback;
+mod identity;
 mod runner;
 mod studies;
 mod wire;
@@ -24,6 +26,7 @@ use utoipa::OpenApi;
 use wire::*;
 
 pub(crate) const FEEDBACK: &str = "/api/v1/strategy-lab/feedback";
+pub(crate) const STUDY_CURVE: &str = "/api/v1/strategy-lab/study-curve";
 pub(crate) const STUDIES: &str = "/api/v1/strategy-lab/studies";
 pub(crate) const CATALOG: &str = "/api/v1/strategy-lab";
 pub(crate) const BACKTEST: &str = "/api/v1/strategy-lab/backtest";
@@ -36,6 +39,7 @@ pub(crate) fn routes() -> Router<AppState> {
     Router::new()
         .route(CATALOG, get(catalog))
         .route(STUDIES, get(studies::read))
+        .route(STUDY_CURVE, get(curve::read))
         .route(FEEDBACK, get(feedback::read))
         .route(BACKTEST, post(backtest))
         .route(ACTIVATE, post(activate))
@@ -52,6 +56,7 @@ pub(crate) fn routes() -> Router<AppState> {
     paths(
         catalog,
         studies::read,
+        curve::read,
         feedback::read,
         backtest,
         activate,
@@ -69,6 +74,7 @@ pub(crate) struct StrategyLabApi;
 enum Action {
     Catalog,
     Studies,
+    StudyCurve,
     Feedback,
     Backtest,
     Activate,
@@ -84,6 +90,7 @@ impl Action {
     fn name(self) -> &'static str {
         match self {
             Self::Feedback => "feedback",
+            Self::StudyCurve => "study-curve",
             Self::Studies => "studies",
             Self::Catalog => "catalog",
             Self::Backtest => "backtest",

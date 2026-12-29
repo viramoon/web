@@ -55,6 +55,13 @@ pub struct VirtualSubAccountView {
     )]
     pub legacy_strategy_ref: Option<Option<String>>,
     #[serde(
+        rename = "pending_strategy_digest",
+        default,
+        with = "::serde_with::rust::double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub pending_strategy_digest: Option<Option<String>>,
+    #[serde(
         rename = "pending_strategy_ref",
         default,
         with = "::serde_with::rust::double_option",
@@ -136,6 +143,7 @@ impl VirtualSubAccountView {
             latest_signal: None,
             legacy_positions,
             legacy_strategy_ref: None,
+            pending_strategy_digest: None,
             pending_strategy_ref: None,
             positions,
             realized_pnl,

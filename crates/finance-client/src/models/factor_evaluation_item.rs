@@ -24,6 +24,13 @@ pub struct FactorEvaluationItem {
     pub evaluation_id: String,
     #[serde(rename = "factor_id")]
     pub factor_id: String,
+    #[serde(
+        rename = "object_ref",
+        default,
+        with = "::serde_with::rust::double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub object_ref: Option<Option<Box<models::ResearchObjectRef>>>,
     #[serde(rename = "peer_factors")]
     pub peer_factors: Vec<models::FactorPeer>,
     #[serde(rename = "quantile_count")]
@@ -52,6 +59,7 @@ impl FactorEvaluationItem {
             data_version,
             evaluation_id,
             factor_id,
+            object_ref: None,
             peer_factors,
             quantile_count,
             version,

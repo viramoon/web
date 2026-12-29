@@ -1,5 +1,10 @@
 //! Narrow wire types for both sides of the gateway. Never reflect arbitrary
 //! JSON, native exception text or private account/execution configuration.
+use super::{
+    curve::LabPoint,
+    identity::{LabObjectRef, canonical_sha},
+};
+use crate::research::evidence::{Exact, display_text};
 use chrono::NaiveDate;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -40,6 +45,13 @@ pub(super) fn decimal(s: &str) -> bool {
             .all(|b| b.is_ascii_digit())
 }
 
+pub(super) fn exact(s: &str) -> Option<Exact<'_>> {
+    if s.len() > 320 {
+        return None;
+    }
+    Exact::parse(s, 320, 320)
+}
+
 // Finance accepts up to 18 integer and 16 fractional digits. Even the
 // longest accepted input fits an i128 scaled by 10^16, without rounding.
 const SCALE: i128 = 10_000_000_000_000_000;
@@ -66,13 +78,12 @@ fn metric(value: &Option<String>) -> bool {
 }
 
 pub(super) fn text(s: &str) -> bool {
-    !s.chars()
-        .any(|x| x.is_control() && !matches!(x, '\n' | '\r' | '\t'))
+    display_text(s)
 }
 
 fn link(s: &str) -> bool {
     s.is_empty()
-        || (text(s)
+        || (!s.chars().any(char::is_control)
             && Url::parse(s).is_ok_and(|url| {
                 url.scheme() == "https"
                     && matches!(url.host_str(), Some("docs.google.com" | "drive.google.com"))
@@ -225,7 +236,7 @@ pub(super) struct LabMetrics {
     annual_return: Option<String>,
     max_drawdown: Option<String>,
     p95_drawdown: Option<String>,
-    total_return: Option<String>,
+    pub(super) total_return: Option<String>,
     trades: u32,
 }
 
@@ -245,7 +256,7 @@ impl LabMetrics {
 
 // Older installations may omit additions. An explicitly present field must
 // still have its declared type, including when it carries a loss or false.
-fn present<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
+pub(super) fn present<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
     de: D,
 ) -> Result<Option<T>, D::Error> {
     T::deserialize(de).map(Some)
@@ -302,7 +313,7 @@ pub(super) struct LabResult {
     strategy_id: String,
     version: String,
     config: LabConfig,
-    metrics: LabMetrics,
+    pub(super) metrics: LabMetrics,
     /// Validation-only performance. Negative returns and Sharpe ratios retain their sign.
     #[serde(
         default,
@@ -317,14 +328,29 @@ pub(super) struct LabResult {
         skip_serializing_if = "Option::is_none"
     )]
     #[schema(nullable = false, minimum = 1)]
-    training_periods: Option<u32>,
+    pub(super) training_periods: Option<u32>,
     #[serde(
         default,
         deserialize_with = "present",
         skip_serializing_if = "Option::is_none"
     )]
     #[schema(nullable = false, minimum = 1)]
-    validation_periods: Option<u32>,
+    pub(super) validation_periods: Option<u32>,
+    /// Whole window. Nested trials may omit this redundant copy of curve.
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[schema(nullable = false, min_items = 3, max_items = 1500)]
+    pub(super) equity_curve: Option<Vec<LabPoint>>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[schema(nullable = false)]
+    pub(super) validation_start: Option<NaiveDate>,
     factors: Vec<LabAttribution>,
     validation_sharpe: Option<String>,
 }
@@ -335,6 +361,7 @@ impl LabResult {
             && self.version == req.version
             && self.config == req.config
             && self.valid()
+            && self.direct_path()
     }
 
     pub(super) fn recorded(
@@ -342,6 +369,7 @@ impl LabResult {
         factors: &[super::studies::LabStudyRef],
         periods: u32,
         trades: u32,
+        missing: u32,
     ) -> bool {
         self.valid()
             && self.validation_periods == Some(periods)
@@ -357,6 +385,7 @@ impl LabResult {
                         .iter()
                         .map(|q| u64::from(q.count))
                         .sum::<u64>()
+                        + u64::from(missing)
                         == u64::from(periods)
             })
     }
@@ -374,7 +403,9 @@ impl LabResult {
         let mut ids = HashSet::new();
         sha(&self.run_id)
             && id(&self.strategy_id)
+            && text(&self.strategy_id)
             && version(&self.version)
+            && text(&self.version)
             && self.config.valid(self.factors.len())
             && self.factors.len() == self.config.weights.len()
             && self.metrics.valid()
@@ -382,13 +413,14 @@ impl LabResult {
             && split_valid
             && self.factors.iter().all(|f| {
                 id(&f.id)
+                    && text(&f.id)
                     && ids.insert(&f.id)
                     && metric(&f.p95_drawdown)
                     && f.quintiles.len() == 5
                     && f.quintiles
                         .iter()
                         .enumerate()
-                        .all(|(i, q)| usize::from(q.bucket) == i + 1 && metric(&q.mean_return))
+                        .all(|(i, q)| q.valid_group(i))
             })
     }
 }
@@ -409,6 +441,13 @@ pub(super) struct LabDocument {
 #[derive(Serialize, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub(super) struct LabFactor {
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[schema(nullable = false)]
+    object_ref: Option<LabObjectRef>,
     id: String,
     version: String,
     title: String,
@@ -442,6 +481,13 @@ pub(super) struct LabSelection {
 #[derive(Serialize, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub(super) struct LabStrategy {
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[schema(nullable = false)]
+    object_ref: Option<LabObjectRef>,
     id: String,
     version: String,
     title: String,
@@ -493,7 +539,9 @@ impl LabCatalog {
         let mut nodes = HashSet::new();
         let mut node = |kind: &str, name: &str, v: &str, title: &str, summary: &str| {
             id(name)
+                && text(name)
                 && version(v)
+                && text(v)
                 && !title.trim().is_empty()
                 && text(title)
                 && text(summary)
@@ -515,7 +563,15 @@ impl LabCatalog {
                     && link(&d.url)
             })
             && self.factors.iter().all(|f| {
-                node("factor", &f.id, &f.version, &f.title, &f.summary) && text(&f.formula)
+                node("factor", &f.id, &f.version, &f.title, &f.summary)
+                    && text(&f.formula)
+                    && f.object_ref.as_ref().is_none_or(|r| {
+                        let digest = canonical_sha(serde_json::json!({
+                            "id":f.id, "version":f.version, "title":f.title,
+                            "summary":f.summary, "formula":f.formula,
+                        }));
+                        r.matches("factor_definition", &f.id, &f.version, &digest)
+                    })
             })
             && self.strategies.iter().all(|s| {
                 let n = s.factor_ids.len();
@@ -526,6 +582,13 @@ impl LabCatalog {
                         .all(|f| factors.contains(f) && seen.insert(f))
                     && (!s.ready || self.dataset.is_some())
                     && s.config.valid(n)
+                    && s.object_ref.as_ref().is_none_or(|r| {
+                        let digest = canonical_sha(serde_json::json!({
+                            "id":s.id, "version":s.version, "title":s.title,
+                            "summary":s.summary, "factor_ids":s.factor_ids, "config":s.config,
+                        }));
+                        r.matches("strategy_template", &s.id, &s.version, &digest)
+                    })
                     && s.best.as_ref().is_none_or(|b| {
                         sha(&b.run_id) && b.config.valid(n) && metric(&b.validation_sharpe)
                     })

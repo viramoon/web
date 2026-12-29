@@ -1,13 +1,14 @@
 //! Admin-only, bounded cross-study diagnostics. The SDK holds the private journal.
 use super::{
     Action, Failure, invoke,
-    wire::{id, sha, text},
+    wire::{id, present, sha, text},
 };
 use crate::{AppState, ErrorBody};
 use axum::{
     Json,
     extract::{RawQuery, State},
 };
+use chrono::NaiveDate;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use utoipa::ToSchema;
@@ -98,10 +99,89 @@ struct LabMarketTransfer {
     required: u32,
     verified: u32,
     expires_at: u64,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[schema(nullable = false)]
+    frequency: Option<LabFrequency>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[schema(nullable = false)]
+    start_date: Option<NaiveDate>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[schema(nullable = false)]
+    end_date: Option<NaiveDate>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[schema(nullable = false)]
+    instrument_count: Option<u32>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[schema(nullable = false)]
+    source_coverage: Option<Vec<LabSourceCoverage>>,
+}
+
+#[derive(Serialize, Deserialize, ToSchema)]
+enum LabFrequency {
+    #[serde(rename = "1m")]
+    Minute,
+    #[serde(rename = "1d")]
+    Day,
+}
+
+#[derive(Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+enum LabMarketSource {
+    Databento,
+    Thetadata,
+    IbkrReference,
+    DriveMacro,
+}
+
+#[derive(PartialEq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+enum LabCoverageState {
+    Pending,
+    Partial,
+    Ready,
+    Blocked,
+    Unknown,
+}
+
+#[derive(Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+struct LabSourceCoverage {
+    source: LabMarketSource,
+    required: u32,
+    verified: u32,
+    state: LabCoverageState,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[schema(nullable = false)]
+    code: Option<String>,
 }
 
 fn label(s: &str) -> bool {
-    (1..=120).contains(&s.len())
+    text(s)
+        && (1..=120).contains(&s.len())
         && s.as_bytes()[0].is_ascii_alphanumeric()
         && s.bytes()
             .all(|c| c.is_ascii_alphanumeric() || b"_.-".contains(&c))
@@ -155,8 +235,37 @@ impl LabFeedbackGroup {
 }
 
 impl LabMarketTransfer {
+    // Each data-only ticket binds a single instrument and route. Drive task
+    // coverage is a different multi-source contract, not inferred here.
+    fn coverage_valid(&self) -> bool {
+        let item = match (
+            &self.frequency,
+            self.start_date,
+            self.end_date,
+            self.instrument_count,
+            self.source_coverage.as_deref(),
+        ) {
+            (None, None, None, None, None) => return true,
+            (Some(_), Some(start), Some(end), Some(1), Some([item])) if start <= end => item,
+            _ => return false,
+        };
+        let expected = match self.state {
+            LabTransferState::Pending if 0 < self.verified && self.verified < self.required => {
+                LabCoverageState::Partial
+            }
+            LabTransferState::Pending => LabCoverageState::Pending,
+            LabTransferState::Ready => LabCoverageState::Ready,
+            LabTransferState::Blocked => LabCoverageState::Blocked,
+        };
+        item.state == expected
+            && item.required == self.required
+            && item.verified == self.verified
+            && item.code.as_ref().is_none_or(|code| code == &self.code)
+    }
+
     fn valid(&self) -> bool {
         sha(&self.request)
+            && self.coverage_valid()
             && (1..=100_000).contains(&self.required)
             && self.verified <= self.required
             && (1..=8_640_000_000_000).contains(&self.expires_at)

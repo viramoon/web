@@ -25,16 +25,23 @@ pub struct FactorWindowSummary {
     pub factor_coverage: Option<Option<String>>,
     #[serde(rename = "gross_information")]
     pub gross_information: Box<models::FactorDistribution>,
-    /// Information coefficient distributions keyed by horizon in sessions (`1`, `5`, `20`).
+    /// Information coefficient distributions keyed by positive session horizon.
     #[serde(rename = "ic")]
     pub ic: std::collections::HashMap<String, models::FactorDistribution>,
     #[serde(rename = "net_information")]
     pub net_information: Box<models::FactorDistribution>,
+    #[serde(
+        rename = "quantile_equity_series",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub quantile_equity_series: Option<Vec<models::FactorEquityPoint>>,
     #[serde(rename = "quantiles")]
     pub quantiles: Vec<models::FactorPortfolioSummary>,
     /// Cross-sectional rank correlation distributions keyed by peer `factor_id@version`.
     #[serde(rename = "redundancy")]
     pub redundancy: std::collections::HashMap<String, models::FactorDistribution>,
+    #[serde(rename = "rolling_ic_series", skip_serializing_if = "Option::is_none")]
+    pub rolling_ic_series: Option<Vec<models::FactorIcPoint>>,
     /// Exact fixed-point Decimal text at F8 precision.
     #[serde(
         rename = "scored_coverage",
@@ -43,6 +50,14 @@ pub struct FactorWindowSummary {
         skip_serializing_if = "Option::is_none"
     )]
     pub scored_coverage: Option<Option<String>>,
+    /// At least one axis has older observations outside the retained 1,500.
+    #[serde(
+        rename = "series_truncated",
+        default,
+        with = "::serde_with::rust::double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub series_truncated: Option<Option<bool>>,
     #[serde(rename = "window")]
     pub window: Box<models::FactorWindowBounds>,
 }
@@ -63,9 +78,12 @@ impl FactorWindowSummary {
             gross_information: Box::new(gross_information),
             ic,
             net_information: Box::new(net_information),
+            quantile_equity_series: None,
             quantiles,
             redundancy,
+            rolling_ic_series: None,
             scored_coverage: None,
+            series_truncated: None,
             window: Box::new(window),
         }
     }

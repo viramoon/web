@@ -304,3 +304,4 @@ async fn forecasts_without_strategy_links_are_only_research_evidence() {
         );
     }
 }
+mod extended;

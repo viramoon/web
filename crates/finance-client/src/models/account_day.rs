@@ -33,6 +33,14 @@ pub struct AccountDay {
     pub external: Option<Option<String>>,
     #[serde(rename = "gap")]
     pub gap: bool,
+    /// External flows in this interval, positive for deposits. Absent if unverified.
+    #[serde(
+        rename = "net_cash_flow",
+        default,
+        with = "::serde_with::rust::double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub net_cash_flow: Option<Option<String>>,
     #[serde(
         rename = "pnl",
         default,
@@ -54,6 +62,14 @@ pub struct AccountDay {
         skip_serializing_if = "Option::is_none"
     )]
     pub return_pct: Option<Option<String>>,
+    /// Geometrically linked return from the first valuation, in percent.
+    #[serde(
+        rename = "twr_return_pct",
+        default,
+        with = "::serde_with::rust::double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub twr_return_pct: Option<Option<String>>,
     #[serde(
         rename = "unrealized",
         default,
@@ -71,9 +87,11 @@ impl AccountDay {
             equity: None,
             external: None,
             gap,
+            net_cash_flow: None,
             pnl: None,
             realized: None,
             return_pct: None,
+            twr_return_pct: None,
             unrealized: None,
         }
     }

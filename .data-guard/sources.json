@@ -56,7 +56,7 @@
       "source": "运行 cargo test --locked --offline --lib f10c_。期权、深度、敞口、历史、预算、覆盖和版本 3.0 的证据都在测试运行时构造。回环替身按固定错误码构造读源未接入响应，随后返回空产品目录，核对六条查询路径。 合成持仓量比较跨美东夏令时并保留超过安全整数的张数。"
     },
     "openapi/finance.openapi.json": {
-      "sha256": "b7ef318d692908ef7131ad4ad0eaec8de43adfd20bf5331fa8dbb66bb5ffbe4d",
+      "sha256": "feaf7acdcf7d4d95ee7ec1b1e74d1527f92448c51a4607ea99d2f04fd51eb412",
       "generator": "scripts/gen-finance-client.sh",
       "seed": "openapi/finance.commit 记录的 Finance 提交",
       "source": "运行 scripts/gen-finance-client.sh from-finance LOCAL_FINANCE SHA，其中 SHA 取自 openapi/finance.commit。finance-api 从 handler 和类型紧凑导出 HTTP 契约，包含指标目录、逐笔与跨市场分析、索引行情分区查询、回测轻量列表与复盘，以及自选订阅的部分接受结果。 新增同一到期日的两日持仓量窗口、市场雷达、按日大单归档和 Theta 公布日比较。扫描器增加只读榜单、名次、筛选与实时覆盖结构。账户总览、精确十进制、敞口、对账和明细分页查询，以及多实体账户与虚拟子账户分配归因、父子双层风控与三级停发新单围栏契约。 PaperStrategy v1 和 v2 仅导出校验、登记、摘要和指定版本预览契约，不包含实际策略。v2 预览可带上游的指数类型校验范围。 研究计划仅保留只读任务列表和匿名报告结构，不含任何外部计划或结果。 新增事件完成摘要与无评分阶段诊断契约，不含数据。"
@@ -194,7 +194,7 @@
       "source": "运行 cargo test --lib --locked w1_http_tests。用固定的合成 OHLC 探针检查脱敏，临时文件、隔离套接字与内存路由验证管理员会话、游客和主机配置。策略实验室子模块用隔离的合成进程验证信号与执行回执。"
     },
     "src/market_options/radar/coverage.rs": {
-      "sha256": "ad5b8bf850a785358beddf463792a1dca883dc46c72f1b75c165bf068d08e02e",
+      "sha256": "dc4e8a294eea61b0ee6db2e5e328ac7cbd55879713f801e42a83e4fde2cc35f1",
       "generator": "src/market_reads/tests/minute_coverage.rs",
       "seed": "fixed",
       "source": "运行 cargo test --locked --offline market_options::radar::coverage 与 market_reads::tests::minute_coverage。通过回环替身构建固定日期和精确 OHLC，另在查询层核对纽约开盘前后的日期上限。"

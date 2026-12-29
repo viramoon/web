@@ -11,7 +11,7 @@ use axum::{
 use chrono::Utc;
 use finance_client::{
     apis::accounts_api,
-    models::{AccountActivityPage, AccountOverview},
+    models::{AccountActivityPage, AccountDay, AccountOverview},
 };
 use serde::Deserialize;
 use serde_json::Value;
@@ -191,6 +191,33 @@ fn checked<T: serde::Serialize>(value: T) -> Result<T, ReadError> {
     Ok(value)
 }
 
+// Finance computes and verifies the return chain in exact arithmetic.
+// Keep separate valuations within the same UTC date and preserve missing values.
+fn valid_history(history: &[AccountDay]) -> bool {
+    use crate::research::evidence::Exact;
+    let text = |v: &Option<Option<String>>| v.as_ref().is_some_and(Option::is_some);
+    history.len() <= 1500
+        && history.windows(2).all(|w| w[0].at_ms < w[1].at_ms)
+        && history.iter().enumerate().all(|(i, point)| {
+            chrono::DateTime::from_timestamp_millis(point.at_ms)
+                .is_some_and(|t| t.date_naive().to_string() == point.day)
+                && (!text(&point.twr_return_pct) || text(&point.equity))
+                && point
+                    .net_cash_flow
+                    .as_ref()
+                    .and_then(Option::as_deref)
+                    .is_none_or(|flow| {
+                        i > 0
+                            && point
+                                .external
+                                .as_ref()
+                                .and_then(Option::as_deref)
+                                .and_then(Exact::research)
+                                .is_some_and(|v| Some(v) == Exact::research(flow))
+                    })
+        })
+}
+
 pub(crate) async fn read(
     s: &AppState,
     account: Option<String>,
@@ -222,6 +249,7 @@ pub(crate) async fn read(
             }
         || result.accounts.iter().any(|v| {
             !seen.insert(&v.id)
+                || !valid_history(&v.history)
                 || account.as_ref().is_some_and(|a| v.id != *a)
                 || !matches!(v.state.as_str(), "ready" | "stale" | "error")
                 || (v.state != "error" && v.as_of_ms.flatten().is_none())
