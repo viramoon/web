@@ -467,6 +467,8 @@ finance 的 `200` 和合法的部分接纳正文共同确认转发结果。收�
 
 `GET /api/v1/market/radar/coverage`（对应 `marketMinuteCoverage`）与 `GET /api/v1/market/radar/watermarks`（对应 `marketRadarWatermarks`）均为管理员同源只读接口，沿用受限产品鉴权、限流、超时、断路保护和 `no-store`。只查看 Finance 的私有账本，既不请求券商也不触发补采。授权拒绝为 403，未配置或账本不可用为 503。
 
+纽约周日至周四 18 时起，IB 定月期货水位可查询次日交易分区。混合页逐行校验，股票和期权仍以纽约自然日为上界。历史期货的分钟覆盖允许 `blocked` 携带 `outside_lifecycle`，保留原始分钟状态串。
+
 - `GET /api/v1/market/radar/watermarks`：可选按 `source`（`ib`、`options`、`tape`、`events`，兼容查询别名 `ibkr`、`theta`、`flow`、`macro`）、`symbol`、`start`、`end`（不超过 93 个自然日）和 `limit`（默认 50，范围 1～200）读取三层水位汇总 `sources`（最新数据时刻 `latest_data_at`、已核验 `history-drive` 双副本归档水位 `verified_archive_at`、已发布研究快照水位 `research_snapshot_at`、下次重试时间、待回补窗口、按受控原因积压分布和抽样缺口标的）及按日分区回执明细 `partitions`（`partition_key`、`receipt_sha256`、`archive_replicas_verified`、`research_snapshot_published`、`attempt_count`、`due_ms`、`failure_cause`、`settled_sparse` 与多轮复核计数 `settled_sparse_detail`）。网关拒绝含宿主机绝对路径、`..`、IBKR 账户号或越界计数的上游响应。
 
 | 查询 | 约束 |

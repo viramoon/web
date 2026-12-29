@@ -165,6 +165,9 @@ fn valid_day(day: &CoverageDay, option: bool, future: bool, outside: bool) -> bo
     if day.start_minute > 570
         || (!option && day.start_minute != 570 && !(future && day.start_minute == 0))
         || opt(&day.reason).is_some_and(|s| {
+            if s == "outside_lifecycle" {
+                return !future || day.state != "blocked";
+            }
             !matches!(
                 s.as_str(),
                 "not_entitled"
@@ -311,4 +314,18 @@ fn next_session_opens_only_for_dated_futures_at_new_york_six_pm() {
     assert!(query.valid(at("2025-11-23T23:00:00Z")));
     query.symbol = "SPX".into();
     assert!(!query.valid(at("2025-11-23T23:00:00Z")));
+}
+
+#[test]
+fn expired_futures_keep_blocked_lifecycle_minutes() {
+    let mut day = CoverageDay::new("x".repeat(1380), "2022-11-29".into(), 0, "blocked".into());
+    day.reason = Some(Some("outside_lifecycle".into()));
+    assert!(valid_day(&day, false, true, false));
+    day.minutes.replace_range(..1, "?");
+    assert!(!valid_day(&day, false, true, false));
+    day.minutes.replace_range(..1, "x");
+    day.reason = Some(Some("invalid_cause".into()));
+    assert!(!valid_day(&day, false, true, false));
+    day.reason = Some(Some("calendar".into()));
+    assert!(valid_day(&day, false, true, false));
 }

@@ -188,7 +188,7 @@
       "source": "运行 cargo test --lib --locked w1_http_tests。用固定的合成 OHLC 探针检查脱敏，临时文件、隔离套接字与内存路由验证管理员会话、游客和主机配置。策略实验室子模块用隔离的合成进程验证信号与执行回执。"
     },
     "src/market_options/radar/coverage.rs": {
-      "sha256": "bb40c6d72a6aa296aef60f0b7c5d563ffe2079be057abe2bd3e326edd44fb415",
+      "sha256": "ad5b8bf850a785358beddf463792a1dca883dc46c72f1b75c165bf068d08e02e",
       "generator": "src/market_reads/tests/minute_coverage.rs",
       "seed": "fixed",
       "source": "运行 cargo test --locked --offline market_options::radar::coverage 与 market_reads::tests::minute_coverage。通过回环替身构建固定日期和精确 OHLC，另在查询层核对纽约开盘前后的日期上限。"

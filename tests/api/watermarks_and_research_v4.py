@@ -397,6 +397,14 @@ def run_radar_stub_verification(web_bin):
                 assert code == 200, (code, ov)
                 assert hdrs.get("cache-control") == "no-store"
                 assert ov["activity_summary"]["call_premium"] == "54375.0000"
+                cutoff = overlay_resp["bar_close_ns"] - 1
+                overlay_resp["bar_close_ns"] = cutoff
+                partial = f"{base}/api/v1/market/radar/option-overlay?symbol=TEST&session_date=2025-11-28&minute=575&bar_close_ns={cutoff}"
+                assert http_call(partial, headers=admin)[0] == 502
+                overlay_resp["underlying_bar"] = None
+                overlay_resp["skew_summary"] = dict.fromkeys(overlay_resp["skew_summary"])
+                code, _, ov = http_call(partial, headers=admin)
+                assert code == 200 and ov["underlying_bar"] is None, (code, ov)
             finally:
                 web_proc.terminate()
                 web_proc.wait(timeout=5)
