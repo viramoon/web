@@ -470,13 +470,12 @@ fn validate_overview(
         _ => return false,
     }
     let mut seen = std::collections::BTreeSet::new();
-    overview.entities.len() <= 32
-        && overview.entities.iter().all(|e| {
-            seen.insert(&e.account_id)
-                && account_filter.is_none_or(|a| e.account_id == a)
-                && env_filter.is_none_or(|env| e.environment == env)
-                && validate_entity_view(e)
-        })
+    overview.entities.iter().all(|e| {
+        seen.insert(&e.account_id)
+            && account_filter.is_none_or(|a| e.account_id == a)
+            && env_filter.is_none_or(|env| e.environment == env)
+            && validate_entity_view(e)
+    })
 }
 
 fn validate_entity_detail(detail: &models::EntityAccountDetail, expected_account_id: &str) -> bool {
@@ -3178,7 +3177,10 @@ mod tests {
                 strategy_version: "1".repeat(ver_len),
                 strategy_digest: "a".repeat(64),
             };
-            assert_eq!(valid_strategy_ref(&strategy.version_ref()), strategy.valid());
+            assert_eq!(
+                valid_strategy_ref(&strategy.version_ref()),
+                strategy.valid()
+            );
             strategy.valid()
         };
         assert!(valid(76, 1)); // 79 in total

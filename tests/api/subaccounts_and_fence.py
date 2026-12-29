@@ -819,6 +819,11 @@ def run_suite(root, mock, socket_dir):
             mock.overview_override = [mock.entities["paper_main"]] * count
             st, _, err = call_http(port, "/api/v1/accounts/subaccounts?" + query, headers=bearer)
             assert st == 502 and err["error"]["code"] == "finance_invalid_response"
+        mock.overview_override = [
+            {**mock.entities["paper_main"], "account_id": f"paper_{i}"} for i in range(33)
+        ]
+        st, _, all_entities = call_http(port, "/api/v1/accounts/subaccounts", headers=bearer)
+        assert st == 200 and len(all_entities["entities"]) == 33, st
         mock.overview_override = None
 
         st, h, detail = call_http(port, "/api/v1/accounts/subaccounts/paper_main", headers=sess_read_headers)

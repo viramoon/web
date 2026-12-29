@@ -93,7 +93,7 @@ GET /api/v1/backtests/sample 使用锁定版本的 finance 客户端转发回测
 
 策略绑定、预检与换绑按 `strategy_id`（最多 79 个 ASCII 字符）和 `strategy_version`（最多 32 个 ASCII 字符）分别校验。组合引用 `ID@v版本` 最长 113 个字符，当前、待交接、保留旧仓及历史记录均按此规则回读。超过任一分段上限的写入返回 400。金额字符串的整数部分最多 48 位，除零外不得有前导零，小数部分如存在须为 1 至 32 位。精度超限时拒绝请求。
 
-账户总览在任一端关闭时返回 `disconnected` 和空列表。双端启用但没有实体或筛选未命中时返回 `unconfigured` 和空列表，保留仍生效的全局围栏。仅 `available` 携带实体。状态与内容冲突、重复账户、筛选不符或围栏无效返回 `502 finance_invalid_response`。
+账户总览在任一端关闭时返回 `disconnected` 和空列表。双端启用但没有实体或筛选未命中时返回 `unconfigured` 和空列表，保留仍生效的全局围栏。仅 `available` 携带实体。总览按唯一别名校验全部实体，保留响应体字节限制。状态与内容冲突、重复账户、筛选不符或围栏无效返回 `502 finance_invalid_response`。
 
 未成交信号使用 `hypothetical_unfilled`，兼容旧拼写 `hypothetical`。该桶不得包含实际成交或已实现收益。缺失报价、费用或已实现收益分别由 Finance 标为 `missing_quote`、`missing_fee`、`missing_realized_pnl`。所有 `unknown` 归因均须附原因且已实现净额为空，缺失不补零。旧版 Finance 如仍在未知状态返回净额或省略原因，网关继续拒绝该响应，需配套升级 Finance。
 
