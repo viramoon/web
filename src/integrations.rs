@@ -485,17 +485,45 @@ fn empty_body(body: Result<Bytes, BytesRejection>) -> Result<(), ApiError> {
     }
 }
 
-fn integration_response(status: StatusCode, integration: Integration) -> Response {
-    let tag = format!("\"{}\"", integration.revision);
-    let etag = HeaderValue::from_str(&tag).expect("revision is valid ASCII");
-    (status, [(header::ETAG, etag)], Json(integration)).into_response()
+// The host owns market credentials and account checks. Keep old records readable
+// for audit, disable and revocation, even if the host status file is missing.
+fn retired(s: &AppState, connector: &str) -> bool {
+    s.config.ops.managed()
+        && [Connector::LicensedOptions, Connector::IbkrPaper]
+            .iter()
+            .any(|c| c.id() == connector)
 }
 
-fn stored_connector(integration: &Integration) -> Result<Connector, ApiError> {
+fn available_connectors(s: &AppState) -> impl Iterator<Item = Connector> {
     Connector::ALL
         .into_iter()
-        .find(|c| c.id() == integration.connector)
-        .ok_or(ApiError::Store(Error::Internal))
+        .filter(|connector| !retired(s, connector.id()))
+}
+
+fn visible(s: &AppState, mut integration: Integration) -> Integration {
+    if retired(s, &integration.connector) {
+        integration.rollback_versions.clear();
+    }
+    integration
+}
+
+fn integration_response(s: &AppState, status: StatusCode, integration: Integration) -> Response {
+    let tag = format!("\"{}\"", integration.revision);
+    let etag = HeaderValue::from_str(&tag).expect("revision is valid ASCII");
+    (
+        status,
+        [(header::ETAG, etag)],
+        Json(visible(s, integration)),
+    )
+        .into_response()
+}
+
+async fn configurable_connector(s: &AppState, id: Uuid) -> Result<Connector, ApiError> {
+    // Connector identity is immutable. The write still locks and checks If-Match.
+    let connector = store::connector(&s.db, id).await?;
+    available_connectors(s)
+        .find(|c| c.id() == connector)
+        .ok_or(ApiError::Invalid)
 }
 
 #[utoipa::path(get, path="/api/v1/integrations/catalog",
@@ -505,8 +533,7 @@ pub(crate) async fn catalog(State(s): State<AppState>) -> impl IntoResponse {
     let database_ready = s.db.status().ok;
     let market_adapter_configured = s.finance.integration_probe_client().is_some();
     Json(
-        Connector::ALL
-            .into_iter()
+        available_connectors(&s)
             .map(|connector| {
                 connector.catalog(&s.config, database_ready, market_adapter_configured)
             })
@@ -520,7 +547,13 @@ pub(crate) async fn catalog(State(s): State<AppState>) -> impl IntoResponse {
         (status=403,body=ErrorBody),(status=503,body=ErrorBody),
         (status=504,description="request_timeout",body=ErrorBody)))]
 pub(crate) async fn list(State(s): State<AppState>) -> Result<impl IntoResponse, ApiError> {
-    Ok(Json(store::list(&s.db).await?))
+    Ok(Json(
+        store::list(&s.db)
+            .await?
+            .into_iter()
+            .map(|item| visible(&s, item))
+            .collect::<Vec<_>>(),
+    ))
 }
 
 #[utoipa::path(get, path="/api/v1/integrations/{id}",
@@ -535,7 +568,7 @@ pub(crate) async fn get_integration(
     path: Result<Path<String>, PathRejection>,
 ) -> Result<Response, ApiError> {
     let integration = store::get(&s.db, request_id(path)?).await?;
-    Ok(integration_response(StatusCode::OK, integration))
+    Ok(integration_response(&s, StatusCode::OK, integration))
 }
 
 #[utoipa::path(post, path="/api/v1/integrations", request_body=Create,
@@ -554,9 +587,12 @@ pub(crate) async fn create(
         connector,
         settings,
     } = request_json(body)?;
+    if retired(&s, connector.id()) {
+        return Err(ApiError::Invalid);
+    }
     let settings = settings.validate(connector)?;
     let integration = store::create(&s.db, connector.id(), settings).await?;
-    Ok(integration_response(StatusCode::CREATED, integration))
+    Ok(integration_response(&s, StatusCode::CREATED, integration))
 }
 
 #[utoipa::path(patch, path="/api/v1/integrations/{id}", request_body=Update,
@@ -580,13 +616,13 @@ pub(crate) async fn update(
     let revision = revision(&headers)?;
     let change = match request_json(body)? {
         Update::Configure { settings } => {
-            let connector = stored_connector(&store::get(&s.db, id).await?)?;
+            let connector = configurable_connector(&s, id).await?;
             Change::Settings(settings.validate(connector)?)
         }
         Update::Disable {} => Change::Disable,
     };
     let integration = store::change(&s.db, id, revision, change).await?;
-    Ok(integration_response(StatusCode::OK, integration))
+    Ok(integration_response(&s, StatusCode::OK, integration))
 }
 
 #[utoipa::path(put, path="/api/v1/integrations/{id}/credential", request_body=Credential,
@@ -610,11 +646,15 @@ pub(crate) async fn put_credential(
     let revision = revision(&headers)?;
     let credential = request_json(body)?;
     credential.validate()?;
+    // No token slot in the managed catalog. Do not suggest enabling storage.
+    if !available_connectors(&s).any(|c| c.auth_kind() == AuthKind::ApiToken) {
+        return Err(ApiError::Invalid);
+    }
     let store = s
         .credential_store
         .as_ref()
         .ok_or(ApiError::CredentialsUnavailable)?;
-    let connector = stored_connector(&store::get(&s.db, id).await?)?;
+    let connector = configurable_connector(&s, id).await?;
     if connector.auth_kind() != AuthKind::ApiToken {
         return Err(ApiError::Invalid);
     }
@@ -636,7 +676,7 @@ pub(crate) async fn put_credential(
         },
     )
     .await?;
-    Ok(integration_response(StatusCode::OK, integration))
+    Ok(integration_response(&s, StatusCode::OK, integration))
 }
 
 #[utoipa::path(delete, path="/api/v1/integrations/{id}/credential",
@@ -660,7 +700,7 @@ pub(crate) async fn delete_credential(
     let revision = revision(&headers)?;
     empty_body(body)?;
     let integration = store::change(&s.db, id, revision, Change::RevokeCredential).await?;
-    Ok(integration_response(StatusCode::OK, integration))
+    Ok(integration_response(&s, StatusCode::OK, integration))
 }
 
 #[utoipa::path(post, path="/api/v1/integrations/{id}/tests",
@@ -688,6 +728,7 @@ pub(crate) async fn start_test(
         return Err(ApiError::Invalid);
     }
     empty_body(body)?;
+    configurable_connector(&s, id).await?;
     let input = store::begin_test(&s.db, id, revision).await?;
     let test_id = Uuid::parse_str(&input.test.id).map_err(|_| Error::Internal)?;
     let test = if input.connector == "smtp" {
@@ -775,6 +816,7 @@ pub(crate) async fn activate(
     let revision = revision(&headers)?;
     let request = request_json(body)?;
     let test_id = Uuid::parse_str(&request.test_id).map_err(|_| ApiError::Invalid)?;
+    configurable_connector(&s, id).await?;
     let integration = store::activate(
         &s.db,
         id,
@@ -783,7 +825,7 @@ pub(crate) async fn activate(
         s.config.binance_probes_enabled,
     )
     .await?;
-    Ok(integration_response(StatusCode::OK, integration))
+    Ok(integration_response(&s, StatusCode::OK, integration))
 }
 
 #[derive(Deserialize, ToSchema)]
@@ -814,6 +856,7 @@ pub(crate) async fn rollback(
     if version < 1 {
         return Err(ApiError::Invalid);
     }
+    configurable_connector(&s, id).await?;
     let integration = store::rollback(
         &s.db,
         id,
@@ -822,7 +865,7 @@ pub(crate) async fn rollback(
         s.config.binance_probes_enabled,
     )
     .await?;
-    Ok(integration_response(StatusCode::OK, integration))
+    Ok(integration_response(&s, StatusCode::OK, integration))
 }
 
 #[cfg(test)]

@@ -31,6 +31,12 @@
       "seed": "fixed",
       "source": "运行 cargo test --test api --locked --offline postgres_integration_migration_upgrades_existing_schema。隔离 PostgreSQL 由版本化 SQL 和固定的 schema 标识构造。 postgres_outage_and_recovery_same_web_process 在同一隔离库验证断连、通知健康记录缺失和恢复。 升级测试还核对博客表和完整迁移台账。 核对升级后的投递索引迁移、虚拟子账户追加式审计表与宏观候选缓存。macro_evidence_private_config 使用固定合成任务和不存在的密钥路径验证 Web 凭据隔离及报错脱敏。 postgres_openai_usage_migration 使用合成费用、预留和 UTC 日期，核对新旧表、滚动视图和本地命令。"
     },
+    "tests/api/integrations.rs": {
+      "sha256": "6703e7577ef300a61059626839fd6688f15baddddc8a39ae2faa36660129dc46",
+      "generator": "tests/api/postgres.rs",
+      "seed": "fixed",
+      "source": "运行 cargo test --locked --test api integrations::。隔离 PostgreSQL 使用固定的模拟版本、修订、只读检查结果和临时随机标识。测试在本地生成一次性密钥与令牌，回环服务只返回代码构造的 SPY 验证通过和 QQQ 无权限结果。升级场景验证受管机拒绝新写入，保留旧记录的停用与撤销操作。"
+    },
     "tests/api/notifications_worker/silence.rs": {
       "sha256": "b9650929108d2ee06d4db3db15962cbebef9ff699488fc08dccbc8514241fcb5",
       "generator": "tests/api/notifications_worker.rs",

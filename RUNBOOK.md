@@ -277,6 +277,10 @@ W16 依赖 F16 契约。沿用 `FINANCE_BASE_URL`、web 进程及端口，新路
 
 ## 集成配置及凭据
 
+受管生产机进入「接口设置 → 管理生产机 → 连接与凭据」。美股和 ETF 使用 Databento，个股和指数期权使用 ThetaData，指定到期月期货和参考指数使用 IBKR。在「采集与存储」确认产品许可和范围。在「双通道与停单」按 Paper 或 Live 账户进行只读检查，交易开关、计划绑定、风控和实盘本机授权分别核实。
+
+升级后无需另填期权令牌或配置模拟行情抽样。旧 `licensed_options` 和 `ibkr_paper` 仅供查看、停用和撤销旧凭据。清理操作只影响相应的 Web 集成，保留生产机凭据、交易设置和历史审计。下述密文目录与公钥供旧版未受管集成使用。
+
 启用凭据录入时，成对设置 `WEB_CREDENTIAL_DIR` 与 `WEB_CREDENTIAL_RECIPIENT_PUBLIC_KEY_FILE`，然后重启 web。前者是 web 运行身份所有的 0700 持久绝对目录，置于静态资源树之外，使用支持原子重命名和目录同步的本地文件系统。后者是受部署保护的 RSA 公钥 PEM 绝对路径，采用 `BEGIN PUBLIC KEY`，RSA 长度 2048 至 8192 位。公钥由 web 运行身份或 root 所有，组与其他用户不得写入。由获授权的接收方保管私钥，仅将对应公钥交给 web。
 
 未配置密文存储时，有效的 `PUT /api/v1/integrations/{id}/credential` 录入请求返回 503。`DELETE /api/v1/integrations/{id}/credential` 只更新 PostgreSQL 中的吊销状态。管理员鉴权、请求体、`If-Match` 校验及数据库事务均成功时返回 200。
@@ -291,7 +295,7 @@ web 将新凭据封装为 JWE Compact，使用 `RSA-OAEP-256` 和 `A256GCM`。06
 
 | 集成 | 部署侧设置及测试行为 |
 | --- | --- |
-| IBKR paper 和加密源 | 本机 finance 行情所有者通过数字回环 `FINANCE_BASE_URL` 提供只读观察。真实探测和活动配置应用依赖 F10 后续批次。当前锁定版本的探测结果为 `adapter_unavailable`。Binance Spot 和 USDⓈ-M 仅在部署显式设置 `WEB_BINANCE_PROBES_ENABLED=true` 后发请求。IBKR 由 vira 按券商流程完成 paper 登录与 2FA。见[本机行情契约](docs/market-probes.md) |
+| 加密源和未受管环境的 IBKR paper 抽样 | 本机 finance 行情所有者通过数字回环 `FINANCE_BASE_URL` 提供只读观察。真实探测和活动配置应用依赖 F10 后续批次。当前锁定版本的探测结果为 `adapter_unavailable`。Binance Spot 和 USDⓈ-M 仅在部署显式设置 `WEB_BINANCE_PROBES_ENABLED=true` 后发请求。IBKR 由 vira 按券商流程完成 paper 登录与 2FA。见[本机行情契约](docs/market-probes.md) |
 | 策略文件、研究文件 | 由部署预置文件并绑定 finance 工具。策略返回编译计划摘要，研究文件在一次性本机目录预演导入。见[配置及文件格式](docs/local-integration-probes.md) |
 | SMTP | `primary` 读取 notifier 的 `WEB_SMTP_*`，`secondary` 读取 `WEB_SMTP_SECONDARY_*`。首个候选尝试保存并绑定加密配置快照。候选重试沿用原快照，启用和回滚绑定对应版本的快照。普通投递每次领取时选用当前活动快照。候选失败只结算其测试证据。启用前沿用 W3 默认主槽，停用后保留队列 |
 | Google Drive | 默认关闭。配置 web 用户所有、权限 0700 的专用本机临时根后，以 rclone `crypt(local)` 校验合成对象的文件名加密、内容加密、读回及清理。见[本机测试配置](docs/local-integration-probes.md#google-drive-配置占位) |
