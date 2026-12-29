@@ -15,7 +15,7 @@ use tokio::{
 };
 use web::{
     AppState, config::Settings, credentials::CredentialStore, database::Database, finance::Finance,
-    openapi, publish_quality, router_with_market_reconciliation, telemetry,
+    managed_openapi as openapi, publish_quality, router_with_market_reconciliation, telemetry,
 };
 
 type Failure = (&'static str, Option<&'static str>);

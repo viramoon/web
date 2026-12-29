@@ -216,7 +216,7 @@ async fn ready(
 
 #[utoipa::path(get, path="/api/v1/system/status",
     description = "Managed deployments require an administrator. Unmanaged development servers also allow anonymous reads.",
-    security(("adminBearer" = []), ("adminSession" = [])),
+    security((), ("adminBearer" = []), ("adminSession" = [])),
     responses((status=200, body=SystemStatus),(status=401,body=ErrorBody),(status=403,body=ErrorBody)))]
 async fn status(
     State(s): State<AppState>,
@@ -257,7 +257,7 @@ fn backend_snapshot(
 
 #[utoipa::path(get, path = "/api/v1/backtests/sample",
     description = "Managed deployments require an administrator. Unmanaged development servers also allow anonymous reads.",
-    security(("adminBearer" = []), ("adminSession" = [])),
+    security((), ("adminBearer" = []), ("adminSession" = [])),
     responses((status = 200, body = ref("#/components/schemas/BacktestSummary")),
         (status=401,body=ErrorBody),(status=403,body=ErrorBody),
         (status = 404, body = ErrorBody), (status = 502, body = ErrorBody),
@@ -353,6 +353,13 @@ fn is_stream(path: &str) -> bool {
     )
 }
 
+fn public_managed_api(path: &str) -> bool {
+    matches!(
+        path,
+        "/api/v1/me/capabilities" | "/api/v1/admin/session" | blog::POSTS | blog::POST
+    )
+}
+
 async fn check_access(State(s): State<AppState>, req: Request, next: Next) -> Response {
     let path = matched_path(&req).unwrap_or_default();
     let headers = req.headers();
@@ -360,10 +367,7 @@ async fn check_access(State(s): State<AppState>, req: Request, next: Next) -> Re
     // status, HEAD and subscriptions must be checked before their handlers.
     if s.config.ops.managed()
         && req.uri().path().starts_with("/api/")
-        && !matches!(
-            path,
-            "/api/v1/me/capabilities" | "/api/v1/admin/session" | blog::POSTS | blog::POST
-        )
+        && !public_managed_api(path)
         && let Err(denied) = s.write_access.authorize_stream(headers, false)
     {
         return denied.into_response();
@@ -803,6 +807,29 @@ fn with_controls(routes: Router<AppState>, s: AppState) -> Router {
 )]
 pub struct WebApi;
 
+/// Production exports apply the same public API list as the managed router.
+/// Preserve stronger requirements and all public endpoints, including the
+/// optional credentials used to retrieve the current identity.
+pub fn managed_openapi() -> serde_json::Value {
+    let mut spec = openapi();
+    for (path, item) in spec["paths"].as_object_mut().expect("OpenAPI paths") {
+        if !path.starts_with("/api/") || public_managed_api(path) {
+            continue;
+        }
+        if let Some(read) = item.get_mut("get") {
+            let auth = &mut read["security"];
+            if let Some(alternatives) = auth.as_array_mut() {
+                alternatives.retain(|entry| entry.as_object().is_none_or(|map| !map.is_empty()));
+            }
+            if auth.is_null() || auth.as_array().is_some_and(Vec::is_empty) {
+                *auth = serde_json::json!([{"adminBearer": []}, {"adminSession": []}]);
+            }
+        }
+    }
+    spec
+}
+
+/// Base contract for the unmanaged development router.
 pub fn openapi() -> serde_json::Value {
     let mut spec = WebApi::openapi();
     spec.merge(blog::BlogApi::openapi());

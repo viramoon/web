@@ -179,7 +179,11 @@ pub(crate) fn register_openapi(spec: &mut Value, upstream: &Value) {
             .as_array_mut()
             .expect("finance review parameters")
             .retain(|parameter| parameter["name"] != "visibility");
-        operation["security"] = json!([{"adminBearer": []}, {"adminSession": []}]);
+        operation["security"] = if path == BARS {
+            json!([{"adminBearer": []}, {"adminSession": []}])
+        } else {
+            json!([{}, {"adminBearer": []}, {"adminSession": []}])
+        };
         if path != BARS {
             operation["description"] = json!(
                 "Managed deployments require an administrator. On unmanaged development servers anonymous readers can review legacy jobs only."

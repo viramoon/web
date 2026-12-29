@@ -212,7 +212,7 @@ pub(crate) async fn by_key(State(s): State<AppState>, headers: HeaderMap) -> Res
 
 #[utoipa::path(get, path = "/api/v1/backtests/datasets",
     description = "Managed deployments require an administrator. Unmanaged development servers also allow anonymous reads.",
-    security(("adminBearer" = []), ("adminSession" = [])),
+    security((), ("adminBearer" = []), ("adminSession" = [])),
     responses((status=200,body=ref("#/components/schemas/DatasetList")),
     (status=401,body=ErrorBody),(status=403,body=ErrorBody),(status=502,body=ErrorBody),
         (status=503,body=ErrorBody),(status=504,body=ErrorBody)))]
@@ -231,7 +231,7 @@ fn is_legacy(job: &models::Job) -> bool {
 
 #[utoipa::path(get, path = "/api/v1/backtests/{id}", params(("id" = i64, Path)),
     description = "Managed deployments require an administrator. Only unmanaged development servers expose legacy jobs anonymously. StrategyBundle jobs are visible to administrators.",
-    security(("adminBearer" = []), ("adminSession" = [])),
+    security((), ("adminBearer" = []), ("adminSession" = [])),
     responses((status=200,body=ref("#/components/schemas/Job")),
     (status=401,body=ErrorBody),(status=403,body=ErrorBody),(status=404,body=ErrorBody),
     (status=422,body=ErrorBody),(status=502,body=ErrorBody),(status=503,body=ErrorBody),(status=504,body=ErrorBody)))]
@@ -332,7 +332,7 @@ pub(crate) async fn cancel(
 
 #[utoipa::path(get, path = "/api/v1/backtests",
     description = "Managed deployments require an administrator. On unmanaged development servers anonymous readers see only DemoStrategy and SmaCrossover jobs. Administrators can read the full queue. A non-null next_cursor is the last returned job id and indicates another visible job.",
-    security(("adminBearer" = []), ("adminSession" = [])),
+    security((), ("adminBearer" = []), ("adminSession" = [])),
     params(("limit" = Option<u32>, Query, description="1..100, default 20"),
         ("cursor" = Option<i64>, Query, description="Exclusive last id in ascending order"),
         ("include_summary" = Option<bool>, Query, description="Defaults to true. Set false to return null summaries in the list.")),
