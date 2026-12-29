@@ -6,9 +6,13 @@
 
 用管理员身份查询 `GET /api/v1/research/plans`，先按 `plan.canonical` 中的 `schema` 区分 `colab-task.v1` 和历史研究。上游尚未提供 Drive 摘要时，列表可能只含历史记录。页面刷新不会发起任务或改变优先级。SDK 的 `published` 只说明已登记到本地队列。核对 Drive 投递、认领、实际执行地点、结果核验和会话释放时，各自查对应回执。
 
+按 `schema=colab-task.v1`、`state` 和 `study_id` 在服务端筛选，保持条件将 `next_cursor` 传回 `after`。默认每页最多 64 条。课题号和轮次在外层，翻页时保留同课题的其他记录。标题、假设摘要和对象引用不能替代原声明与摘要。
+
 1. 核对 `plan.research_id` 与 `task_id`。任务名不得形似券商账号。同名时用 `manifest_sha256` 区分原始任务。`plan.digest` 只校验本次规范摘要。摘要的 12 个字段仅含版本标记、任务名、原始任务摘要、日期上下界、频率、硬件、到期秒、超时秒、是否允许部分标的、证券与期权数量。脚本、明细、账户、Drive 标识及其他自由文本留在上游。
 2. 按 `progress.synced_at` 的 UTC 秒判断新鲜度。`coverage` 的三个整数依次是云端已读回验证的分区数、实际需要的分区数和排除标的数，以斜杠分隔。例如 `2/5/1` 表示还差三个分区，另有一个标的已排除。刚发现时的 `0/0/0` 不代表可以启动。`READY_FOR_COLAB`、`RUNNING_COLAB`、`COMPLETED` 三种状态必须满足所需分区数大于零且全部已验证，否则网关返回 502。
 3. 核对 `state`、`progress.status` 和 `progress.reason`。本类记录无历史控制动作，修订固定为零。回执存在时 `progress.report` 仅为小写 SHA-256。不要从覆盖计数推导数据有效性、绩效或交易权限。
+
+`progress` 可另带 `frequency`、`start_date`、`end_date`、`instrument_count` 和 `source_coverage`。逐源核对所需 `required`、已验证 `verified`、`state` 和可选原因 `code`。已知来源为 `databento`、`thetadata`、`ibkr_reference`、`drive_macro`。只显示实际返回的来源，旧 IBKR 股票分区不能记为静态参考合约。总覆盖允许包含没有分源标签的旧分区。
 
 | 阶段 | 说明 |
 | --- | --- |
@@ -19,7 +23,7 @@
 | `COMPLETED`、`BLOCKED`、`FAILED`、`CONFLICT`、`CANCELLED` | 核对回执摘要和受限原因代码。冲突按原始任务摘要定位，不重投同名任务 |
 | 未识别的阶段代码 | 只按未知阶段处理，检查上下游版本。网关仅接受大写字母开头、由大写字母和下划线组成且不超过 32 位的代码 |
 
-本仓[契约来源](../openapi/finance.commit)是 [Finance 45b776a0](https://github.com/viramoon/finance/blob/45b776a05f850c0abcea62c21ee3244b9173617a/docs/colab-research.md)。该版有 IBKR、ThetaData 和多来源三种补数标记。采用 [ADR-0298 的 Finance 版本](https://github.com/viramoon/finance/blob/8874ae49488b55cd4a85b77ba4891b8fcd45c24a/docs/adr/ADR-0298-three-source-l1.md)新增 Databento 标记，美股与 ETF 由 Databento 提供，期权由 ThetaData 提供，IBKR 仅承担获准静态参考合约。网关能读该标记，实际供数还要核对总仓锁定版本和生产端授权。不得据此更换或重标旧任务输入。宏观数据由 Google Drive 单独维护。
+[本仓锁定的 Finance 版本](../openapi/finance.commit)支持 [ADR-0298](https://github.com/viramoon/finance/blob/8874ae49488b55cd4a85b77ba4891b8fcd45c24a/docs/adr/ADR-0298-three-source-l1.md) 的三源标记。美股与 ETF 由 Databento 提供，期权由 ThetaData 提供，IBKR 仅承担获准静态参考合约。网关能读该标记，实际供数还要核对总仓锁定版本和生产端授权。不得据此更换或重标旧任务输入。宏观数据由 Google Drive 单独维护。
 
 `GET /api/v1/system/production` 从受限生产快照读取 `research` 服务和可选调度摘要。`GET /api/v1/research/capacity` 从 Finance 读取独立研究快照。主机显示运行时，研究页仍可能没有快照。遇到 `unconfigured` 先核实数据来源，不能断定主机未配置。超过 300 秒的记录只作历史参考。`available_tiers` 表示策略允许申请的档位，实时库存须另行核验。两份快照的观察时刻和每个任务的同步时刻分开核对。
 
@@ -152,6 +156,12 @@ python3 -B tests/api/study_evidence.py --finance "$FINANCE_BIN" --finance-python
 
 ~~~sh
 FINANCE_BIN="$FINANCE_BIN" python3 -B tests/api/watermarks_and_research_v4.py
+~~~
+
+有同提交的干净 Finance 源码和 SDK 测试依赖时，还可用[独立发布器](../tests/api/research_publishers.py)建立八组回环 HTTP 对照。每组独占一个空目录和两个服务进程，逐项比较 Finance 与 Web 的响应。覆盖三源进度、在租分片、4,096 次试验、独立处置、挖掘和组合与训练、截面与相关矩阵、每条序列 1,500 点的评价以及两组各 1,501 天的模拟归因。最后一组仅在临时环境启用账户读取，不启用执行，不连接券商。
+
+~~~sh
+python3 -B tests/api/research_projections.py --finance "$FINANCE_BIN" --repo "$FINANCE_DIR"
 ~~~
 
 Rust 回归通过生成客户端和本机上游桩核对历史回执、精确数值、Drive 同名冲突、阶段和计数。Web 单进程模式配合合成 Finance 状态桩，验证 ThetaData 补数回查、匿名与同源访问、会话过期、撤权和三个写方法均不可达。双进程模式使用[合成历史账本](../tests/api/study_history.py)在全新的私有临时目录预置七种模板和两种首报类别的历史记录，并比对 Web 的只读回查。指定 `--finance-python` 后还会分别计算八项合成模拟，逐项对照 HTTP 回执、CLI 与原报告中的声明、费用、留出统计及代码和分区摘要。撤下阅读副本后验证历史记录仍可查询，确认 Finance CLI 只提供列表查询，拒绝预览、登记和控制。旧版控制记录仅由离线夹具构造。真实计算和独立评价另见 [Finance 复算流程](https://github.com/viramoon/finance/blob/main/docs/study-evidence.md)。本机测试不使用生产凭据、真实行情或云端会话。

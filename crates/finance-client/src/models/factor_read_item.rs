@@ -19,6 +19,13 @@ pub struct FactorReadItem {
     pub details: Box<models::FactorDetails>,
     #[serde(rename = "factor_id")]
     pub factor_id: String,
+    #[serde(
+        rename = "object_ref",
+        default,
+        with = "::serde_with::rust::double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub object_ref: Option<Option<Box<models::ResearchObjectRef>>>,
     #[serde(rename = "selectable_for_backtest")]
     pub selectable_for_backtest: bool,
     #[serde(rename = "state")]
@@ -43,6 +50,7 @@ impl FactorReadItem {
             access: Box::new(access),
             details: Box::new(details),
             factor_id,
+            object_ref: None,
             selectable_for_backtest,
             state,
             tradable,

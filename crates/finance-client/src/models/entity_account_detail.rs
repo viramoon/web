@@ -17,6 +17,18 @@ pub struct EntityAccountDetail {
     pub active_reservations: Vec<models::OpenReservationView>,
     #[serde(rename = "attribution")]
     pub attribution: Box<models::AttributionBreakdownView>,
+    #[serde(
+        rename = "daily_attribution_next_cursor",
+        default,
+        with = "::serde_with::rust::double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub daily_attribution_next_cursor: Option<Option<String>>,
+    #[serde(
+        rename = "daily_attribution_series",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub daily_attribution_series: Option<Vec<models::DailyAttribution>>,
     #[serde(rename = "entity")]
     pub entity: Box<models::EntityAccountView>,
     #[serde(rename = "open_orders")]
@@ -39,6 +51,8 @@ impl EntityAccountDetail {
         EntityAccountDetail {
             active_reservations,
             attribution: Box::new(attribution),
+            daily_attribution_next_cursor: None,
+            daily_attribution_series: None,
             entity: Box::new(entity),
             open_orders,
             recent_fills,

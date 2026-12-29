@@ -13,6 +13,8 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize)]
 pub struct FactorUniverseScreener {
+    #[serde(rename = "histogram_bins", skip_serializing_if = "Option::is_none")]
+    pub histogram_bins: Option<Vec<models::HistogramBin>>,
     #[serde(rename = "id")]
     pub id: String,
     #[serde(rename = "label")]
@@ -35,6 +37,7 @@ impl FactorUniverseScreener {
         rows: Vec<models::FactorInstrumentRankRow>,
     ) -> FactorUniverseScreener {
         FactorUniverseScreener {
+            histogram_bins: None,
             id,
             label,
             rows,

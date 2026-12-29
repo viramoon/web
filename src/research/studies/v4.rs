@@ -1114,6 +1114,10 @@ pub(super) fn valid_summary(
         return false;
     }
     let completed = p.status == "complete";
+    let observed = opt(&p.observed_trials).copied();
+    if (!completed && observed.is_some()) || !super::telemetry::shards(p, r) {
+        return false;
+    }
     let synthetic = r.is_synthetic();
     let permission_ok = p.permission == "unknown"
         || (p.permission == "generated" && synthetic)
@@ -1129,8 +1133,10 @@ pub(super) fn valid_summary(
         if !hash_ok(&p.report)
             || p.reason != "none"
             || !p.pending.is_empty()
-            || p.accepted.len() != r.search_space.trials as usize
-            || p.attempts < r.search_space.trials
+            || observed.is_some_and(|n| !(1..=r.search_space.trials).contains(&n))
+            || p.accepted.len() != observed.unwrap_or(r.search_space.trials) as usize
+            || p.attempts < observed.unwrap_or(r.search_space.trials)
+            || !super::trials::valid(mf, r, &p.accepted, observed.is_some())
             || p.conflicts != 0
             || !valid_matrix_finding(mf, r, expected_digest)
             || if synthetic {

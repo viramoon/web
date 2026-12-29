@@ -355,3 +355,81 @@ async fn minute_bars_need_a_single_ordered_clock_and_exact_boundary() {
         }
     }
 }
+
+#[tokio::test]
+async fn strategy_only_projection_has_its_own_digest_and_never_exposes_nested_benchmarks() {
+    let (app, admin, dir) = enhanced_fixture();
+    let orig = points(4);
+    let mut series = orig.clone();
+    for p in series.as_array_mut().unwrap() {
+        p.as_object_mut().unwrap().remove("benchmark_return");
+    }
+    let detail = json!({"schema":"strategy-curve.v1","study":"s","number":1,
+        "digest":"b".repeat(64),"trial":0,"label":"限制展示","original_points":4,
+        "curve_digest":digest(&orig),"validation_start":series[2]["date"],"curve":series});
+    let uri = format!(
+        "{STUDY_CURVE}?study=s&number=1&digest={}&trial=0",
+        "b".repeat(64)
+    );
+    let mut leaked = detail.clone();
+    leaked["curve"][2]["benchmark_return"] = json!("0.1");
+    let mut unmodified = detail.clone();
+    unmodified["curve_digest"] = json!(digest(&series));
+    for (mut data, tamper, status) in [
+        (detail.clone(), false, 200),
+        (detail, true, 502),
+        (leaked, false, 502),
+        (unmodified, false, 502),
+    ] {
+        data["projection_digest"] = json!(digest(&data));
+        if tamper {
+            data["curve"][1]["drawdown"] = json!("0.02");
+        }
+        fs::write(dir.path().join("curve.json"), data.to_string()).unwrap();
+        let r = send(
+            &app,
+            Request::get(&uri).header(header::AUTHORIZATION, &admin),
+            Body::empty(),
+        )
+        .await;
+        assert_eq!(r.status(), status);
+        assert_no_store(&r);
+        if status == 200 {
+            assert_eq!(response_json(r).await, data)
+        }
+    }
+    let (app, admin, dir) = fixture(None);
+    let base = paged_study();
+    for (mode, status) in [
+        ("masked", 200),
+        ("leak", 502),
+        ("tamper", 502),
+        ("same", 502),
+    ] {
+        let mut page = base.clone();
+        let row = &mut page["studies"][0]["rounds"][0];
+        if mode != "same" {
+            row["digest"] = json!("c".repeat(64));
+        }
+        if mode == "leak" {
+            row["trials"][0]["curve"][2]["benchmark_return"] = json!("0.1");
+            row["trials"][0]["result"]["equity_curve"][2]["benchmark_return"] = json!("0.1");
+        }
+        row["projection_digest"] = json!(digest(row));
+        if mode == "tamper" {
+            row["digest"] = json!("d".repeat(64));
+        }
+        fs::write(dir.path().join("studies.json"), page.to_string()).unwrap();
+        let r = send(
+            &app,
+            Request::get(STUDIES).header(header::AUTHORIZATION, &admin),
+            Body::empty(),
+        )
+        .await;
+        assert_eq!(r.status(), status, "{mode}");
+        assert_no_store(&r);
+        if status == 200 {
+            assert_eq!(response_json(r).await, page)
+        }
+    }
+}

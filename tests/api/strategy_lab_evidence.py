@@ -34,10 +34,18 @@ def read(data):
     return json.loads(data, parse_float=invalid_number, parse_constant=invalid_number)
 
 
-def check(root, finance, launcher):
+def projection(value):
+    shown = {k: v for k, v in value.items() if k != "projection_digest"}
+    assert value["projection_digest"] == sha256(canonical(shown)).hexdigest()
+    assert value["digest"] != value["projection_digest"]
+    assert b"benchmark_return" not in canonical(value)
+
+
+def check(root, finance, launcher, *, derived_only=False):
     lab = root / "lab"
     subprocess.run(
-        [sys.executable, "-B", Path(__file__).resolve().with_name("strategy_lab_history.py"), lab],
+        [sys.executable, "-B", Path(__file__).resolve().with_name("strategy_lab_history.py"), lab]
+        + (["--derived-only"] if derived_only else []),
         env={"PYTHONPATH": os.pathsep.join(str(finance / d) for d in ("python", "tests"))},
         cwd=root, timeout=120, check=True,
     )
@@ -101,6 +109,27 @@ def check(root, finance, launcher):
         assert result == cli("backtest", payload)
         assert len(result["equity_curve"]) == 1500
         assert result["equity_curve"][-1]["total_return"] == result["metrics"]["total_return"]
+        if derived_only:
+            assert b"benchmark_return" not in canonical(result)
+            page, _ = request(LAB + "/studies", holder)
+            assert page == cli("studies", {})
+            study, = page["studies"]
+            item, = study["rounds"]
+            projection(item)
+            trial = item["trials"][0]
+            params = dict(study=study["id"], number=item["number"], digest=item["digest"], trial=0)
+            detail, _ = request(CURVE + "?" + urlencode(params), holder)
+            assert detail == cli("study-curve", params)
+            projection(detail)
+            assert len(detail["curve"]) == 1500
+            assert detail["curve_digest"] == trial["curve_digest"]
+            assert detail["digest"] == item["digest"]
+            by_date = {p["date"]: p for p in detail["curve"]}
+            assert all(by_date[p["date"]] == p for p in trial["curve"])
+            print("PASS derived-only direct and enhanced strategy curves, 1500 points without benchmarks")
+            return
+        assert all("benchmark_return" in point for point in result["equity_curve"])
+        assert result["equity_curve"][0]["benchmark_return"] == "0"
 
         rows = {}
         refs = {}
@@ -170,6 +199,13 @@ def check(root, finance, launcher):
         minute = rows["minute-research"][1]
         assert minute["data"]["validation_start_at"].endswith("Z")
         assert minute["trials"][0]["missing_labels"] > 0
+        # The fixture permits derivation on minute data, but not displaying
+        # the price path. Preserve the review identity, verify the reading
+        # digest separately, and keep the strategy points.
+        projection(minute)
+        assert minute["trials"][0]["curve"]
+        assert "projection_digest" not in dense
+        assert dense["trials"][0]["curve"][0]["benchmark_return"] == "0"
         assert rows["late-observation"][1]["data"]["observations_only"]
         assert rows["late-observation"][1]["trials"] == []
         network = rows["network-explanation"][1]
@@ -184,6 +220,32 @@ def check(root, finance, launcher):
         transfer, = feedback["transfers"]
         assert dense["transfer_requests"] == [transfer["request"]]
         assert transfer["source_coverage"][0]["state"] == "partial"
+        # Revoke the synthetic primary after a successful read in the same session.
+        # The enhanced path must fail, but the immutable archived summary survives.
+        (root / "withdrawn").rename(curve)
+        index = lab / "dev" / "research-dataset-index.v1.json"
+        document = read(index.read_bytes())
+        domain = dense["data"]["domain"]
+        version = dense["data"]["version"]
+        source = document["datasets"][f"dataset_bars:{domain}:{version}"]
+        assert source["license_flags"]["display_allowed"] is True
+        source["license_flags"]["revoked"] = True
+        index.write_bytes(canonical(document))
+        request(path, holder, 422)
+        restricted, _ = request(LAB + "/studies", holder)
+        assert restricted == cli("studies", {}) and restricted["scope"] is None
+        same = next(s for s in restricted["studies"] if s["id"] == "dense-research")
+        assert same["object_ref"] == refs["dense-research"]
+        # Removing benchmarks can shrink two pages to one, changing the
+        # in-page offset. Resolve a round by its durable identity.
+        projected = next(r for r in same["rounds"] if r["number"] == newer["number"])
+        assert projected["digest"] == newer["digest"] and projected["parent"] == dense["digest"]
+        projection(projected)
+        assert len(projected["trials"]) == len(newer["trials"])
+        for before, after in zip(newer["trials"], projected["trials"]):
+            assert before["curve_digest"] == after["curve_digest"]
+            assert after["curve"] == [{k: v for k, v in point.items() if k != "benchmark_return"}
+                                      for point in before["curve"]]
         assert not (lab / "execution.json").exists()
         assert not any(p.is_file() for p in (lab / "isolated").rglob("*"))
     log = (root / "web.log").read_text()
@@ -197,5 +259,7 @@ if __name__ == "__main__":
     parser.add_argument("--finance", type=Path, required=True, help="matching Finance checkout")
     parser.add_argument("--launcher", type=Path, required=True, help="isolated strategy-lab-python")
     options = parser.parse_args()
-    with tempfile.TemporaryDirectory() as directory:
-        check(Path(directory).resolve(), options.finance.resolve(), options.launcher.resolve())
+    for derived_only in (True, False):
+        with tempfile.TemporaryDirectory() as directory:
+            check(Path(directory).resolve(), options.finance.resolve(), options.launcher.resolve(),
+                  derived_only=derived_only)

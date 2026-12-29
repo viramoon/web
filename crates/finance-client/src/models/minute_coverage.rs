@@ -37,6 +37,8 @@ pub struct MinuteCoverage {
         skip_serializing_if = "Option::is_none"
     )]
     pub expiry: Option<Option<String>>,
+    #[serde(rename = "gap_spans", skip_serializing_if = "Option::is_none")]
+    pub gap_spans: Option<Vec<models::GapSpan>>,
     #[serde(
         rename = "right",
         default,
@@ -79,6 +81,7 @@ impl MinuteCoverage {
             days,
             detail: None,
             expiry: None,
+            gap_spans: None,
             right: None,
             strike: None,
             symbol,

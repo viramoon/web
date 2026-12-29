@@ -13,6 +13,22 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ResearchLineageNeighbor {
+    /// Exact fixed-point Decimal string for research IC, returns, turnovers, weights, correlations, and CU budgets.
+    #[serde(
+        rename = "combination_weight",
+        default,
+        with = "::serde_with::rust::double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub combination_weight: Option<Option<String>>,
+    /// Exact fixed-point Decimal string for research IC, returns, turnovers, weights, correlations, and CU budgets.
+    #[serde(
+        rename = "deflated_score",
+        default,
+        with = "::serde_with::rust::double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub deflated_score: Option<Option<String>>,
     #[serde(rename = "distance")]
     pub distance: u32,
     #[serde(
@@ -23,6 +39,13 @@ pub struct ResearchLineageNeighbor {
     )]
     pub envelope: Option<Option<Box<models::ResearchEnvelopeView>>>,
     #[serde(
+        rename = "gap_count",
+        default,
+        with = "::serde_with::rust::double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub gap_count: Option<Option<u64>>,
+    #[serde(
         rename = "metadata",
         default,
         with = "::serde_with::rust::double_option",
@@ -31,10 +54,25 @@ pub struct ResearchLineageNeighbor {
     pub metadata: Option<Option<Box<models::ResearchArtifactMetadata>>>,
     #[serde(rename = "object_ref")]
     pub object_ref: Box<models::ResearchObjectRef>,
+    #[serde(
+        rename = "primary_metric",
+        default,
+        with = "::serde_with::rust::double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub primary_metric: Option<Option<String>>,
     #[serde(rename = "relation")]
     pub relation: String,
     #[serde(rename = "tainted_license")]
     pub tainted_license: bool,
+    /// Exact fixed-point Decimal string for research IC, returns, turnovers, weights, correlations, and CU budgets.
+    #[serde(
+        rename = "validation_score",
+        default,
+        with = "::serde_with::rust::double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub validation_score: Option<Option<String>>,
 }
 
 impl ResearchLineageNeighbor {
@@ -45,12 +83,17 @@ impl ResearchLineageNeighbor {
         tainted_license: bool,
     ) -> ResearchLineageNeighbor {
         ResearchLineageNeighbor {
+            combination_weight: None,
+            deflated_score: None,
             distance,
             envelope: None,
+            gap_count: None,
             metadata: None,
             object_ref: Box::new(object_ref),
+            primary_metric: None,
             relation,
             tainted_license,
+            validation_score: None,
         }
     }
 }

@@ -79,6 +79,15 @@ enum LabVenue {
 #[derive(Serialize, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 struct LabRound {
+    /// When the current licence hides the benchmark, SHA-256 of the
+    /// entire displayed object with original identifiers but without this key.
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[schema(nullable = false)]
+    projection_digest: Option<String>,
     #[serde(
         default,
         deserialize_with = "present",
@@ -524,6 +533,37 @@ impl LabRound {
     }
 
     fn extended_digest_valid(&self) -> bool {
+        if let Some(key) = &self.projection_digest {
+            // The SDK first verifies the complete archived record and keeps
+            // its identity. Check the separate displayed record and ensure a
+            // derived-only grant cannot expose a buy-and-hold price path.
+            let mut shown = serde_json::json!(self);
+            shown
+                .as_object_mut()
+                .expect("round object")
+                .remove("projection_digest");
+            if !sha(key)
+                || key == &self.digest
+                || canonical_sha(shown.clone()) != *key
+                || !self
+                    .trials
+                    .iter()
+                    .any(|t| t.result.validation_start.is_some())
+                || !self.trials.iter().all(|t| {
+                    t.curve
+                        .iter()
+                        .chain(t.result.equity_curve.iter().flatten())
+                        .all(LabPoint::no_benchmark)
+                })
+            {
+                return false;
+            }
+            shown
+                .as_object_mut()
+                .expect("round object")
+                .remove("digest");
+            return canonical_sha(shown) != self.digest;
+        }
         // Old summaries predate the complete evidence shape. For a new
         // cross-reference, check that the digest commits to its target(s).
         if self.plan_digests.is_none()

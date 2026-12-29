@@ -161,6 +161,7 @@ pub(in crate::research) fn valid_report(report: &models::FactorEvaluationItem) -
     let mut peers = HashSet::new();
     detail_key(&report.factor_id, &report.evaluation_id, &report.version)
         && permitted(&report.access)
+        && super::series::report_valid(report)
         && Exact::factor(&report.cost_bps).is_some()
         && report.peer_factors.iter().all(|p| {
             permitted(&p.access)

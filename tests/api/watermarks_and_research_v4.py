@@ -2,6 +2,7 @@
 PIT option overlay, research.v4 plans, factor screener, ObjectRef catalog/lineage,
 lightweight library summary, and read-only compute capacity."""
 
+from datetime import date, timedelta
 import http.server
 import json
 import os
@@ -397,6 +398,28 @@ def run_radar_stub_verification(web_bin):
                 assert code == 200, (code, ov)
                 assert hdrs.get("cache-control") == "no-store"
                 assert ov["activity_summary"]["call_premium"] == "54375.0000"
+                # The surface is independent of the paged option chain. Preserve every point.
+                route = f"{base}/api/v1/market/radar/option-overlay?symbol=TEST&session_date=2025-11-28&minute=575"
+                expiries = [(date(2025, 12, 19) + timedelta(days=i)).isoformat() for i in range(128)]
+                iv = "0.10101010101010101010101010101011"
+                terms = overlay_resp["term_structure"] = [
+                    {"expiry": expiry, "atm_strike": "182.00", "atm_iv": iv} for expiry in expiries
+                ]
+                points = overlay_resp["smile_points"] = [
+                    {"expiry": expiry, "right": side, "strike": str(strike), "iv": iv}
+                    for expiry in expiries for strike in range(170, 202) for side in ("C", "P")
+                ]
+                code, _, full = http_call(route, headers=admin)
+                assert code == 200 and full["term_structure"] == terms and full["smile_points"] == points
+                points[-1]["right"] = "C"
+                assert http_call(route, headers=admin)[0] == 502
+                points[-1]["right"] = "P"
+                terms[0]["atm_iv"] = iv + "9"
+                assert http_call(route, headers=admin)[0] == 502
+                terms[0]["atm_iv"] = iv
+                terms[0]["atm_strike"] = "182.00000000000000000000000000000001"
+                assert http_call(route, headers=admin)[0] == 502
+                del overlay_resp["term_structure"], overlay_resp["smile_points"]
                 cutoff = overlay_resp["bar_close_ns"] - 1
                 overlay_resp["bar_close_ns"] = cutoff
                 partial = f"{base}/api/v1/market/radar/option-overlay?symbol=TEST&session_date=2025-11-28&minute=575&bar_close_ns={cutoff}"

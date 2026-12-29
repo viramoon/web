@@ -29,8 +29,13 @@ pub struct OptionOverlayResponse {
     pub session_date: String,
     #[serde(rename = "skew_summary")]
     pub skew_summary: Box<models::OptionOverlaySkewSummary>,
+    #[serde(rename = "smile_points", skip_serializing_if = "Option::is_none")]
+    pub smile_points: Option<Vec<models::OptionSmilePoint>>,
     #[serde(rename = "symbol")]
     pub symbol: String,
+    /// Nearest positive observed IV per expiry. No interpolation across dates.
+    #[serde(rename = "term_structure", skip_serializing_if = "Option::is_none")]
+    pub term_structure: Option<Vec<models::OptionTermPoint>>,
     #[serde(rename = "underlying_access")]
     pub underlying_access: Box<models::ProductPolicy>,
     #[serde(
@@ -64,7 +69,9 @@ impl OptionOverlayResponse {
             options_access: Box::new(options_access),
             session_date,
             skew_summary: Box::new(skew_summary),
+            smile_points: None,
             symbol,
+            term_structure: None,
             underlying_access: Box::new(underlying_access),
             underlying_bar: None,
         }

@@ -5,7 +5,7 @@ use std::{cmp::Reverse, sync::LazyLock};
 
 type Magnitude<'a> = (usize, &'a str, &'a str);
 
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug, Hash)]
 pub(crate) enum Exact<'a> {
     Negative(Reverse<Magnitude<'a>>),
     NonNegative(Magnitude<'a>),
@@ -103,9 +103,126 @@ pub(crate) fn research_label(value: &str, max_chars: usize) -> bool {
         && display_text(value)
 }
 
+/// Non-overlapping contiguous bins. Only the last bin includes its upper
+/// edge. An older constant distribution can have a single equal-bound bin.
+pub(crate) struct Histogram<'a> {
+    bins: Vec<(Exact<'a>, Exact<'a>, u32)>,
+    pub total: u64,
+}
+
+impl<'a> Histogram<'a> {
+    pub fn new(
+        rows: impl ExactSizeIterator<Item = (&'a str, &'a str, u32)>,
+        parse: impl Fn(&'a str) -> Option<Exact<'a>>,
+    ) -> Option<Self> {
+        let n = rows.len();
+        if !(1..=64).contains(&n) {
+            return None;
+        }
+        let mut bins = Vec::with_capacity(n);
+        let mut total = 0u64;
+        let mut last = None;
+        for (lo, hi, count) in rows {
+            let (lo, hi) = (parse(lo)?, parse(hi)?);
+            if lo > hi || (lo == hi && n > 1) || last.is_some_and(|end| end != lo) {
+                return None;
+            }
+            last = Some(hi);
+            bins.push((lo, hi, count));
+            total += u64::from(count);
+        }
+        (total > 0).then_some(Self { bins, total })
+    }
+
+    /// Ranking slices can omit observations, but cannot add any observation
+    /// beyond the count published for its exact bin.
+    pub fn consume(&mut self, value: Exact<'_>, best: Option<bool>) -> bool {
+        let last = self.bins.len() - 1;
+        let Some(index) =
+            self.bins.iter().enumerate().position(|(i, &(lo, hi, _))| {
+                lo <= value && (value < hi || i == last && value == hi)
+            })
+        else {
+            return false;
+        };
+        if let Some(maximize) = best {
+            let better = if maximize {
+                &self.bins[index + 1..]
+            } else {
+                &self.bins[..index]
+            };
+            if better.iter().any(|(_, _, count)| *count > 0) {
+                return false;
+            }
+        }
+        let count = &mut self.bins[index].2;
+        if *count == 0 {
+            return false;
+        }
+        *count -= 1;
+        true
+    }
+}
+
+/// Half-open, UTC, non-overlapping intervals only. A coverage page further
+/// restricts them to its exact requested session range and observation time.
+pub(crate) fn gaps(
+    spans: Option<&[finance_client::models::GapSpan]>,
+    limit: usize,
+    visible: impl Fn(chrono::DateTime<chrono::Utc>, chrono::DateTime<chrono::Utc>) -> bool,
+) -> bool {
+    let spans = spans.unwrap_or_default();
+    let mut last = None;
+    let stamp = |text: &str| {
+        chrono::DateTime::parse_from_rfc3339(text)
+            .ok()
+            .filter(|t| {
+                t.offset().local_minus_utc() == 0
+                    && t.timestamp() >= 0
+                    && t.timestamp_nanos_opt().is_some()
+            })
+            .map(|t| t.to_utc())
+    };
+    spans.len() <= limit
+        && spans.iter().all(|span| {
+            let Some((start, end)) = stamp(&span.start).zip(stamp(&span.end)) else {
+                return false;
+            };
+            start < end
+                && last.replace(end).is_none_or(|prior| prior <= start)
+                && visible(start, end)
+        })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gaps_are_bounded_half_open_utc_evidence() {
+        use finance_client::models::{GapReason, GapSpan};
+        let span = |start: &str, end: &str| {
+            GapSpan::new(end.into(), GapReason::SettledSparse, start.into())
+        };
+        let a = "2026-01-02T13:00:00Z";
+        let b = "2026-01-02T13:01:00Z";
+        let c = "2026-01-02T13:02:00Z";
+        let visible = |s: chrono::DateTime<chrono::Utc>, e: chrono::DateTime<chrono::Utc>| {
+            s >= a.parse::<chrono::DateTime<chrono::Utc>>().unwrap()
+                && e <= c.parse::<chrono::DateTime<chrono::Utc>>().unwrap()
+        };
+        assert!(gaps(Some(&[span(a, b), span(b, c)]), 2, visible));
+        assert!(!gaps(Some(&[span(a, b), span(b, c)]), 1, visible));
+        for invalid in [
+            span(b, b),
+            span(a, c),
+            span(c, b),
+            span(b, "2026-01-02T13:02:00.000000001Z"),
+            span("2026-01-02T14:01:00+01:00", c),
+        ] {
+            assert!(!gaps(Some(&[span(a, b), invalid]), 2, visible));
+        }
+    }
 
     #[test]
     fn signs_and_distinct_long_values_are_exact() {

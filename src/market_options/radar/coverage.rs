@@ -94,7 +94,23 @@ impl Request {
         let now = DateTime::parse_from_rfc3339(&page.as_of)
             .map_err(|_| invalid())?
             .with_timezone(&New_York);
-        if page.access.source != source
+        let from = if self.asset() == "future" {
+            self.start.pred_opt().unwrap_or(self.start)
+        } else {
+            self.start
+        };
+        if !crate::research::evidence::gaps(
+            page.gap_spans.as_deref(),
+            page.days.len().saturating_mul(1440),
+            |start, end| {
+                start.with_timezone(&New_York).date_naive() >= from
+                    && end <= now
+                    && (end - chrono::Duration::nanoseconds(1))
+                        .with_timezone(&New_York)
+                        .date_naive()
+                        <= self.end
+            },
+        ) || page.access.source != source
             || page.asset != self.asset()
             || page.symbol != self.symbol
             || opt(&page.expiry).cloned() != self.expiry.map(|d| d.to_string())

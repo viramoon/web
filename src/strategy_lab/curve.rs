@@ -56,6 +56,9 @@ pub(super) fn stamp(day: NaiveDate, at: Option<&str>, minute: bool) -> Option<Na
 }
 
 impl LabPoint {
+    pub(super) fn no_benchmark(&self) -> bool {
+        self.benchmark_return.is_none()
+    }
     pub(super) fn time(&self, minute: bool) -> Option<NaiveDateTime> {
         stamp(self.date, self.at.as_deref(), minute)
     }
@@ -172,6 +175,15 @@ pub(super) struct LabStudyCurve {
     label: String,
     original_points: u32,
     curve_digest: String,
+    /// When the current licence hides the benchmark, SHA-256 of the
+    /// entire displayed object with original identifiers but without this key.
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[schema(nullable = false)]
+    projection_digest: Option<String>,
     validation_start: NaiveDate,
     #[serde(
         default,
@@ -204,7 +216,25 @@ impl LabStudyCurve {
             && self.curve.len() == LIMIT.min(self.original_points as usize)
             && boundary.is_some_and(|t| full_window(&self.curve, t, minute).is_some())
             && sha(&self.curve_digest)
-            && canonical_sha(serde_json::json!(self.curve)) == self.curve_digest
+            && self.valid_projection()
+    }
+
+    fn valid_projection(&self) -> bool {
+        let curve_sha = canonical_sha(serde_json::json!(self.curve));
+        let Some(key) = &self.projection_digest else {
+            return curve_sha == self.curve_digest;
+        };
+        let mut shown = serde_json::json!(self);
+        shown
+            .as_object_mut()
+            .expect("curve object")
+            .remove("projection_digest");
+        sha(key)
+            && key != &self.curve_digest
+            && key != &self.digest
+            && curve_sha != self.curve_digest
+            && self.curve.iter().all(LabPoint::no_benchmark)
+            && canonical_sha(shown) == *key
     }
 }
 

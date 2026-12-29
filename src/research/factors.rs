@@ -39,7 +39,8 @@ fn valid_change(change: &models::Transition, state: models::FactorState) -> bool
 }
 
 pub(super) fn valid_factor(item: &models::FactorReadItem) -> bool {
-    if !permitted(&item.access)
+    if !series::factor_reference(item)
+        || !permitted(&item.access)
         || item.tradable
         || item.selectable_for_backtest != (item.state == BacktestSelectable)
     {
@@ -61,6 +62,7 @@ pub(super) fn valid_factor(item: &models::FactorReadItem) -> bool {
 }
 
 mod reports;
+mod series;
 pub(super) use reports::{detail_key, valid_report};
 
 #[derive(serde::Deserialize)]
@@ -228,6 +230,7 @@ impl FactorScreenerQuery {
                                 .is_none_or(|expected| &u.id == expected)
                             && research_label(&u.label, 160)
                             && u.rows.len() <= 512
+                            && series::section(u)
                             && u.rows.iter().all(|row| {
                                 seen_inst.insert(row.instrument.as_str())
                                     && super::lineage::valid_public_instrument(&row.instrument)
@@ -303,7 +306,7 @@ pub(super) async fn screener(
     {
         Ok(p) => p,
         Err(fault) if fault.status == StatusCode::BAD_REQUEST => return invalid_query(),
-        Err(fault) => return fault.into_response(),
+        Err(fault) => return super::factor_failure(fault, false),
     };
     if !q.matches(&page) {
         return crate::finance::Fault::invalid_response().into_response();

@@ -79,3 +79,42 @@ async fn f8_bad_versions_and_invalid_cursors_are_rejected_before_calling_finance
         assert_eq!(err["error"]["code"], "invalid_factor_query");
     }
 }
+
+#[tokio::test]
+async fn displayed_f8_series_are_ordered_per_axis_and_committed_to_the_report() {
+    let mut item = factor_report();
+    let w = &mut item["windows"][0];
+    w["rolling_ic_series"] = json!([
+        {"date":"2026-01-02","horizon":1,"ic":"0.00000000000000000000000000000000001"},
+        {"date":"2026-01-05","horizon":1,"ic":"-1"}
+    ]);
+    w["quantile_equity_series"] = json!([
+        {"date":"2026-01-02","quantile":1,"equity":"1.0000"},
+        {"date":"2026-01-02","quantile":2,"equity":"1.0000"}
+    ]);
+    let mut with_reference = item.clone();
+    with_reference["object_ref"] = json!({"kind":"study_run","id":"synthetic.factor/fit","version":"1.0.0",
+        "digest":format!("sha256:{:x}", Sha256::digest(item.to_string()))});
+    let page = |v: Value| json!({"schema_version":1,"as_of":END,"items":[v],"next_cursor":null});
+    check_reports(page(with_reference.clone()), "", StatusCode::OK).await;
+    with_reference["windows"][0]["rolling_ic_series"][0]["ic"] = json!("0.9");
+    check_reports(page(with_reference), "", StatusCode::BAD_GATEWAY).await;
+    for (field, value) in [
+        ("/window/phase", json!("out_of_sample")),
+        ("/rolling_ic_series/0/horizon", json!(2)),
+        ("/rolling_ic_series/1/date", json!("2026-01-02")),
+        (
+            "/rolling_ic_series/0/ic",
+            json!("1.00000000000000000000000000000000001"),
+        ),
+        ("/quantile_equity_series/1/equity", json!("-0.01")),
+        ("/quantile_equity_series/0/date", json!("2025-12-31")),
+        ("/quantile_equity_series/1/quantile", json!(3)),
+    ] {
+        let mut corrupted = item.clone();
+        *corrupted["windows"][0].pointer_mut(field).unwrap() = value;
+        check_reports(page(corrupted), "", StatusCode::BAD_GATEWAY).await;
+    }
+    item["windows"][0]["series_truncated"] = json!(true);
+    check_reports(page(item), "", StatusCode::BAD_GATEWAY).await;
+}
