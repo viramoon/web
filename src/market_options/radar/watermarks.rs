@@ -6,7 +6,7 @@ use super::{
     invalid, opt, parsed,
 };
 use crate::market_types::valid_gap_symbol;
-use chrono::Duration;
+use chrono::{Datelike, Duration, Timelike, Weekday};
 use finance_client::{
     apis::radar_watermarks_api,
     models::{
@@ -301,12 +301,33 @@ pub(super) fn valid_source_watermark(
     Ok(())
 }
 
+fn last_watermark_day(
+    now: DateTime<Utc>,
+    source: Option<WatermarkSource>,
+    symbol: Option<&str>,
+) -> NaiveDate {
+    let local = now.with_timezone(&New_York);
+    let day = local.date_naive();
+    // An unfiltered page can include both today's stocks and tomorrow's
+    // overnight futures. Validate each returned row against its own source.
+    if matches!(source, None | Some(WatermarkSource::Ib))
+        && symbol.is_none_or(|s| future_expiry(s).is_some())
+        && local.hour() >= 18
+        && !matches!(local.weekday(), Weekday::Fri | Weekday::Sat)
+    {
+        day.succ_opt().unwrap_or(day)
+    } else {
+        day
+    }
+}
+
 impl WatermarksQuery {
     fn target_source(&self) -> Option<WatermarkSource> {
         self.source.map(Into::into)
     }
 
-    fn valid(&self, today: NaiveDate) -> bool {
+    fn valid(&self, now: DateTime<Utc>) -> bool {
+        let today = last_watermark_day(now, self.target_source(), self.symbol.as_deref());
         let first = NaiveDate::from_ymd_opt(2007, 1, 1).unwrap();
         let limit = self.limit.unwrap_or(DEFAULT_DRILLDOWN_LIMIT);
         (1..=MAX_DRILLDOWN_LIMIT).contains(&limit)
@@ -324,14 +345,14 @@ impl WatermarksQuery {
             }
     }
 
-    fn validate_drilldown(&self, p: &PartitionReceiptDrilldown, today: NaiveDate) -> bool {
+    fn validate_drilldown(&self, p: &PartitionReceiptDrilldown, now: DateTime<Utc>) -> bool {
         let first = NaiveDate::from_ymd_opt(2007, 1, 1).unwrap();
         let Some(day) = parse_strict_date(&p.session_date) else {
             return false;
         };
         self.target_source().is_none_or(|src| p.source == src)
             && day >= first
-            && day <= today
+            && day <= last_watermark_day(now, Some(p.source), Some(&p.symbol))
             && self.start.is_none_or(|s| day >= s)
             && self.end.is_none_or(|e| day <= e)
             && valid_gap_symbol(&p.symbol, p.source == WatermarkSource::Ib)
@@ -353,7 +374,6 @@ impl WatermarksQuery {
         &self,
         resp: &RadarWatermarksResponse,
         now: DateTime<Utc>,
-        today: NaiveDate,
     ) -> Result<(), OptionReadError> {
         if !valid_observed_ts(&resp.as_of, now) || resp.sources.len() > 4 {
             return Err(invalid());
@@ -371,7 +391,7 @@ impl WatermarksQuery {
             || !resp
                 .partitions
                 .iter()
-                .all(|p| self.validate_drilldown(p, today))
+                .all(|p| self.validate_drilldown(p, now))
         {
             return Err(invalid());
         }
@@ -385,8 +405,7 @@ pub(crate) async fn read(
 ) -> Result<Json<RadarWatermarksResponse>, OptionReadError> {
     let q = parsed(query)?;
     let now = Utc::now();
-    let today = now.with_timezone(&New_York).date_naive();
-    if !q.valid(today) {
+    if !q.valid(now) {
         return Err(OptionReadError::InvalidQuery);
     }
     let source = q.target_source();
@@ -406,7 +425,7 @@ pub(crate) async fn read(
         })
         .await
         .map_err(map_upstream_fault)?;
-    q.validate(&resp, Utc::now(), today)?;
+    q.validate(&resp, Utc::now())?;
     Ok(Json(resp))
 }
 
@@ -461,6 +480,9 @@ impl OptionOverlayQuery {
         }
 
         if let Some(bar) = opt(&resp.underlying_bar) {
+            if resp.bar_close_ns - resp.bar_open_ns != 60_000_000_000 {
+                return Err(invalid());
+            }
             let [Some(o), Some(h), Some(l), Some(c)] =
                 [&bar.open, &bar.high, &bar.low, &bar.close].map(|s| exact_decimal(s))
             else {
@@ -597,4 +619,49 @@ pub(crate) async fn option_overlay(
         .map_err(map_upstream_fault)?;
     q.validate(&resp)?;
     Ok(Json(resp))
+}
+
+#[test]
+fn ib_partitions_follow_new_york_overnight_sessions() {
+    for (before, open, next) in [
+        ("2026-12-28T22:59:59Z", "2026-12-28T23:00:00Z", "2026-12-29"),
+        ("2026-07-12T21:59:59Z", "2026-07-12T22:00:00Z", "2026-07-13"),
+    ] {
+        let before = before.parse().unwrap();
+        let open = open.parse().unwrap();
+        let mut query = WatermarksQuery {
+            source: Some(QueryWatermarkSource::Ib),
+            symbol: Some("ES-20270319".into()),
+            start: None,
+            end: Some(next.parse().unwrap()),
+            limit: None,
+        };
+        let mut row = PartitionReceiptDrilldown::new(
+            false,
+            0,
+            "waiting".into(),
+            false,
+            next.into(),
+            false,
+            WatermarkSource::Ib,
+            "waiting".into(),
+            "ES-20270319".into(),
+        );
+        assert!(!query.valid(before));
+        assert!(query.valid(open));
+        assert!(!query.validate_drilldown(&row, before));
+        assert!(query.validate_drilldown(&row, open));
+        query.symbol = None;
+        query.end = None;
+        assert!(query.validate_drilldown(&row, open));
+        row.symbol = "ALPHA".into();
+        assert!(!query.validate_drilldown(&row, open));
+        query.source = None;
+        row.source = WatermarkSource::Options;
+        assert!(!query.validate_drilldown(&row, open));
+        row.session_date = open.with_timezone(&New_York).date_naive().to_string();
+        assert!(query.validate_drilldown(&row, open));
+        query.end = next.parse::<NaiveDate>().unwrap().succ_opt();
+        assert!(!query.valid(open));
+    }
 }

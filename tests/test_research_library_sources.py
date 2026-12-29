@@ -150,6 +150,12 @@ class SourcesTest(unittest.TestCase):
         data["cards"][0]["version"] = 2
         data["sources"][0]["views"][0]["title"] = "new title"
         save(self.manifest, data)
+        with self.assertRaises(lib.BatchConflict):
+            self.issue("--dry-run")
+        doc = self.manifest.parent / data["sources"][0]["input"]
+        updated = {**load(doc), "observed_revision": "r2"}
+        data["sources"][0].update(revision="r2", sha256=save(doc, updated))
+        save(self.manifest, data)
         with patch.object(lib, "source_items", wraps=lib.source_items) as imported:
             self.assertEqual(self.issue()["state"], "published")
             self.assertEqual(imported.call_count, 1)

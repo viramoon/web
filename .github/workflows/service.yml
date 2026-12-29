@@ -170,6 +170,7 @@ jobs:
           sh scripts/ci-check.sh finance-resilience python3 -B tests/api/finance_resilience.py
           sh scripts/ci-check.sh finance-writes python3 -B tests/api/finance_writes.py
           sh scripts/ci-check.sh subaccounts python3 -B tests/api/subaccounts_and_fence.py
+          sh scripts/ci-check.sh subaccount-recovery python3 -B tests/api/subaccounts_recovery.py
           sh scripts/ci-check.sh study-evidence python3 -B tests/api/study_evidence.py
       - name: Export and compare OpenAPI
         run: |

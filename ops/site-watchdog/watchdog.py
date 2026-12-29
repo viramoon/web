@@ -227,11 +227,13 @@ class State:
         return sorted(eligible, key=lambda name: seen.get(name, 0))
 
 
-def tick(config, state, host, now):
+def tick(config, state, host, now, *, clock=None):
+    if clock is None:
+        clock = lambda: now
     processes = host.processes(config.processes)
     http = {name: host.http(url, config.http_timeout_seconds) for name, url in config.checks.items()}
     eligible = [
-        name for name in state.restart_candidates(now, config)
+        name for name in state.restart_candidates(clock(), config)
         if processes[name] == "dead" and http[LOCAL_CHECKS[name]].connected is False
     ]
     attempted = None
@@ -242,11 +244,15 @@ def tick(config, state, host, now):
         # Recheck after the HTTP probe so a service that appeared meanwhile is left alone.
         if host.processes(config.processes)[name] != "dead":
             continue
+        # Slow probes do not consume any of the future stagger/window.
         with state.connection:
-            state.event(now, name, "restart_attempt", "reserved")
+            reserved_at = clock()
+            if name not in state.restart_candidates(reserved_at, config):
+                continue
+            state.event(reserved_at, name, "restart_attempt", "reserved")
         result = host.start(config.processes[name], config.startup_timeout_seconds)
         with state.connection:
-            state.event(now, name, "restart_result", result)
+            state.event(clock(), name, "restart_result", result)
         attempted = name
         break
     with state.connection:
@@ -274,7 +280,7 @@ def run(config, directory, once):
             host = Host()
             notifier = Notifier(connection, config.notifications) if config.notifications else None
             while True:
-                tick(config, state, host, int(time.time()))
+                tick(config, state, host, int(time.time()), clock=time.time)
                 if notifier is not None:
                     notifier.send_due(int(time.time()))
                 if once:

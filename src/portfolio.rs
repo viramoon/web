@@ -17,7 +17,7 @@ pub(crate) const PATH: &str = "/api/v1/portfolio";
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, ToSchema)]
 #[serde(transparent)]
-#[schema(value_type = String, pattern = r"^-?[0-9]+(\.[0-9]+)?$")]
+#[schema(value_type = String, pattern = r"^-?(0|[1-9][0-9]{0,47})(\.[0-9]{1,32})?$")]
 pub(crate) struct PortfolioDecimal<T: std::fmt::Display = String>(
     #[serde(serialize_with = "decimal_text")] pub(crate) T,
 );

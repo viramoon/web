@@ -196,6 +196,36 @@ class WatchdogTests(unittest.TestCase):
         self.sample([600])
         self.assertEqual(self.events("restart_attempt")[-1][:2], (600, "node"))
 
+    def test_slow_probes_reserve_at_launch_and_stagger_after_reopen(self):
+        self.config = replace(self.config, interval_seconds=5)
+        self.missing("node", "local_health")
+        self.missing("quic", "quic_ready")
+        now = 0
+        starts = []
+
+        def slow(_name):
+            nonlocal now
+            now += 2
+
+        def sample():
+            tick(self.config, self.state, self.host, int(now), clock=lambda: now)
+
+        self.host.on_probe = slow
+        with patch.object(self.host, "start", side_effect=lambda *_: starts.append(now) or "launch_failed"):
+            sample()
+            self.assertEqual(starts, [12])
+            self.reopen()
+            self.host.on_probe = None
+            for now in range(17, 640, 5):
+                sample()
+        attempts = self.events("restart_attempt")
+        self.assertEqual([r[0] for r in attempts], starts)
+        self.assertNotEqual(attempts[0][1], attempts[1][1])
+        self.assertTrue(all(b - a >= 15 for a, b in zip(starts, starts[1:])))
+        for start, name, *_ in attempts:
+            count = sum(start <= t < start + 600 and n == name for t, n, *_ in attempts)
+            self.assertLessEqual(count, 3)
+
     def test_escalation_waits_for_the_post_restart_sample(self):
         self.config = replace(self.config, failure_seconds=30)
         self.host.responses.update(public_apex=HttpSample("failed", False), public_www=HttpSample("failed", False))

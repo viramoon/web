@@ -92,7 +92,7 @@
       "source": "运行 cargo test --locked --lib notifications::business。测试运行时通过固定字面量构造 WAL 收盘柱和作业状态，从随机回环端口读取并写入隔离 PostgreSQL。 分钟柱交易所时刻、可用时刻及接收时刻按合成开盘时间加 60 秒生成。"
     },
     "ops/site-watchdog/README.md": {
-      "sha256": "d1232497d1e3fe7d0034247d6dd74ce8e3c2a75d4f203ab3c93ae88894c7d403",
+      "sha256": "fc5e35a01355bfa0509fedf614c19907eac657d67203590cb7c43509f2108a63",
       "generator": "tests/test_site_watchdog.py",
       "seed": "fixed",
       "source": "手写的候选交接说明。运行 python3 -B -m unittest discover -s tests -p 'test_site_watchdog*.py'，以临时文件和替身验证恢复、锁、事件和投递。"
@@ -104,7 +104,7 @@
       "source": "手写 JSON 配置模板。命令和配置文件路径是占位值。配置测试只解析模板，运行时测试以替身接收其中的固定探测目标。"
     },
     "ops/site-watchdog/watchdog.py": {
-      "sha256": "bb0577424a51b00422d0edc29bf4a1cedbb73b28cb3e6c20c1688721f1475bb8",
+      "sha256": "8012415d235cda04817ccd67c92ef98eafc11009592fb892ee12fdb028777819",
       "generator": "tests/test_site_watchdog.py",
       "seed": "fixed",
       "source": "手写的独立守护源码。tests/test_site_watchdog.py 用固定时钟与临时 SQLite 生成状态、预算及故障与恢复记录。"
@@ -158,7 +158,7 @@
       "source": "运行 cargo test --locked --offline market_reads::tests::minute_coverage。进程内合成美股半日市、期权分时状态与精确十进制柱，核验时间、身份和权限。固定纽约时钟、合成隔夜分钟串和指数柱也覆盖提前收市、TICK 正负值及闭合边界。"
     },
     "scripts/research_library.py": {
-      "sha256": "da5a7833f2e0638ee42d7a5ec0095183c4958f283724a91c336215bf16609f37",
+      "sha256": "5fc777acf9c47dfba8bc20600c7a45077c11dd125656dec2eede740233009694",
       "generator": "tests/test_research_library_studies.py",
       "seed": "fixed",
       "source": "手写的单文件研究资料发布器，包含模板、多批次合并校验和时点边界常量。运行 python3 -B -m unittest discover -s tests -p 'test_research_library*.py'，以临时合成导出验证七类模板、来源、映射、多批次合并冲突关闭、study_scope 就绪诊断、回滚和撤权，不含实际资料。"
@@ -182,13 +182,13 @@
       "source": "用 mapped_example 构造合成研究卡，并在 drive_status 中按固定时刻、任务名、摘要和虚构分区计数构造 ThetaData 补数状态。设置 WEB_BIN 后运行 python3 -B tests/api/study_evidence.py，核对管理员只读回查、会话到期、撤权和写方法不可达。仅使用临时目录与回环测试服务。 双进程模式由 tests/api/study_history.py 在全新的私有临时目录构造旧版合成账本，检查 Finance CLI 拒绝写入，逐条比对只读列表。"
     },
     "src/w1_http_tests.rs": {
-      "sha256": "646457ab1defec43d47590e0b607ac4705572de85468f74b3aadbc78e1a9d22c",
+      "sha256": "4d1ab05fab5fc216d8b3ece9e86ab50e07eec4aa18c665c15d2db9f7ad673b24",
       "generator": "src/lib.rs",
       "seed": "fixed",
       "source": "运行 cargo test --lib --locked w1_http_tests。用固定的合成 OHLC 探针检查脱敏，临时文件、隔离套接字与内存路由验证管理员会话、游客和主机配置。策略实验室子模块用隔离的合成进程验证信号与执行回执。"
     },
     "src/market_options/radar/coverage.rs": {
-      "sha256": "bb40c6d72a6aa296aef60f0b7c5d563ffe2079be057abe2bd3e326edd44fb415",
+      "sha256": "ad5b8bf850a785358beddf463792a1dca883dc46c72f1b75c165bf068d08e02e",
       "generator": "src/market_reads/tests/minute_coverage.rs",
       "seed": "fixed",
       "source": "运行 cargo test --locked --offline market_options::radar::coverage 与 market_reads::tests::minute_coverage。通过回环替身构建固定日期和精确 OHLC，另在查询层核对纽约开盘前后的日期上限。"

@@ -62,7 +62,7 @@ fn valid_semver(s: &str) -> bool {
         .split_once('-')
         .map_or((s, None), |(left, right)| (left, Some(right)));
     let parts: Vec<&str> = core.split('.').collect();
-    if parts.len() != 3 || core == "0.0.0" {
+    if parts.len() != 3 || s == "0.0.0" {
         return false;
     }
     let part_ok = parts.iter().all(|p| {
@@ -104,12 +104,11 @@ fn valid_revision_tag(s: &str) -> bool {
     }
     parts[1..]
         .iter()
-        .all(|p| !p.is_empty() && p.len() <= 9 && p.bytes().all(|b| b.is_ascii_digit()))
+        .all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
 }
 
 pub(super) fn valid_pinned_version(version: &str) -> bool {
     !version.is_empty()
-        && version.len() <= 64
         && !is_mutable_version_alias(version)
         && (is_pos_int_digits(version) || valid_semver(version) || valid_revision_tag(version))
 }
@@ -167,13 +166,13 @@ fn valid_release_id(rel_id: &str) -> bool {
 
 pub(super) fn valid_public_instrument(symbol: &str) -> bool {
     let bytes = symbol.as_bytes();
-    (1..=24).contains(&bytes.len())
+    (1..=32).contains(&bytes.len())
         && bytes[0].is_ascii_uppercase()
         && !symbol.ends_with(['.', '-'])
         && !symbol.contains("..")
-        && bytes
-            .iter()
-            .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || matches!(*c, b'.' | b'-'))
+        && bytes.iter().all(|c| {
+            c.is_ascii_uppercase() || c.is_ascii_digit() || matches!(*c, b'.' | b'-' | b'_')
+        })
         && !symbol
             .strip_prefix("DU")
             .or_else(|| symbol.strip_prefix('U'))

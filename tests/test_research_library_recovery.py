@@ -266,6 +266,14 @@ class HistoryTests(unittest.TestCase):
                 sha = edit(sheet, lambda table: table.update(file_id="other"))
                 edit(m, lambda data: data["sources"][1].update(file_id="other", sha256=sha))
                 edit(p, lambda grant: grant["sources"].append({**grant["sources"][1], "file_id": "other"}))
+                # A new scope may not take over the old table entry IDs.
+                with self.assertRaises(lib.BatchConflict):
+                    run("dry_run")
+                data = load(m)
+                for view in data["sources"][1]["views"]:
+                    view["id"] = "new-" + view["id"]
+                data["cards"][0]["tables"] = [view["id"] for view in data["sources"][1]["views"]]
+                save(m, data)
                 move = lib.os.replace
 
                 def interrupt(tmp, path):

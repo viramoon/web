@@ -15,7 +15,7 @@ use tokio::{
 };
 use web::{
     AppState, config::Settings, credentials::CredentialStore, database::Database, finance::Finance,
-    openapi, publish_quality, router_with_market_reconciliation, telemetry,
+    managed_openapi as openapi, publish_quality, router_with_market_reconciliation, telemetry,
 };
 
 type Failure = (&'static str, Option<&'static str>);
@@ -947,6 +947,44 @@ mod tests {
         assert!(
             bytes <= max_contract_bytes,
             "browser contract occupies {bytes} bytes"
+        );
+    }
+
+    #[test]
+    fn managed_read_contract_distinguishes_admin_data_from_the_public_blog() {
+        let spec = browser_contract();
+        for route in [
+            "/api/v1/system/status",
+            "/api/v1/market/status",
+            "/api/v1/backtests",
+            "/api/v1/backtests/{id}",
+            "/api/v1/backtests/datasets",
+            "/api/v1/backtests/sample",
+            "/api/v1/backtests/{id}/review",
+            "/api/v1/backtests/{id}/review/blocked",
+            "/api/v1/backtests/{id}/review/fills",
+            "/api/v1/backtests/{id}/review/bars",
+        ] {
+            let op = &spec["paths"][route]["get"];
+            assert_eq!(
+                op.get("security").unwrap_or(&spec["security"]),
+                &json!([{"adminBearer":[]},{"adminSession":[]}]),
+                "{route}"
+            );
+            for status in ["401", "403"] {
+                assert!(op["responses"].get(status).is_some(), "{route} {status}");
+            }
+        }
+        for route in ["/api/v1/blog/posts", "/api/v1/blog/posts/{slug}"] {
+            assert_eq!(
+                spec["paths"][route]["get"]["security"],
+                json!([]),
+                "{route}"
+            );
+        }
+        assert_eq!(
+            spec["paths"]["/api/v1/me/capabilities"]["get"]["security"],
+            json!([{}, {"adminBearer":[]}, {"adminSession":[]}])
         );
     }
 

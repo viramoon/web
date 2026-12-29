@@ -11,7 +11,7 @@ use axum::{
 use chrono::{DateTime, Days, NaiveDate, Utc};
 use finance_client::{
     apis::accounts_api,
-    models::{AccountEvent, AccountSummary},
+    models::{AccountActivityPage, AccountEvent, AccountSummary},
 };
 
 use serde::{Deserialize, Serialize};
@@ -348,7 +348,21 @@ async fn completed(
     else {
         return vec![];
     };
-    if page.account != a.id || page.state != "ready" || page.items.len() > 100 {
+    completed_page(a, selected, page)
+}
+
+fn completed_page(
+    a: &AccountSummary,
+    selected: &BTreeSet<String>,
+    page: AccountActivityPage,
+) -> Vec<Vec<Closed>> {
+    // Aliases survive a ledger swap. Only join events from the overview's view.
+    if page.account != a.id
+        || page.view_id != a.view_id
+        || a.view_id.is_empty()
+        || page.state != "ready"
+        || page.items.len() > 100
+    {
         return vec![];
     }
     let mut results = BTreeMap::<String, Vec<Closed>>::new();
@@ -514,6 +528,33 @@ mod tests {
             serde_json::to_value(closed(&g, 172800000, "USD")).unwrap(),
             json!({"opened":"1970-01-02","closed":"1970-01-03","percent":"1.25"})
         );
+        g.strategy = Some(Some("baseline".into()));
+        let selected = BTreeSet::from(["baseline".to_string()]);
+        let mut account = AccountSummary {
+            id: "paper_main".into(),
+            view_id: "a".repeat(32),
+            currency: "USD".into(),
+            as_of_ms: Some(Some(172800000)),
+            ..Default::default()
+        };
+        let mut page = AccountActivityPage::new(
+            account.id.clone(),
+            172800000,
+            vec![g.clone()],
+            "ready".into(),
+            account.view_id.clone(),
+        );
+        assert_eq!(completed_page(&account, &selected, page.clone()).len(), 1);
+        page.view_id = "b".repeat(32);
+        let stale = completed_page(&account, &selected, page.clone());
+        assert!(stale.is_empty());
+        account.id = "paper_other".into();
+        page.account = account.id.clone();
+        account.view_id = page.view_id.clone();
+        let valid = completed_page(&account, &selected, page);
+        assert_eq!(valid.len(), 1);
+        assert_eq!(valid[0][0].percent, "1.25");
+
         let exact = "0.12345678901234567890123456789012";
         g.return_pct = Some(Some(exact.into()));
         assert_eq!(closed(&g, 172800000, "USD").unwrap().percent, exact);

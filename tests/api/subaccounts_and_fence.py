@@ -12,6 +12,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
+import re
 import secrets
 import shutil
 import subprocess
@@ -152,8 +153,10 @@ class SubaccountFinanceStub(BaseHTTPRequestHandler):
                     entities = [e for e in entities if e["account_id"] == query["account"][0]]
                 if "environment" in query:
                     entities = [e for e in entities if e["environment"] == query["environment"][0]]
+                if self.server.overview_override is not None:
+                    entities = self.server.overview_override
                 return self.respond(200, {
-                    "state": "available",
+                    "state": "available" if entities else "unconfigured",
                     "generated_ms": 1766700000000,
                     "global_fence": self.server.global_fence,
                     "entities": entities,
@@ -203,6 +206,7 @@ class StatefulSubaccountEngine(ThreadingHTTPServer):
         self.post_calls = []
         self.leaked_headers = []
         self.corrupt_hypothetical_pnl = False
+        self.overview_override = None
         self.sync_reads = None
         self.next_post_timeout_mode = None
         self.global_fence = None
@@ -420,11 +424,10 @@ class StatefulSubaccountEngine(ThreadingHTTPServer):
             "attribution": {
                 "signal_hypothetical": make_bucket(
                     "signal_hypothetical",
-                    "hypothetical",
+                    "hypothetical_unfilled",
                     False,
                     fees=None,
                     pnl=None,
-                    reasons=["unfilled_signal_never_realized"],
                     events=5,
                     filled=0,
                     shares=0,
@@ -684,7 +687,7 @@ def query_pg(socket_dir, sql):
 
 
 @contextmanager
-def booted_web(root, mock, socket_dir):
+def booted_web(root, mock, socket_dir, *, enabled=True, profile=None):
     static = root / "dist"
     static.mkdir(exist_ok=True)
     (static / "index.html").write_text("<!doctype html>")
@@ -703,9 +706,10 @@ def booted_web(root, mock, socket_dir):
         profile={
             "security": {"max_requests": 200, "window_ms": 60000},
             "finance": {"request_timeout_ms": 300, "max_retries": 0, "backoff_ms": 10},
+            **(profile or {}),
         },
     )
-    env["FERTILE_ENABLE_ACCOUNTS"] = "1"
+    env["FERTILE_ENABLE_ACCOUNTS"] = "1" if enabled else "0"
     binary = os.environ["WEB_BIN"]
     subprocess.run([binary, "migrate"], env=env, check=True)
     with (root / "web.out").open("ab") as log:
@@ -728,6 +732,27 @@ def run_suite(root, mock, socket_dir):
     with booted_web(root, mock, socket_dir) as (port, token):
         bearer = {"Authorization": "Bearer " + token}
         host_origin = f"http://127.0.0.1:{port}"
+
+        # The exported contract and the actual request parser agree, including
+        # values that parse successfully but exceed available synthetic funds.
+        spec = json.loads(subprocess.check_output([os.environ["WEB_BIN"], "export-openapi"]))
+        schemas = spec["components"]["schemas"]
+        pattern = schemas["PortfolioDecimal"]["pattern"]
+        assert pattern == schemas["MoneyText"]["pattern"]
+        for idx, (amount, valid) in enumerate([
+            ("0", True), ("0.00", True), ("01.0", False),
+            ("9" * 48, True), ("9" * 49, False),
+            ("1." + "2" * 32, True), ("1." + "2" * 33, False),
+        ]):
+            assert bool(re.fullmatch(pattern, amount)) == valid
+            before = len(mock.post_calls)
+            status, _, _ = call_http(
+                port, "/api/v1/accounts/subaccounts/paper_main/allocations", method="POST",
+                headers={**bearer, "Idempotency-Key": f"decimal-{idx}"},
+                payload={"mode": "fixed", "merge": True, "allocations": {"boundary": amount}},
+            )
+            assert status in ((200, 409) if valid else (400,)), (status, amount)
+            assert len(mock.post_calls) == before + int(valid)
 
         # 1. Existing routes & readiness remain 100% intact
         code, hdrs, body = call_http(port, "/api/v1/accounts", headers=bearer)
@@ -787,10 +812,24 @@ def run_suite(root, mock, socket_dir):
         assert overview["entities"][0]["verified_capital"] == "100000.000000000001"
         assert overview["entities"][0]["reconciliation"]["external_quarantined"] is True
         assert overview["entities"][0]["reconciliation"]["external_unassigned_positions"] == {"TSLA": "5"}
+        for query in ("account=paper_other", "environment=simulate"):
+            st, _, empty = call_http(port, "/api/v1/accounts/subaccounts?" + query, headers=bearer)
+            assert st == 200 and empty["state"] == "unconfigured" and empty["entities"] == []
+        for query, count in (("account=paper_other", 1), ("environment=simulate", 1), ("", 2)):
+            mock.overview_override = [mock.entities["paper_main"]] * count
+            st, _, err = call_http(port, "/api/v1/accounts/subaccounts?" + query, headers=bearer)
+            assert st == 502 and err["error"]["code"] == "finance_invalid_response"
+        mock.overview_override = [
+            {**mock.entities["paper_main"], "account_id": f"paper_{i}"} for i in range(33)
+        ]
+        st, _, all_entities = call_http(port, "/api/v1/accounts/subaccounts", headers=bearer)
+        assert st == 200 and len(all_entities["entities"]) == 33, st
+        mock.overview_override = None
 
         st, h, detail = call_http(port, "/api/v1/accounts/subaccounts/paper_main", headers=sess_read_headers)
         assert st == 200 and h["Cache-Control"] == "no-store"
         attr = detail["attribution"]
+        assert attr["signal_hypothetical"]["completeness_status"] == "hypothetical_unfilled"
         assert attr["signal_hypothetical"]["counts_toward_realized_pnl"] is False
         assert attr["signal_hypothetical"]["net_realized_pnl"] is None
         assert attr["live"]["completeness_status"] == "unknown"

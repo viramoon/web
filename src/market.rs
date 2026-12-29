@@ -48,7 +48,11 @@ pub async fn read(finance: &Finance) -> Result<MarketStatus, Fault> {
         .await
 }
 
-#[utoipa::path(get, path="/api/v1/market/status", operation_id="marketStatus", responses((status=200,body=ref("#/components/schemas/MarketStatus")),
+#[utoipa::path(get, path="/api/v1/market/status", operation_id="marketStatus",
+    description = "Managed deployments require an administrator. Unmanaged development servers also allow anonymous reads.",
+    security((), ("adminBearer" = []), ("adminSession" = [])),
+    responses((status=200,body=ref("#/components/schemas/MarketStatus")),
+    (status=401,body=ErrorBody),(status=403,body=ErrorBody),
     (status=502,body=ErrorBody),(status=503,body=ErrorBody),(status=504,body=ErrorBody)))]
 pub(crate) async fn status(State(s): State<AppState>) -> Result<Json<MarketStatus>, Fault> {
     read(&s.finance).await.map(Json)

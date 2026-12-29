@@ -184,21 +184,24 @@ pub(crate) fn register_openapi(spec: &mut Value, upstream: &Value) {
         } else {
             json!([{}, {"adminBearer": []}, {"adminSession": []}])
         };
+        if path != BARS {
+            operation["description"] = json!(
+                "Managed deployments require an administrator. On unmanaged development servers anonymous readers can review legacy jobs only."
+            );
+        }
         let responses = operation["responses"]
             .as_object_mut()
             .expect("finance review responses");
         responses.remove("500");
         let mut errors = vec![
+            ("401", "Authentication required"),
+            ("403", "Access denied"),
             ("502", "Finance response error"),
             ("503", "Finance unavailable"),
             ("504", "Finance request timed out"),
         ];
         if path == BARS {
-            errors.extend([
-                ("401", "Authentication required"),
-                ("403", "Access denied"),
-                ("429", "Market read rate limit exceeded"),
-            ]);
+            errors.push(("429", "Market read rate limit exceeded"));
         }
         for (status, description) in errors {
             responses.insert(status.into(), json!({

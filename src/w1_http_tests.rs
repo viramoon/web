@@ -203,6 +203,12 @@ async fn guest_board_is_the_only_anonymous_production_data_besides_public_blog()
     for path in [
         "/api/v1/system/status",
         "/api/v1/backtests",
+        "/api/v1/backtests/datasets",
+        "/api/v1/backtests/sample",
+        "/api/v1/backtests/1/review",
+        "/api/v1/backtests/1/review/blocked",
+        "/api/v1/backtests/1/review/fills",
+        "/api/v1/backtests/1/review/bars",
         "/api/v1/backtests/1",
         "/api/v1/market/status",
         "/api/v1/accounts",
