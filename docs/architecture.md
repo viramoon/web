@@ -10,7 +10,7 @@ web 是 fertile 的后端网关，负责网络入口、frontend 静态托管、�
                                 └─ 通知 outbox → web-notifier → SMTP
 ```
 
-main.rs 组装进程，lib.rs 管理路由、请求边界与健康检查。backtests.rs 转发回测请求，market.rs 转发行情并汇总新鲜度。认证层从本地 0600 文件载入管理员 Bearer，可建立短期同源会话。管理写请求先鉴权并应用共享滑动窗口限额，再读请求体。回测提交检查 Idempotency-Key，并向 finance 发送一次，由 finance 保存幂等结果。系统状态、原有回测作业和行情状态允许公开读取。StrategyBundle 作业、按键查询和集成配置限管理员读取。生成的 finance-client crate 独立于手写适配层，金融数值按契约保留精度。目录入口见 [src](../src/README.md)。
+main.rs 组装进程，lib.rs 管理路由、请求边界与健康检查。backtests.rs 转发回测请求，market.rs 转发行情并汇总新鲜度。认证层从本地 0600 文件载入管理员 Bearer，可建立短期同源会话。管理写请求先鉴权并应用共享滑动窗口限额，再读请求体。回测提交检查 Idempotency-Key，并向 finance 发送一次，由 finance 保存幂等结果。受管模式要求管理员身份才能读取系统状态、回测作业及行情状态。仅非受管开发模式允许匿名查看这两项状态及旧版作业。StrategyBundle 作业、按键查询和集成配置限管理员读取。生成的 finance-client crate 独立于手写适配层，金融数值按契约保留精度。目录入口见 [src](../src/README.md)。
 
 会话鉴权优先采用配置的规范 HTTPS Origin。未配置时，REST、SSE 和 WebSocket 共用回环同源策略，校验唯一的请求 `Host`、明确的端口及 `Origin`。省略 `Origin` 的 REST 与 SSE 读取要求 `Sec-Fetch-Site: same-origin`。登录、WebSocket 握手和 Cookie 写入要求明确的 `Origin`，Cookie 写入还校验会话 CSRF token。流内复验沿用握手请求头。
 

@@ -951,6 +951,44 @@ mod tests {
     }
 
     #[test]
+    fn managed_read_contract_distinguishes_admin_data_from_the_public_blog() {
+        let spec = browser_contract();
+        for route in [
+            "/api/v1/system/status",
+            "/api/v1/market/status",
+            "/api/v1/backtests",
+            "/api/v1/backtests/{id}",
+            "/api/v1/backtests/datasets",
+            "/api/v1/backtests/sample",
+            "/api/v1/backtests/{id}/review",
+            "/api/v1/backtests/{id}/review/blocked",
+            "/api/v1/backtests/{id}/review/fills",
+            "/api/v1/backtests/{id}/review/bars",
+        ] {
+            let op = &spec["paths"][route]["get"];
+            assert_eq!(
+                op.get("security").unwrap_or(&spec["security"]),
+                &json!([{"adminBearer":[]},{"adminSession":[]}]),
+                "{route}"
+            );
+            for status in ["401", "403"] {
+                assert!(op["responses"].get(status).is_some(), "{route} {status}");
+            }
+        }
+        for route in ["/api/v1/blog/posts", "/api/v1/blog/posts/{slug}"] {
+            assert_eq!(
+                spec["paths"][route]["get"]["security"],
+                json!([]),
+                "{route}"
+            );
+        }
+        assert_eq!(
+            spec["paths"]["/api/v1/me/capabilities"]["get"]["security"],
+            json!([{}, {"adminBearer":[]}, {"adminSession":[]}])
+        );
+    }
+
+    #[test]
     fn export_preserves_effective_auth_for_every_operation() {
         let original = openapi();
         let mut compact = original.clone();

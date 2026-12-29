@@ -214,7 +214,10 @@ async fn ready(
     )
 }
 
-#[utoipa::path(get, path="/api/v1/system/status", responses((status=200, body=SystemStatus)))]
+#[utoipa::path(get, path="/api/v1/system/status",
+    description = "Managed deployments require an administrator. Unmanaged development servers also allow anonymous reads.",
+    security(("adminBearer" = []), ("adminSession" = [])),
+    responses((status=200, body=SystemStatus),(status=401,body=ErrorBody),(status=403,body=ErrorBody)))]
 async fn status(
     State(s): State<AppState>,
     notification_health: Option<Extension<worker::HealthSnapshot>>,
@@ -253,7 +256,10 @@ fn backend_snapshot(
 }
 
 #[utoipa::path(get, path = "/api/v1/backtests/sample",
+    description = "Managed deployments require an administrator. Unmanaged development servers also allow anonymous reads.",
+    security(("adminBearer" = []), ("adminSession" = [])),
     responses((status = 200, body = ref("#/components/schemas/BacktestSummary")),
+        (status=401,body=ErrorBody),(status=403,body=ErrorBody),
         (status = 404, body = ErrorBody), (status = 502, body = ErrorBody),
         (status = 503, body = ErrorBody), (status = 504, body = ErrorBody)))]
 async fn sample(

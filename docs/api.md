@@ -6,6 +6,8 @@
 
 ## 生产游客看板
 
+导出的 OpenAPI 按受管模式声明权限。系统状态、行情状态和回测读取（含示例、数据集、列表、详情及复盘）要求管理员 Bearer 或同源会话，鉴权或来源核对失败返回 `401` 或 `403`。仅在非受管开发模式下，以上状态、示例、数据集和旧版回测可匿名读取。复盘 K 线始终要求管理员身份。
+
 Fertile 在生产 Web 启动时指定 `WEB_GUEST_BOARD_DIR`。目录须为本用户所有的绝对路径（0700），放在静态目录外，不得使用链接。它独立于雷达套接字和行情源。只要配置了此目录、`WEB_PRODUCTION_DIR` 或 `WEB_HOST_SETUP_DIR` 中任何一项，Web 就按受管模式保护业务数据，即使没有单独配置游客看板。三项均未配置时保留原独立开发环境的访问策略，禁止直接公开该环境。
 
 - 受管模式在首页和深链的 HTML 写入 `<meta name="fertile-guest-board" content="v1">`，用于在挂载工作台之前核对身份。服务端按允许列表独立保护所有业务接口，包括历史回测、系统、行情、下载、流、HEAD 和异常响应。匿名能力返回空产品列表，只开放会话入口、公开博客和独立看板。网关应仅在内部保留健康检查。HTML 与业务响应均禁止缓存。
@@ -17,7 +19,7 @@ Fertile 在生产 Web 启动时指定 `WEB_GUEST_BOARD_DIR`。目录须为本用
 | --- | --- |
 | /healthz/live | 200，进程可提供 HTTP，status 为 ok |
 | /healthz/ready | 检查 database、static_index 与 finance 并返回 checks（name、ok、required）。数据库不可用或静态目录缺 index.html 为 503 / not_ready；finance 不可达默认返回 200 / degraded，设置 WEB_REQUIRE_FINANCE=true 后返回 503。全部就绪为 200 / ready |
-| /api/v1/system/status | 200，含 web.version、web.commit、web.started_at、database.ok / latency_ms、finance.ok / latency_ms。下游不可用时仍能读取各依赖状态 |
+| /api/v1/system/status | 受管模式需管理员身份。200，含 web.version、web.commit、web.started_at、database.ok / latency_ms、finance.ok / latency_ms。下游不可用时仍能读取各依赖状态 |
 
 总仓构建时把所选提交的 `VERSION` 通过 `FERTILE_BUILD_VERSION` 传给 Cargo。该值应为三段十进制数字，各段除零本身外不带前导零。独立编译时省略此变量，沿用 Web 包版本。状态中的 `web.version` 和请求 Finance 使用的 `web/<版本>` 标识均在编译期确定，重启时设置环境变量不会改写它们。`web.commit` 对应 Web 源码提交。整个系统仅总仓 `fertile` 对外携带 `vX.Y.Z` 发布标签，Web 等子仓不单独打标签而由总仓 gitlink 锁定；版本记录准备、对合入提交打 `vX.Y.Z` 标签、GitHub Release 签名发布与主机部署分别独立授权（见 [fertile 发版规则](https://github.com/viramoon/fertile/blob/main/docs/release.md)）。OpenAPI 的接口版本独立于本次部署。
 
@@ -43,7 +45,7 @@ CI 对同一提交导出两次，并与仓库中的[快照](../openapi/web.opena
 
 当前锁定包含回测复盘契约 `fertile.finance/backtest-review/v1`，HTTP 快照由 finance 紧凑导出。先前锁定的 `e1c77c8abe12969247817a266c3bdbd3f3efcb87` 包含 F15 订阅需求与 F16 期权流。W15 增加 finance 的订阅需求 GET 与 PUT，六份读流产物与 W16 的 `676dee8480ec998302282c86592fe8ab8c020482` 逐字节一致。W14 使用的 `7b874d78501b861a9bde527a7df644f748fec2d1` 已包含 F14 回测可见性筛选与 FCI2 同步 Parquet 读取修复。[来源提交](../openapi/finance.commit) · [finance OpenAPI](../openapi/finance.openapi.json)
 
-W8 接入 F10c 的期权和行情所有者读取，W9 接入 F10d 的期权流观察与核验。W2b 使用 F14 的可见性筛选，匿名回测列表将 `visibility=legacy` 传给 finance。浏览器的 bars 和指标沿用 W2a 的 WAL 视图。[W8 接口](#w8-期权场所深度与券商线路) · [W9 接口](#w9-期权流观察与历史核验)
+W8 接入 F10c 的期权和行情所有者读取，W9 接入 F10d 的期权流观察与核验。W2b 使用 F14 的可见性筛选，非受管开发模式的匿名回测列表将 `visibility=legacy` 传给 finance。浏览器的 bars 和指标沿用 W2a 的 WAL 视图。[W8 接口](#w8-期权场所深度与券商线路) · [W9 接口](#w9-期权流观察与历史核验)
 
 WAL 与投影 REST 保留 W6 的 1.0 与 2.0 `Event`、`Message` 和 `SchemaVersion`。上游返回 3.0 的 `option_history_trade` 或 `option_history_quote` 时，整条请求返回 `502 finance_invalid_response`，以保留原分页和旧客户端解码行为。原始记录仍须通过本机记录与显示许可检查。浏览器按每条事件的 `schema_version` 和 `kind` 解码，保留十进制与大整数文本。市场 WebSocket 只发 1.0 数据帧。web 运维 SSE 使用下文的 `/events` 契约。
 
@@ -130,15 +132,15 @@ W8 期权链、敞口、历史、场所深度、券商预算与覆盖，W9 期�
 | 方法与路径 | 请求及响应 |
 | --- | --- |
 | POST /api/v1/backtests | 管理员 Bearer 或同源会话。Idempotency-Key 必填，1 至 128 个可见 ASCII 字符。JSON 请求接受原 `JobRequest` 或 `BundleSubmission`。返回 202 与 id。每次最多向 finance 发送一次 |
-| GET /api/v1/backtests/{id} | 返回状态、请求、结果摘要及错误。原有作业可公开读取，StrategyBundle 作业仅管理员可见。找不到或不可见时返回 404 |
-| GET /api/v1/backtests | 按 id 递增分页。limit 默认 20，范围 1 至 100。将上页的 next_cursor 原样传给 cursor。请求和响应游标沿用 JSON 整数，终页的 next_cursor 为 null |
-| GET /api/v1/market/status | 公开读取行情来源、状态、快照时间、最大年龄及逐合约的 stale 与 age_seconds |
+| GET /api/v1/backtests/{id} | 返回状态、请求、结果摘要及错误。仅非受管开发模式允许匿名读取旧版作业，StrategyBundle 作业仅管理员可见。找不到或不可见时返回 404 |
+| GET /api/v1/backtests | 受管模式需管理员身份。按 id 递增分页。limit 默认 20，范围 1 至 100。将上页的 next_cursor 原样传给 cursor。请求和响应游标沿用 JSON 整数，终页的 next_cursor 为 null |
+| GET /api/v1/market/status | 受管模式需管理员身份。读取行情来源、状态、快照时间、最大年龄及逐合约的 stale 与 age_seconds |
 
 POST 写入关闭返回 403，鉴权失败返回 401，超过 token 的滑动窗口限额返回 429 并提供 Retry-After。幂等键冲突保留 409，参数错误返回 422。504 的提交结果未知，同一请求可用原始键重交，已知 id 可直接查询。GET、POST 仅调用内部 finance，不将管理员 token 传给 finance。
 
 作业列表、详情、提交和按键查询返回 `Cache-Control: no-store`。
 
-Web 从当前请求的管理员身份决定列表范围。匿名请求和无效凭据使用 finance 的 `visibility=legacy`，只列出 `DemoStrategy`、`SmaCrossover`。管理员读取完整队列。浏览器可传 `limit`、`cursor` 和 `include_summary`。`include_summary` 默认 `true`，设为 `false` 时每条作业的 `summary` 为 `null`。浏览器可打开作业详情读取完整报告。后台事件和通知的列表轮询也请求 `include_summary=false`。
+Web 从当前请求的管理员身份决定列表范围。仅在非受管开发模式下，匿名请求和无效凭据使用 finance 的 `visibility=legacy`，只列出 `DemoStrategy`、`SmaCrossover`。管理员读取完整队列。浏览器可传 `limit`、`cursor` 和 `include_summary`。`include_summary` 默认 `true`，设为 `false` 时每条作业的 `summary` 为 `null`。浏览器可打开作业详情读取完整报告。后台事件和通知的列表轮询也请求 `include_summary=false`。
 
 滚动升级期间，旧版 finance 若因新增查询参数返回 `422 invalid_request` 和 `Invalid pagination`，web 会省略该参数重查一次，并在返回轻量页之前清空报告字段。
 
@@ -245,7 +247,7 @@ GET /api/v1/backtests/datasets 返回标的日历、来源和首尾日期。SmaC
 
 成交和受阻订单按记录顺序分页。`limit` 默认 100，范围 1 至 500。用上页的 `next_cursor` 继续查询，保持筛选条件一致。终页游标为 `null`。金额、价格、数量和收益率保留 finance 提供的精确十进制文本。缺失的决策字段由 finance 标为不可用。
 
-复盘继承回测详情的可见性。匿名请求只能看到公开作业，隐藏的 StrategyBundle 作业返回 `404`。K 线另需管理员 Bearer 或同源会话。web 根据已验证身份选择上游可见性，浏览器请求无此参数。所有复盘响应均带 `Cache-Control: no-store`，管理员凭据仅在 web 验证。
+复盘继承回测详情的可见性。受管模式下需管理员身份。非受管开发模式下匿名请求只能看到公开作业，隐藏的 StrategyBundle 作业返回 `404`。K 线另需管理员 Bearer 或同源会话。web 根据已验证身份选择上游可见性，浏览器请求无此参数。所有复盘响应均带 `Cache-Control: no-store`，管理员凭据仅在 web 验证。
 
 finance 返回 `state: unavailable` 和原因时，旧作业、尚无成功结果、研究数据源限制和没有 K 线各自保持可辨。`state: available` 的空列表表示筛选范围内没有记录。现有详情仍保留 `recent_fills`。web 的连接、超时和无效响应沿用 `503`、`504`、`502` 错误。
 
@@ -340,7 +342,7 @@ Cookie 使用 `HttpOnly; Secure; SameSite=Strict; Path=/`，作用域为当前�
 
 若设置了 `WEB_PUBLIC_ORIGIN`，会话登录和需要 Origin 的请求按该 HTTPS 值精确匹配。省略配置时，用于登录和 Cookie 会话的 Origin 仅允许 `http://127.0.0.1:<port>` 或 `http://localhost:<port>`，主机与显式端口须和唯一的 `Host` 头完全一致。代理转发头不参与判定。受保护的 REST 与 SSE 读取若省略 Origin，须有合法的回环 Host 和唯一的 `Sec-Fetch-Site: same-origin`。若请求携带 `Sec-Fetch-Site`，其值也须是 `same-origin`。WebSocket 握手、登录与写入均要求明确的 Origin。Origin 校验失败返回 403 `origin_rejected`，能力查询按匿名处理。
 
-匿名可见 `system`、`backtests`、`market_status`。管理员额外可见 `backtest_submission`、`integrations`、`restricted_market_data`、`notifications` 和 `strategy_research`。回测按原键查询、策略与因子、集成读取、通知读取和 W2a 行情网关使用 W1 管理员身份。
+受管模式下游客的 `products` 为空。非受管开发模式下匿名可见 `system`、`backtests`、`market_status`。管理员额外可见 `backtest_submission`、`integrations`、`restricted_market_data`、`notifications` 和 `strategy_research`。回测按原键查询、策略与因子、集成读取、通知读取和 W2a 行情网关使用 W1 管理员身份。
 
 ## 行情、自选与推送
 
@@ -589,7 +591,7 @@ Web 仅部署在生产机或独立网关环境。24 小时离线研究节点（`
 
 ## 备份与采集质量
 
-`GET /api/v1/backup/status` 和 `GET /api/v1/quality/gaps` 需要管理员权限，返回 `Cache-Control: no-store`。两个查询从部署提供的本机文件读取，独立于公开系统状态和就绪探测。
+`GET /api/v1/backup/status` 和 `GET /api/v1/quality/gaps` 需要管理员权限，返回 `Cache-Control: no-store`。两个查询从部署提供的本机文件读取，独立于系统状态和就绪探测。
 
 - 备份响应包含 `state`、`observed_at`、`last_recoverable_point`、`last_recoverable_at`、`last_full_at`、`last_hourly_at`、`age_seconds`、`alert`、`degraded` 及 `last_isolated_restore`。未配置时状态为 `disabled`。缺失或不合格的文件显示 `unavailable`。有效状态的 `observed_at` 取自 T2b 文件发布时间，`last_recoverable_at` 取自已验证恢复点的数据截点。降级观测可以保留原截点。备份已启用时，水位缺失、时钟倒置、点龄超过 3600 秒或生产者降级均使 `alert` 为真。隔离恢复凭据包括同一远端实际恢复的 `point`、`recoverable_at` 和 `restored_at`，可为空。
 - 有效观测还返回新增的 `coverage` 和 `disaster_recovery`，原有字段与语义不变；未配置或文件不可用时两者均为 `null`。`coverage.status` 为 `observed`（当前实例的全量点可用）、`legacy`（旧格式文件，或缺少小时链父节点）或 `missing`（新格式但没有可用的全量点）。仅 `observed` 时填写 `current_recoverable_point`、`current_recoverable_at`、`current_full_at`、`current_hourly_at`、`age_seconds` 和 `hourly_chain_length`（小时点及其严格递增的父节点数，无小时点为 0）。`disaster_recovery` 摘要异地副本已验证的 `point`、`recoverable_at`、`verified_at`、`age_seconds` 和 `chain_records`。只有当副本范围与生产者配置一致、实例与当前覆盖一致、`point ≤ verified_at ≤ 当前时间`，且发布记录含该点的摘要键时才返回，否则为 `null`。两个摘要在点龄超过 3600 秒、时钟倒置或生产者降级时令各自的 `alert` 为真。网关只做与生产者一致的结构校验，不读取日志文件，因此 `observed` 表示观测而非独立验证。响应不返回远端、实例、副本、配置或范围标识，也不返回路径。状态文件上限为 256 KiB，隔离恢复凭据仍为 16 KiB。
