@@ -16,6 +16,7 @@ use finance_client::{
 use serde::Deserialize;
 use serde_json::{Value, json, value::RawValue};
 
+pub(crate) mod evidence;
 mod factors;
 mod library;
 pub(crate) use library::{
@@ -23,6 +24,7 @@ pub(crate) use library::{
     research_library_summary,
 };
 mod lineage;
+pub(crate) use lineage::valid_pinned_version;
 mod studies;
 mod study_scope;
 use studies::STUDIES;

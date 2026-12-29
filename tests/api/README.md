@@ -2,6 +2,8 @@
 
 [研究联调](../../docs/studies.md#离线验证)用 `study_evidence.py` 验证单文件发布器、实际 Web 进程、受保护的跨源和会话到期行为、撤权后保留独立状态回查，以及已移除写方法返回 404 或 405。CI 使用合成 Drive 状态桩，核对只读请求次数和 ThetaData 补数摘要。指定 `--finance` 时启动独立回环服务，用[测试夹具](study_history.py)预置合成历史，确认 Finance CLI 仅允许列表查询，核对七个模板、两类首报、历史控制和 CLI 回读。附加 `--finance-python` 后使用同提交的离线研究进程，逐一核对八项合成模拟在独立评价前后的 Web 回执与报告身份。运行时只使用临时目录与合成数据。
 
+用带有扩展合成夹具的 Finance 和同版本隔离启动器验证[策略实验室](../../docs/api.md#查阅和复跑研究)。设 `WEB_BIN` 为已构建 Web 的绝对路径，使用安装了 SDK 测试依赖的 Python 运行 `python3 -B tests/api/strategy_lab_evidence.py --finance "$FINANCE_DIR" --launcher "$CANDIDATE/fertile/scripts/strategy-lab-python"`。测试在新建临时目录中生成合成数据，经独立 Web 进程和 SDK 分别读取。[新增第二轮](strategy_lab_history.py)后，核对同一课题跨两页的摘要、两轮共 20 条各 1,500 点的增强曲线、直接回测、分钟缺口、仅观察、附表预览、模型证据与补采来源。另测跨源和游客拒绝、撤下后重读及日志脱敏。无需账户、行情或已有实验室。
+
 另设固定版本的 `FINANCE_BIN` 并执行 `python3 -B tests/api/watermarks_and_research_v4.py`，可核对历史矩阵任务的只读回查和已下调的预算。该脚本通过离线 CLI 预置合成记录。
 
 `cargo test --locked` 运行 Rust 单元测试与 PostgreSQL 集成测试。以普通用户运行，将用于 `initdb`、`pg_ctl`、`psql` 的 PostgreSQL bin 目录加入 PATH。数据库测试启动独占的临时 Unix socket 实例，退出时停库，覆盖空库和已初始化 schema、断开时的 live / ready、同一 web 进程恢复就绪，以及集成配置启用、失败回退、并发、审计与脱敏。

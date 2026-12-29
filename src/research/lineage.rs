@@ -107,7 +107,7 @@ fn valid_revision_tag(s: &str) -> bool {
         .all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
 }
 
-pub(super) fn valid_pinned_version(version: &str) -> bool {
+pub(crate) fn valid_pinned_version(version: &str) -> bool {
     !version.is_empty()
         && !is_mutable_version_alias(version)
         && (is_pos_int_digits(version) || valid_semver(version) || valid_revision_tag(version))
