@@ -302,6 +302,10 @@ finance 返回 `state: unavailable` 和原因时，旧作业、尚无成功结�
 
 因子页的 `limit` 为 1 至 100，默认 50，`after` 使用上页的 `next_cursor`。目录和评价分页逐项核对请求指定的代号和版本。评价详情核对因子代号、版本与评价编号，返回其他身份的成功响应按 502 处理。发布快照提供 `as_of`、版本、覆盖、许可、成分范围和可用时间规则。没有已发布快照时，列表返回空 `items` 与 `as_of: null`。报告的成本、收益、IC 等精确数值保留十进制字符串，缺失指标保留 `null`。目录按原值返回 `state`、`tradable` 和 `selectable_for_backtest`，`research_only` 只用于研究展示。[web OpenAPI](../openapi/web.openapi.json)
 
+即使当页不足 `limit` 条也要按 `next_cursor` 续页。网关核对目录与评价的顺序、末项游标和引用的同业因子权限。评价 `ic` 的期限是正整数，无需预设期限列表。评价指标沿用 `FactorDecimal` 原文，超过 32 位小数也不截断。
+
+筛选页按名次、对象代号、版本、类型排序，同名次的定义与面板可分在两页。原有三段游标仍能续读。筛选、血缘和容量使用的 `ResearchDecimalText` 最多有 48 位整数和 32 位小数。网关按原始精度核对数值范围，筛选结果含撤销、过期或未获展示授权的条目时拒绝整页。
+
 ### 研究计划
 
 研究任务唯一投递入口是 Google Drive 的 `research-in`。Web 只提供 `GET /api/v1/research/plans`。GET 和 HEAD 均要求管理员 Bearer 或同源会话，成功和错误响应都带 `Cache-Control: no-store`。未登录返回 401，来源不符返回 403。计划提交返回 405，已移除的预览、控制路径返回 404。网关不会向 Finance 发送这些写请求。

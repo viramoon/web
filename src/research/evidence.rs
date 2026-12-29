@@ -14,9 +14,30 @@ pub(crate) enum Exact<'a> {
 impl<'a> Exact<'a> {
     pub(crate) const ZERO: Self = Self::NonNegative((1, "0", ""));
     pub(crate) const ONE: Self = Self::NonNegative((1, "1", ""));
+    pub(crate) const HUNDRED: Self = Self::NonNegative((3, "100", ""));
     pub(crate) const MINUS_ONE: Self = Self::Negative(Reverse((1, "1", "")));
 
     pub(crate) fn parse(s: &'a str, whole_limit: usize, fraction_limit: usize) -> Option<Self> {
+        Self::digits(s, whole_limit, fraction_limit, false)
+    }
+
+    // Historical ResearchDecimalText permits signed zero. Other contracts,
+    // including TrialDecimalText, require the canonical unsigned zero.
+    pub(crate) fn research(s: &'a str) -> Option<Self> {
+        Self::digits(s, 48, 32, true)
+    }
+
+    // F8 FactorDecimal has its own untruncated fixed-point grammar.
+    pub(crate) fn factor(s: &'a str) -> Option<Self> {
+        Self::digits(s, s.len(), s.len(), true)
+    }
+
+    fn digits(
+        s: &'a str,
+        whole_limit: usize,
+        fraction_limit: usize,
+        signed_zero: bool,
+    ) -> Option<Self> {
         let raw = s.strip_prefix('-').unwrap_or(s);
         let (whole, fraction) = match raw.split_once('.') {
             Some((_, "")) => return None,
@@ -38,7 +59,11 @@ impl<'a> Exact<'a> {
         // magnitudes exactly. Reverse the entire key for negative values.
         let key = (whole.len(), whole, fraction.trim_end_matches('0'));
         if s.starts_with('-') {
-            (Self::NonNegative(key) != Self::ZERO).then_some(Self::Negative(Reverse(key)))
+            if Self::NonNegative(key) == Self::ZERO {
+                signed_zero.then_some(Self::ZERO)
+            } else {
+                Some(Self::Negative(Reverse(key)))
+            }
         } else {
             Some(Self::NonNegative(key))
         }
@@ -61,6 +86,21 @@ pub(crate) fn display_text(s: &str) -> bool {
         (c.is_control() && !matches!(c, '\t' | '\r' | '\n'))
             || matches!(c, '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{feff}')
     }) && !PRIVATE.is_match(s)
+}
+
+// Published titles and summaries use a single bounded line. Reject
+// account-shaped fragments, filesystem syntax and executable references.
+pub(crate) fn research_label(value: &str, max_chars: usize) -> bool {
+    static UNSAFE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r"(?i)(?:^|[^a-z])d?u[0-9]+|[/\\]|\.\.|\.pkl|\.pickle|\beval\s*\(|\bexec\s*\(|__import__|torch\.load|\.joblib|[\p{C}]",
+        ).expect("valid research label patterns")
+    });
+    !value.is_empty()
+        && value.trim() == value
+        && value.chars().count() <= max_chars
+        && !UNSAFE.is_match(value)
+        && display_text(value)
 }
 
 #[cfg(test)]

@@ -69,7 +69,7 @@
 ## 历史声明和资料权限
 
 * 日线 `research.v2` 限 `daily-ridge-v1` 的 19 字段。事件 `research.v3` 含 30 字段，核对映射和 `card_digest`、`as_of_ns`。计算限定 `cpu` 或 `data_local`，禁用 GPU 回退。费用 `cost_bps` 按原文核对，范围 0 至 1000 基点，最多 16 位小数，保留尾零。
-* 矩阵与 GPU 历史任务 `research.v4` 上限 64 KiB，包含 `factor_mining`、`factor_correlation`、`deep_learning_factor` 与 `factor_combination_search`。所有输入 `ObjectRef` 必须固定版本与 `sha256:` 摘要。强制 `purge_bars >= label_horizon_bars` 防止跨窗口标签泄漏，拒绝 JSON 浮点、`latest` 别名和 `.pkl` 等不安全格式。
+* 矩阵与 GPU 历史任务 `research.v4` 上限 64 KiB，包含 `factor_mining`、`factor_correlation`、`deep_learning_factor` 与 `factor_combination_search`。所有输入 `ObjectRef` 必须固定版本与 `sha256:` 摘要。声明和原始主指标的十进制文本最多有 18 位整数和 16 位小数，保留尾零，拒绝负零。强制 `purge_bars >= label_horizon_bars` 防止跨窗口标签泄漏，拒绝 JSON 浮点、`latest` 别名和 `.pkl` 等不安全格式。
 * 合成记录的 `snapshot=synthetic`。截止不早于 `1704067200000000000`，训练加验证不超过 117，窗口加至少 1 纳秒的有效延迟不超过四小时。模拟不证明历史结论或实际数据许可。
 * 仅带映射的卡返回 `study_ready`。核对当前许可、有效期、资料状态、数据缺口及原表派生范围。正文、导读和重复视图仅供阅读。发布凭据和就绪标记不授予计算、同步、发布、留出或交易权限。
 

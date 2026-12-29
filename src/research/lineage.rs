@@ -2,11 +2,11 @@
 //! lineage graph, and Colab / 24h research node compute capacity summaries.
 //! Never reads research-node secrets, raw private trade files, or host filesystem paths.
 
+use super::evidence::Exact;
 use super::*;
 use crate::finance::Fault;
 use axum::extract::RawQuery;
 use finance_client::{apis::research_index_api, models};
-use rust_decimal::Decimal;
 use std::collections::BTreeSet;
 
 pub(crate) const RESEARCH_CATALOG: &str = "/api/v1/research/catalog";
@@ -199,33 +199,12 @@ pub(super) fn valid_safe_relpath(p: &str) -> bool {
     })
 }
 
-pub(super) fn exact_decimal(s: &str) -> Option<Decimal> {
-    let body = s.strip_prefix('-').unwrap_or(s);
-    if body.is_empty() {
-        return None;
-    }
-    let (whole, frac) = match body.split_once('.') {
-        Some((w, f)) => {
-            if f.is_empty() || f.len() > 32 || !f.bytes().all(|b| b.is_ascii_digit()) {
-                return None;
-            }
-            (w, f)
-        }
-        None => (body, ""),
-    };
-    if whole.is_empty()
-        || whole.len() > 48
-        || (whole.len() > 1 && whole.starts_with('0'))
-        || !whole.bytes().all(|b| b.is_ascii_digit())
-    {
-        return None;
-    }
-    let _ = frac;
-    Decimal::from_str_exact(s).ok()
+pub(super) fn exact_decimal(s: &str) -> Option<Exact<'_>> {
+    Exact::research(s)
 }
 
 pub(super) fn exact_nonnegative(s: &str) -> bool {
-    exact_decimal(s).is_some_and(|d| d >= Decimal::ZERO)
+    exact_decimal(s).is_some_and(|d| d >= Exact::ZERO)
 }
 
 pub(super) fn valid_object_ref(r: &models::ResearchObjectRef) -> bool {
@@ -283,7 +262,7 @@ fn valid_metadata(meta: &models::ResearchArtifactMetadata) -> bool {
             .into_iter()
             .filter_map(opt)
         {
-            if !exact_decimal(val).is_some_and(|d| d >= Decimal::ZERO && d <= Decimal::ONE) {
+            if !exact_decimal(val).is_some_and(|d| (Exact::ZERO..=Exact::ONE).contains(&d)) {
                 return false;
             }
         }

@@ -358,6 +358,9 @@ async fn factors(
     let Ok(Query(query)) = query else {
         return invalid_factor();
     };
+    if !query.valid() {
+        return invalid_factor();
+    }
     s.finance
         .read(|cfg| {
             let query = &query;
@@ -374,16 +377,7 @@ async fn factors(
         })
         .await
         .and_then(|page| {
-            if page.schema_version == 1
-                && page.items.iter().all(|item| {
-                    query
-                        .factor_id
-                        .as_ref()
-                        .is_none_or(|id| id == &item.factor_id)
-                        && query.version.as_ref().is_none_or(|v| v == &item.version)
-                        && factors::valid_factor(item)
-                })
-            {
+            if query.matches(&page) {
                 Ok(page)
             } else {
                 Err(crate::finance::Fault::invalid_response())
@@ -409,7 +403,7 @@ async fn evaluations(
     let (Ok(Path(id)), Ok(Query(query))) = (path, query) else {
         return invalid_factor();
     };
-    if !safe_segment(&id) {
+    if !query.valid(&id) {
         return invalid_factor();
     }
     s.finance
@@ -428,13 +422,7 @@ async fn evaluations(
         })
         .await
         .and_then(|page| {
-            if page.schema_version == 1
-                && page.items.iter().all(|item| {
-                    item.factor_id == id
-                        && query.version.as_ref().is_none_or(|v| v == &item.version)
-                        && factors::valid_report(item)
-                })
-            {
+            if query.matches(&id, &page) {
                 Ok(page)
             } else {
                 Err(crate::finance::Fault::invalid_response())
@@ -458,7 +446,7 @@ async fn evaluation(
     let (Ok(Path((id, evaluation_id))), Ok(Query(query))) = (path, query) else {
         return invalid_factor();
     };
-    if !safe_segment(&id) || !safe_segment(&evaluation_id) {
+    if !factors::detail_key(&id, &evaluation_id, &query.version) {
         return invalid_factor();
     }
     s.finance
