@@ -291,6 +291,8 @@ fn validate_virtual_subaccount(sub: &models::VirtualSubAccountView) -> bool {
         && opt_double_str(&sub.strategy_version_ref).is_none_or(valid_strategy_ref)
         && opt_double_str(&sub.strategy_digest).is_none_or(valid_hex64)
         && opt_double_str(&sub.pending_strategy_ref).is_none_or(valid_strategy_ref)
+        && opt_double_str(&sub.pending_strategy_digest)
+            .is_none_or(|d| valid_hex64(d) && opt_double_str(&sub.pending_strategy_ref).is_some())
         && opt_double_str(&sub.legacy_strategy_ref).is_none_or(valid_strategy_ref)
         && sub
             .legacy_positions
@@ -1182,30 +1184,11 @@ fn busy(ctx: &AuditContext) -> Response {
 
 // lock_key serializes short audit transactions. This independent lock proves
 // whether the owner is still alive after it commits its intent.
-async fn claim_writer(
-    conn: &mut sqlx::PgConnection,
-    ctx: &AuditContext,
-) -> Result<bool, sqlx::Error> {
-    let owner: bool = sqlx::query_scalar(
+async fn claim_writer(conn: &mut sqlx::PgConnection, key: &str) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
         "SELECT pg_try_advisory_lock(hashtext('subaccount_upstream_writer'), hashtext($1))",
     )
-    .bind(&ctx.idempotency_key)
-    .fetch_one(&mut *conn)
-    .await?;
-    // Different keys may still race on a single binding. Keep the write
-    // connection until settlement, without coupling channels or emergency stops.
-    if !owner
-        || !matches!(
-            ctx.action_kind,
-            "allocate" | "bind" | "strategy_switch" | "set_execution_mode"
-        )
-    {
-        return Ok(owner);
-    }
-    sqlx::query_scalar(
-        "SELECT pg_try_advisory_lock(hashtext('subaccount_binding_writer'), hashtext($1))",
-    )
-    .bind(&ctx.target_account_id)
+    .bind(key)
     .fetch_one(conn)
     .await
 }
@@ -1245,7 +1228,7 @@ impl Retry {
         .await
         .map_err(db_unavailable_response)?;
         if current != Some(self.audit_id)
-            || !claim_writer(&mut tx, ctx)
+            || !claim_writer(&mut tx, &ctx.idempotency_key)
                 .await
                 .map_err(db_unavailable_response)?
         {
@@ -1363,7 +1346,11 @@ async fn begin_audit_intent(
                 if latest.phase != "rejected" || latest.http_status == Some(503) =>
             {
                 let orphan = latest.phase == "intent";
-                if orphan && !claim_writer(&mut tx, ctx).await.map_err(Err)? {
+                if orphan
+                    && !claim_writer(&mut tx, &ctx.idempotency_key)
+                        .await
+                        .map_err(Err)?
+                {
                     return Err(Ok(busy(ctx)));
                 }
                 tx.commit().await.map_err(Err)?;
@@ -1395,7 +1382,10 @@ async fn begin_audit_intent(
         }
     }
 
-    if !claim_writer(&mut tx, ctx).await.map_err(Err)? {
+    if !claim_writer(&mut tx, &ctx.idempotency_key)
+        .await
+        .map_err(Err)?
+    {
         return Err(Ok(busy(ctx)));
     }
     insert_audit(&mut tx, ctx, "intent", None, "pending", None)
@@ -2348,6 +2338,7 @@ fn verify_execution_confirmation(
         };
         if sub.switch_state != "steady"
             || opt_double_str(&sub.pending_strategy_ref).is_some()
+            || opt_double_str(&sub.pending_strategy_digest).is_some()
             || conf.strategy_version_ref.as_deref() != Some(actual_strategy)
             || !conf.strategy_digest.as_deref().is_some_and(|digest| {
                 valid_hex64(digest) && opt_double_str(&sub.strategy_digest) == Some(digest)
@@ -2707,7 +2698,7 @@ pub(crate) async fn set_execution_mode(
         }
     }
 
-    let mut writer = match begin_audit_intent(&state, &ctx).await {
+    let writer = match begin_audit_intent(&state, &ctx).await {
         Ok(IntentDecision::Replayed(snapshot)) => return Json(snapshot).into_response(),
         Ok(IntentDecision::NeedsReadBeforeRetry(retry)) => {
             let detail = match fetch_validated_detail(&state, &account_id).await {
@@ -2750,45 +2741,18 @@ pub(crate) async fn set_execution_mode(
         Err(Err(err)) => return db_unavailable_response(err),
     };
 
-    // Initial confirmation also protects replays. For a new write re-read
-    // under the account writer lock: another key could have completed a
-    // same-version switch while the first check or approval lookup ran.
-    if let Some(conf) = &req.confirmation
-        && req.mode == "execution_enabled"
-        && req.sub_account_id.is_some()
-    {
-        let current = match fetch_validated_detail(&state, &account_id).await {
-            Ok(detail) => detail,
-            Err(fault) => {
-                let _ = append_audit_row(
-                    &mut writer,
-                    &ctx,
-                    "rejected",
-                    Some(i32::from(fault.status.as_u16())),
-                    fault.code(),
-                    None,
-                )
-                .await;
-                return fault.into_response();
-            }
-        };
-        if let Err((status, code, message)) =
-            verify_execution_confirmation(&account_id, &req, conf, &current.entity)
-        {
-            let _ = append_audit_row(
-                &mut writer,
-                &ctx,
-                "rejected",
-                Some(i32::from(status.as_u16())),
-                code,
-                None,
-            )
-            .await;
-            return api_error(status, code, message);
-        }
-    }
-
+    // Forward only the holder's verified child identity. Finance compares it
+    // again in the transaction that arms the child, even across Web sessions.
+    let binding = req
+        .confirmation
+        .as_ref()
+        .filter(|_| req.mode == "execution_enabled" && req.sub_account_id.is_some());
     let upstream_req = models::SetExecutionModeRequest {
+        binding_revision: binding.and_then(|c| c.binding_revision).map(Some),
+        strategy_version_ref: binding
+            .and_then(|c| c.strategy_version_ref.clone())
+            .map(Some),
+        strategy_digest: binding.and_then(|c| c.strategy_digest.clone()).map(Some),
         sub_account_id: req.sub_account_id.clone().map(Some),
         mode: req.mode.clone(),
         live_grant: req.live_grant.as_ref().map(|g| {
@@ -2982,110 +2946,76 @@ pub(crate) async fn strategy_switch(
     {
         return response;
     }
-    let current_target = |entity: &models::EntityAccountView| {
-        entity.sub_accounts.iter().any(|sub| {
-            sub.sub_account_id == req.sub_account_id
-                && sub.binding_revision == req.binding_revision
-                && if req.action == "begin" {
-                    sub.switch_state == "steady"
-                        && opt_double_str(&sub.pending_strategy_ref).is_none()
-                        && opt_double_str(&sub.strategy_version_ref).is_some()
-                        && opt_double_str(&sub.strategy_digest).is_some()
-                } else {
-                    sub.switch_state != "steady"
-                        && opt_double_str(&sub.pending_strategy_ref) == Some(&expected_ref)
-                }
-        })
-    };
-    let stale_switch = || {
-        api_error(
-            StatusCode::CONFLICT,
-            "switch_state_changed_read_first",
-            "Read the current binding revision and verify the exact pending strategy before handoff",
-        )
-    };
-    let mut writer = match begin_audit_intent(&state, &ctx).await {
+    let (mut writer, retry) = match begin_audit_intent(&state, &ctx).await {
         Ok(IntentDecision::Replayed(snapshot)) => return Json(snapshot).into_response(),
-        Ok(IntentDecision::NeedsReadBeforeRetry(retry)) => {
-            let detail = match fetch_validated_detail(&state, &account_id).await {
-                Ok(detail) => detail,
-                Err(fault) => return fault.into_response(),
-            };
-            if retry.binding.as_deref() != Some(&expected_ref) || !current_target(&detail.entity) {
-                // Account detail cannot reconstruct the original order snapshot.
-                return stale_switch();
-            }
-            match retry.record(&state, &ctx, None).await {
-                Ok(writer) => Some(writer),
-                Err(resp) => return resp,
-            }
-        }
-        Ok(IntentDecision::ProceedFresh(writer)) => Some(writer),
+        Ok(IntentDecision::NeedsReadBeforeRetry(retry)) => (None, Some(retry)),
+        Ok(IntentDecision::ProceedFresh(writer)) => (Some(writer), None),
         Err(Ok(resp)) => return resp,
         Err(Err(err)) => return db_unavailable_response(err),
     };
 
-    // The existing Finance detail has only the pending version label. Check
-    // the matching begin receipt under the account writer lock. A superseded
-    // or missing receipt cannot attest to an exact strategy.
+    // A switch may have begun in a different session. The pending identity
+    // belongs to the Finance ledger. A past Web audit is not proof of it.
     let detail = match fetch_validated_detail(&state, &account_id).await {
         Ok(detail) => detail,
         Err(fault) => {
-            let _ = append_audit_row(
-                &mut writer,
-                &ctx,
-                "rejected",
-                Some(i32::from(fault.status.as_u16())),
-                fault.code(),
-                None,
-            )
-            .await;
+            if writer.is_some() {
+                let _ = append_audit_row(
+                    &mut writer,
+                    &ctx,
+                    "rejected",
+                    Some(i32::from(fault.status.as_u16())),
+                    fault.code(),
+                    None,
+                )
+                .await;
+            }
             return fault.into_response();
         }
     };
-    let verified = if !current_target(&detail.entity) {
-        false
-    } else if req.action == "begin" {
-        true
-    } else if let Some(conn) = writer.as_mut() {
-        let result: Result<Option<Value>, sqlx::Error> = sqlx::query_scalar(
-            "SELECT response_snapshot FROM app.subaccount_execution_audit
-             WHERE target_account_id = $1 AND target_sub_account_id = $2
-               AND action_kind = 'strategy_switch' AND phase IN ('succeeded','reconciled')
-               AND confirmation_metadata->>'switch_action' = 'begin'
-             ORDER BY audit_id DESC LIMIT 1",
-        )
-        .bind(&account_id)
-        .bind(&req.sub_account_id)
-        .fetch_optional(&mut **conn)
-        .await
-        .map(Option::flatten);
-        match result {
-            Ok(value) => value.is_some_and(|prior| {
-                prior["pending_strategy_ref"] == expected_ref
-                    && prior["pending_strategy_digest"] == req.new_strategy.strategy_digest
-                    && prior["binding_revision"] == req.binding_revision
-            }),
-            Err(err) => return db_unavailable_response(err),
+    let current = detail.entity.sub_accounts.iter().find(|sub| {
+        sub.sub_account_id == req.sub_account_id
+            && sub.binding_revision == req.binding_revision
+            && if req.action == "begin" {
+                sub.switch_state == "steady"
+                    && opt_double_str(&sub.strategy_version_ref).is_some()
+                    && opt_double_str(&sub.strategy_digest).is_some()
+                    && opt_double_str(&sub.pending_strategy_ref).is_none()
+                    && opt_double_str(&sub.pending_strategy_digest).is_none()
+            } else {
+                matches!(
+                    sub.switch_state.as_str(),
+                    "pausing_old_binding" | "awaiting_handoff"
+                ) && opt_double_str(&sub.pending_strategy_ref) == Some(expected_ref.as_str())
+                    && opt_double_str(&sub.pending_strategy_digest)
+                        == Some(req.new_strategy.strategy_digest.as_str())
+            }
+    });
+    let Some(current) = current.filter(|_| {
+        retry
+            .as_ref()
+            .is_none_or(|r| r.binding.as_deref() == Some(expected_ref.as_str()))
+    }) else {
+        let code = "switch_state_changed_read_first";
+        if writer.is_some() {
+            let _ = append_audit_row(&mut writer, &ctx, "rejected", Some(409), code, None).await;
         }
-    } else {
-        false
+        return api_error(
+            StatusCode::CONFLICT,
+            code,
+            "Read the current binding revision and verify the exact pending strategy before handoff",
+        );
     };
-    if !verified {
-        let _ = append_audit_row(
-            &mut writer,
-            &ctx,
-            "rejected",
-            Some(409),
-            "switch_state_changed_read_first",
-            None,
-        )
-        .await;
-        return stale_switch();
+    let previous_ref = opt_double_str(&current.strategy_version_ref);
+    if let Some(retry) = retry {
+        writer = match retry.record(&state, &ctx, None).await {
+            Ok(writer) => Some(writer),
+            Err(resp) => return resp,
+        };
     }
-
     let sub_id_expected = req.sub_account_id.clone();
     let upstream_req = models::StrategySwitchRequest {
+        binding_revision: Some(Some(req.binding_revision)),
         sub_account_id: req.sub_account_id,
         action: req.action.clone(),
         operator: req.operator,
@@ -3110,6 +3040,8 @@ pub(crate) async fn strategy_switch(
                 && match req.action.as_str() {
                     "begin" => {
                         view.switch_state != "steady"
+                            && view.execution_mode == "pausing_old_binding"
+                            && opt_double_str(&view.active_strategy_ref) == previous_ref
                             && view.binding_revision == req.binding_revision
                             && opt_double_str(&view.pending_strategy_ref) == Some(&expected_ref)
                             && opt_double_str(&view.pending_strategy_digest)
@@ -3121,7 +3053,18 @@ pub(crate) async fn strategy_switch(
                             && opt_double_str(&view.active_strategy_ref) == Some(&expected_ref)
                             && req.binding_revision.checked_add(1) == Some(view.binding_revision)
                     }
-                    _ => view.switch_state == "steady",
+                    "abort" => {
+                        view.switch_state == "steady"
+                            && opt_double_str(&view.active_strategy_ref) == previous_ref
+                            && view.execution_mode
+                                == if previous_ref.is_some() {
+                                    "signal_only"
+                                } else {
+                                    "disabled"
+                                }
+                            && req.binding_revision.checked_add(1) == Some(view.binding_revision)
+                    }
+                    _ => false,
                 }
         },
         |view, settled| {

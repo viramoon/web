@@ -75,11 +75,11 @@ W2a 的路由测试使用合成标的、临时管理员凭据和内存路由，�
 
 三个脚本使用随机回环端口上的合成 finance 桩、临时静态目录和显式构造的 web 子进程环境。测试客户端直连回环地址，禁用系统代理和 HTTP 重定向。状态与优雅退出用例自行初始化仅监听临时 Unix socket 的 PostgreSQL，迁移后验证状态与退化、请求 ID、深链接、缓存、错误路由及 SIGTERM 在途请求完成，退出时停止实例。另外两个脚本用临时目录内不存在的 Unix socket 路径测试无数据库场景。写权限脚本只使用临时生成的令牌文件，其他 HTTP 脚本将令牌文件指向临时目录内的缺失路径。运行这些脚本只需提供构建产物和工具路径，DATABASE_URL、代理和部署配置都由脚本隔离。
 
-配套设置 `WEB_BIN` 与 `FINANCE_BIN` 指向当前构建的绝对路径，运行 `python3 -B tests/api/subaccounts_finance.py`。在临时 PostgreSQL、Finance 隔离账本与本机回环端口核对账户开关的四种组合、合法空列表、未成交信号和合成 Paper 确认。不连接券商。网关异常响应和超时另用 `python3 -B tests/api/subaccounts_and_fence.py` 验证。
+配套设置 `WEB_BIN` 与 `FINANCE_BIN` 指向当前构建的绝对路径，运行 `python3 -B tests/api/subaccounts_finance.py`。在临时 PostgreSQL、Finance 隔离账本与本机回环端口核对账户开关的四种组合、合法空列表、未成交信号和合成 Paper 确认。另核对跨会话交接及两个不同请求并发争用同一绑定修订号时仅一项成功。不连接券商。网关异常响应和超时另用 `python3 -B tests/api/subaccounts_and_fence.py` 验证。
 
-`python3 -B tests/api/subaccounts_recovery.py` 仅使用临时 PostgreSQL 和本地假上游，验证并发同键、同账户不同键、外层取消、写入终态失败、确认变化和部分绑定时的原回执恢复。
+`python3 -B tests/api/subaccounts_recovery.py` 仅使用临时 PostgreSQL 和本地假上游，验证并发同键、外层取消、写入终态失败、确认变化和部分绑定时的原回执恢复。
 
-在与当前 Finance 版本匹配的 Python 环境中，保留上述两个二进制路径并运行以下离线联测。使用 Finance 的 `AccountWorker` 合成夹具和同一发布目录下的主机启动器，启动器所用的运行环境也应来自同一版 Finance。测试复用真实 Web HTTP、临时 PostgreSQL、Finance 私有账本和账户执行循环，使用合成时钟、行情、授权和券商替身。覆盖空账户选用、异通道同一策略、同版本不同摘要的交接、过期确认、重复启动、独立止损和撤销。不会启动真实主机或连接券商。
+在与当前 Finance 版本匹配的 Python 环境中，保留上述两个二进制路径并运行以下离线联测。使用 Finance 的 `AccountWorker` 合成夹具和同一发布目录下的主机启动器，启动器所用的运行环境也应来自同一版 Finance。测试复用真实 Web HTTP、临时 PostgreSQL、Finance 私有账本和账户执行循环，使用合成时钟、行情、授权和券商替身。覆盖 Web HTTP 回测、空账户选用、预检和绑定、异通道同一策略、同版本不同摘要的交接和换回、过期确认、重复启动、独立止损和撤销。不会启动真实主机或连接券商。
 
 ```sh
 python3 -B tests/api/account_strategies.py --finance "$RELEASE/finance" \

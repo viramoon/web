@@ -122,8 +122,6 @@ def exercise(root, mock, socket_dir, *, outer_timeout):
                 time.sleep(0.005)
             err = send(ALLOCATIONS, "busy", body, 409)
             assert err["error"]["code"] == "write_in_progress_read_first"
-            other_key = send(ALLOCATIONS, "another-busy", allocation("38500"), 409)
-            assert other_key["error"]["code"] == "write_in_progress_read_first"
             original.result()
         assert len(mock.post_calls) == before + 1
 

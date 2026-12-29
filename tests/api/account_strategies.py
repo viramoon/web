@@ -5,6 +5,7 @@ authorization, accounts, quotes and fills live only in fresh temporary roots.
 """
 
 import argparse
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 import os
 from pathlib import Path
@@ -90,10 +91,14 @@ def exercise(fixture, port, token, socket_dir):
         assert catalog()["strategies"] == []
     finally:
         hidden.rename(legacy)
+    def backtest(**options):
+        request = dict(strategy_id="pair", version="1", config=config(**options))
+        return send(LAB + "/backtest", request)["run_id"]
+
+    a = backtest(mode="neural", percent="0.2", stop_loss="0.1")
+    assert a == fixture.run_id
     select("activate", a)
-    b = fixture.dispatch("backtest", dict(
-        strategy_id="pair", version="1", config=config(mode="linear", percent="0.1", stop_loss="0.2")
-    ))["run_id"]
+    b = backtest(mode="linear", percent="0.1", stop_loss="0.2")
     assert [s["strategy_digest"] for s in catalog()["strategies"]] == [a]
     select("activate", b)
     choices = catalog()["strategies"]
@@ -113,6 +118,7 @@ def exercise(fixture, port, token, socket_dir):
         unknown = send(path, dict(binding, strategy=strategy("0" * 64)), expected=409)
         assert unknown["error"]["code"] == "strategy_approval_required"
         assert not send(path, dict(binding, dry_run=True))["applied"]
+        assert not send(OVERVIEW + "/" + account)["entity"]["sub_accounts"][0].get("strategy_digest")
         assert send(path, binding)["applied"]
         assert confirmation(account)["strategy_digest"] == a
         receipt = observe(channel)
@@ -160,6 +166,9 @@ def exercise(fixture, port, token, socket_dir):
     base = dict(sub_account_id=SID, operator="reviewer", new_strategy=strategy(b), binding_revision=1)
     started = send(switch, dict(base, action="begin"))
     assert started["pending_strategy_ref"] == "pair@v1" and started["pending_strategy_digest"] == b
+    pending = send(OVERVIEW + "/" + paper)["entity"]["sub_accounts"][0]
+    assert pending["binding_revision"] == 1 and pending["pending_strategy_digest"] == b
+    assert pending["pending_strategy_ref"] == "pair@v1" and pending["strategy_digest"] == a
     complete = dict(base, action="complete", handoff_mode="transfer_to_new_binding")
     assert send(switch, dict(complete, new_strategy=strategy(a)), expected=409)["error"]["code"] == "switch_state_changed_read_first"
     missing_target = {k: v for k, v in complete.items() if k != "new_strategy"}
@@ -194,6 +203,8 @@ def exercise(fixture, port, token, socket_dir):
     assert denied["error"]["code"] == "strategy_approval_required"
     aborted = send(switch, dict(returning, action="abort"))
     assert aborted["switch_state"] == "steady" and not aborted["execution_enabled"]
+    assert aborted["execution_mode"] == "signal_only" and aborted["binding_revision"] == 3
+    assert enable(paper, new, expected=409)["error"]["code"] == "confirmation_mismatch"
     new = confirmation(paper)
     assert new["strategy_digest"] == b and new["binding_revision"] == aborted["binding_revision"]
     assert observe("paper")["status"] == "signal_only"
@@ -210,6 +221,13 @@ def exercise(fixture, port, token, socket_dir):
     assert status == 0 and verified == "strategy_approval_required|" + b
     send(mode, disable)
     assert observe("paper")["status"] == "disabled"
+    # Returning to the original digest must not revive the revision-1 approval.
+    returning["binding_revision"] = 3
+    assert send(switch, dict(returning, action="begin"))["pending_strategy_digest"] == a
+    restored = send(switch, dict(returning, action="complete", handoff_mode="transfer_to_new_binding"))
+    assert restored["binding_revision"] == 4 and restored["execution_mode"] == "signal_only"
+    assert confirmation(paper) == dict(first, binding_revision=4)
+    assert enable(paper, first, key="paper-arm", expected=409)["error"]["code"] == "confirmation_mismatch"
     assert len(fixture.messages) == 3
 
 
@@ -221,12 +239,23 @@ def main():
     finance = args.finance.resolve(strict=True)
     launcher = args.launcher.resolve(strict=True)
     sys.path[:0] = [str(finance / "python"), str(finance / "tests")]
-    from test_accounts_execution import AccountWorker
+    import test_accounts_execution as sdk
 
+    # The launcher records approvals in a separate process. Use the next
+    # synthetic session so every order signal is newer than the HTTP selection.
+    today = datetime.now(timezone.utc).date()
+    sessions = sdk.sessions(today - timedelta(days=100), today + timedelta(days=10))
+    end = next(i + 1 for i, day in enumerate(sessions) if day.day > today)
+    calendar = sessions[:end]
     binaries = {k: os.environ[k] for k in ("WEB_BIN", "FINANCE_BIN", "PATH")}
-    with tempfile.TemporaryDirectory() as tmp, postgres(Path(tmp)) as socket_dir:
+    with (
+        patch.object(sdk, "CALENDAR", calendar),
+        patch.object(sdk, "DAY", calendar[-1]),
+        tempfile.TemporaryDirectory() as tmp,
+        postgres(Path(tmp)) as socket_dir,
+    ):
         root = Path(tmp)
-        fixture = AccountWorker()
+        fixture = sdk.AccountWorker()
         try:
             fixture.setUp()
             assert fixture.native.called is False and fixture.root != finance

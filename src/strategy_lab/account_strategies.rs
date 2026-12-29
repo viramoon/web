@@ -128,6 +128,7 @@ struct AccountStrategyReceipt {
     #[schema(max_items = 32)]
     inputs: Vec<String>,
     status: AccountStrategyStatus,
+    /// Machine code. commission_over_reserve indicates a booked fill that needs reconciliation.
     #[serde(deserialize_with = "Deserialize::deserialize")]
     #[schema(required = true, pattern = r"^[a-z][a-z0-9_]{0,79}$")]
     reason: Option<String>,
@@ -237,6 +238,8 @@ impl AccountStrategies {
                         choice.is_none_or(|s| &s.instrument == v && s.inputs == r.inputs)
                     })
                     && r.reason.as_deref().is_none_or(reason)
+                    && (r.reason.as_deref() != Some("commission_over_reserve")
+                        || matches!(r.status, AccountStrategyStatus::ReconcileRequired))
                     && timestamp(&r.at_ns)
                     && r.signal_ns.as_deref().is_none_or(timestamp)
                     && r.held.is_none_or(|n| n <= MAX_EXACT_INTEGER)

@@ -198,6 +198,8 @@ finance 未发布已批准计划（缺少 `read-v1.json` 或许可不满足本�
 - `strategies` 最多 512 项。Paper 和 Live 共用同一个目录，包含已选回测（`lab`）、独立批准的声明（`declaration`）和分钟计划（`minute`）。同时核对 `strategy_id`、`strategy_version`、`strategy_digest`。回测的摘要为 `run_id`，同一版本可并存不同参数，`active` 仅表示当前预览。撤销一个摘要不影响其他摘要。检查目标 `instrument`、全部 `inputs`、`frequency` 与可能为空的 `holding_bars`，通过[原有账户控制接口](#多账户虚拟子账户父子双层风控与三级停发新单围栏)预检、绑定或换绑后刷新详情。每个通道由持有者单独授权和启用。
 - `receipts` 最多 512 项。仅当 `channel`、`account_id`、`sub_account_id`、上述三元组及整数 `binding_revision` 全部吻合才展示在当前绑定下。保留未知的 `reason` 机器码并提示核实。按 UTC 纳秒文本 `at_ns`、`signal_ns` 标注时效，`held` 与 `target` 为整股数，`stop_price` 为精确十进制文本。缺失值保留 `null`。未解析标的时 `inputs` 为空。
 - `disabled`、`signal_only`、`waiting`、`holding`、`blocked` 与 `reconcile_required` 分别表示停用、仅观察、等待、持有、受阻与待对账。`submitted` 表示已提交，`ioc_remainder_cancelled` 表示余量已撤销，`filled` 表示全部成交。回执记录观察时的状态。当前许可、真实持仓和成交仍需查主机授权与对应账户账本。研究计划始终只读。
+- 实际佣金超过预留时，已入账的成交返回 `status=reconcile_required` 和 `reason=commission_over_reserve`。先核对成交、费用与资金，再重新授权。缺少佣金等情况仍按普通待对账处理，不能把缺失值当成零或重发旧单。
+- 受阻时，`invalid_fee_reserve` 和 `insufficient_cash` 表示费用预留无效或资金不足。`wrong_quote_source`、`quote_changed`、`quote_changed_before_send` 表示行情来源不符或报价已变。`position_changed` 和 `stale_signal_before_send` 表示持仓已变或发单前信号过期。
 
 ### 历史独立执行窗口
 

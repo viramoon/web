@@ -125,12 +125,32 @@ async fn account_strategies_preserve_exact_runs_and_distinct_account_observation
         ("submitted", json!("ioc_remainder_cancelled")),
         ("filled", json!("stop_loss")),
         ("blocked", json!("stale_quote")),
+        ("blocked", json!("invalid_fee_reserve")),
+        ("blocked", json!("insufficient_cash")),
+        ("blocked", json!("wrong_quote_source")),
+        ("blocked", json!("quote_changed")),
+        ("blocked", json!("quote_changed_before_send")),
+        ("blocked", json!("position_changed")),
+        ("blocked", json!("stale_signal_before_send")),
+        ("reconcile_required", json!("commission_over_reserve")),
         ("waiting", json!("waiting_for_bar")),
         ("reconcile_required", json!("another_known_reason")),
+        ("reconcile_required", json!("reconcile_required")),
         ("disabled", Value::Null),
     ] {
         page["receipts"][0]["status"] = json!(status);
         page["receipts"][0]["reason"] = reason;
+        if page["receipts"][0]["reason"] == "reconcile_required" {
+            // Restarted workers can report a reconciliation reason without
+            // knowing the current holdings or the target in either account.
+            page["receipts"][1]["status"] = json!("reconcile_required");
+            page["receipts"][1]["reason"] = json!("commission_over_reserve");
+            for row in page["receipts"].as_array_mut().unwrap() {
+                for key in ["held", "target", "stop_price"] {
+                    row[key] = Value::Null;
+                }
+            }
+        }
         if status == "disabled" {
             // An old observation can outlive approval. Never replace it by
             // the remaining same-name strategy or the other account's result.
@@ -225,6 +245,7 @@ async fn account_strategy_wire_rejects_unverifiable_or_private_data() {
         ("/receipts/0/instrument", Value::Null),
         ("/receipts/0/status", json!("simulated")),
         ("/receipts/0/reason", json!("PRIVATE_ERROR: path")),
+        ("/receipts/0/reason", json!("commission_over_reserve")),
         ("/receipts/0/at_ns", json!("01")),
         ("/receipts/0/signal_ns", json!(1789000000000000000_u64)),
         ("/receipts/0/held", json!(-1)),
