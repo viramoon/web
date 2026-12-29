@@ -2,11 +2,11 @@
 //! lineage graph, and Colab / 24h research node compute capacity summaries.
 //! Never reads research-node secrets, raw private trade files, or host filesystem paths.
 
+use super::evidence::Exact;
 use super::*;
 use crate::finance::Fault;
 use axum::extract::RawQuery;
 use finance_client::{apis::research_index_api, models};
-use rust_decimal::Decimal;
 use std::collections::BTreeSet;
 
 pub(crate) const RESEARCH_CATALOG: &str = "/api/v1/research/catalog";
@@ -107,7 +107,7 @@ fn valid_revision_tag(s: &str) -> bool {
         .all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
 }
 
-pub(super) fn valid_pinned_version(version: &str) -> bool {
+pub(crate) fn valid_pinned_version(version: &str) -> bool {
     !version.is_empty()
         && !is_mutable_version_alias(version)
         && (is_pos_int_digits(version) || valid_semver(version) || valid_revision_tag(version))
@@ -199,33 +199,12 @@ pub(super) fn valid_safe_relpath(p: &str) -> bool {
     })
 }
 
-pub(super) fn exact_decimal(s: &str) -> Option<Decimal> {
-    let body = s.strip_prefix('-').unwrap_or(s);
-    if body.is_empty() {
-        return None;
-    }
-    let (whole, frac) = match body.split_once('.') {
-        Some((w, f)) => {
-            if f.is_empty() || f.len() > 32 || !f.bytes().all(|b| b.is_ascii_digit()) {
-                return None;
-            }
-            (w, f)
-        }
-        None => (body, ""),
-    };
-    if whole.is_empty()
-        || whole.len() > 48
-        || (whole.len() > 1 && whole.starts_with('0'))
-        || !whole.bytes().all(|b| b.is_ascii_digit())
-    {
-        return None;
-    }
-    let _ = frac;
-    Decimal::from_str_exact(s).ok()
+pub(super) fn exact_decimal(s: &str) -> Option<Exact<'_>> {
+    Exact::research(s)
 }
 
 pub(super) fn exact_nonnegative(s: &str) -> bool {
-    exact_decimal(s).is_some_and(|d| d >= Decimal::ZERO)
+    exact_decimal(s).is_some_and(|d| d >= Exact::ZERO)
 }
 
 pub(super) fn valid_object_ref(r: &models::ResearchObjectRef) -> bool {
@@ -243,6 +222,9 @@ pub(super) fn valid_license(lic: &models::ResearchLicenseSummary) -> bool {
 }
 
 fn valid_metadata(meta: &models::ResearchArtifactMetadata) -> bool {
+    if !super::evidence::gaps(meta.gap_spans.as_deref(), 4096, |_, _| true) {
+        return false;
+    }
     if let Some(src) = opt(&meta.source_reference)
         && (src.source_ref.is_empty()
             || src.source_ref.starts_with('/')
@@ -283,7 +265,7 @@ fn valid_metadata(meta: &models::ResearchArtifactMetadata) -> bool {
             .into_iter()
             .filter_map(opt)
         {
-            if !exact_decimal(val).is_some_and(|d| d >= Decimal::ZERO && d <= Decimal::ONE) {
+            if !exact_decimal(val).is_some_and(|d| (Exact::ZERO..=Exact::ONE).contains(&d)) {
                 return false;
             }
         }
@@ -338,6 +320,18 @@ fn valid_envelope(env: &models::ResearchEnvelopeView) -> bool {
             .all(|inst| valid_public_instrument(inst))
 }
 
+fn may_display(e: &models::ResearchEnvelopeView) -> bool {
+    let now = chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default();
+    let l = &e.license;
+    e.visibility_partition == "dev"
+        && matches!(e.quality_status.as_str(), "verified" | "synthetic")
+        && e.review_state != "revoked"
+        && e.as_of_ns <= now
+        && l.display_allowed
+        && !l.revoked.unwrap_or(false)
+        && opt(&l.expires_at_ns).is_none_or(|&end| end > now)
+}
+
 fn valid_catalog_item(item: &models::ResearchCatalogItem) -> bool {
     valid_envelope(&item.envelope)
         && item.dependencies.iter().all(valid_object_ref)
@@ -347,7 +341,7 @@ fn valid_catalog_item(item: &models::ResearchCatalogItem) -> bool {
             .legacy_aliases
             .iter()
             .all(|a| !a.is_empty() && !a.starts_with('/') && !a.contains('\\') && !a.contains(".."))
-        && opt(&item.metadata).is_none_or(|m| valid_metadata(m))
+        && opt(&item.metadata).is_none_or(|m| may_display(&item.envelope) && valid_metadata(m))
 }
 
 fn valid_offset_cursor(cursor: &str) -> bool {
@@ -486,7 +480,7 @@ pub(super) async fn catalog(
     {
         Ok(p) => p,
         Err(fault) if fault.status == StatusCode::BAD_REQUEST => return invalid_query(),
-        Err(fault) => return fault.into_response(),
+        Err(fault) => return unavailable(fault),
     };
     if !q.matches(&page) {
         return Fault::invalid_response().into_response();
@@ -506,6 +500,50 @@ pub(super) struct ResearchLineageQuery {
     limit: Option<u16>,
 }
 
+fn metrics(n: &models::ResearchLineageNeighbor) -> bool {
+    let m = opt(&n.metadata);
+    let summary = m.and_then(|m| opt(&m.validation_and_holdout));
+    let metric = opt(&n.primary_metric);
+    let validation = opt(&n.validation_score);
+    let deflated = opt(&n.deflated_score);
+    let gaps = opt(&n.gap_count);
+    let weight = opt(&n.combination_weight);
+    if m.is_none()
+        && metric.is_none()
+        && validation.is_none()
+        && deflated.is_none()
+        && gaps.is_none()
+        && weight.is_none()
+    {
+        return true;
+    }
+    !n.tainted_license
+        && opt(&n.envelope).is_some_and(|e| may_display(e))
+        && metric.is_none_or(|v| {
+            valid_source_slug(v) && summary.and_then(|s| opt(&s.primary_metric)) == Some(v)
+        })
+        && validation.is_none_or(|v| {
+            exact_decimal(v).is_some() && summary.and_then(|s| opt(&s.validation_score)) == Some(v)
+        })
+        && deflated.is_none_or(|v| {
+            exact_decimal(v).is_some()
+                && summary.and_then(|s| opt(&s.multiple_testing_deflated_score)) == Some(v)
+        })
+        && gaps.is_none_or(|&v| {
+            v <= MAX_SAFE_INT
+                && m.and_then(|m| m.data_gaps.as_ref()).is_some_and(|entries| {
+                    !entries.is_empty()
+                        && entries
+                            .iter()
+                            .try_fold(0u64, |sum, g| sum.checked_add(g.count))
+                            == Some(v)
+                })
+        })
+        && weight.is_none_or(|v| {
+            matches!(n.relation.as_str(), "depends_on" | "consumed_by")
+                && exact_decimal(v).is_some()
+        })
+}
 fn valid_neighbor(n: &models::ResearchLineageNeighbor) -> bool {
     n.distance >= 1
         && matches!(
@@ -515,6 +553,7 @@ fn valid_neighbor(n: &models::ResearchLineageNeighbor) -> bool {
         && valid_object_ref(&n.object_ref)
         && opt(&n.envelope).is_none_or(|e| valid_envelope(e) && e.object_ref == n.object_ref)
         && opt(&n.metadata).is_none_or(|m| valid_metadata(m))
+        && metrics(n)
 }
 
 impl ResearchLineageQuery {
@@ -611,7 +650,7 @@ pub(super) async fn lineage(
                     "object_ref_digest_mismatch",
                     "Registered ObjectRef digest does not match requested digest",
                 ),
-                _ => fault.into_response(),
+                _ => unavailable(fault),
             };
         }
     };
@@ -621,9 +660,75 @@ pub(super) async fn lineage(
     Json(resp).into_response()
 }
 
+fn unavailable(fault: Fault) -> Response {
+    match fault.status {
+        StatusCode::FORBIDDEN => api_error(
+            fault.status,
+            "research_display_denied",
+            "Research display is not authorised",
+        ),
+        s if s.is_client_error() => Fault::invalid_response().into_response(),
+        _ => fault.into_response(),
+    }
+}
+
+fn timestamp(s: &str) -> Option<i64> {
+    chrono::DateTime::parse_from_rfc3339(s)
+        .ok()
+        .map(|v| v.timestamp())
+}
+
+fn active(resp: &models::ResearchCapacityResponse) -> bool {
+    let now = chrono::Utc::now().timestamp();
+    let recent = |time: i64| (now - 300..=now + 5).contains(&time);
+    let current = opt(&resp.observed_at)
+        .and_then(|v| timestamp(v))
+        .is_some_and(recent);
+    let valid = |rows: &[models::ActivePlanBinding]| {
+        current
+            && rows.len() <= 1024
+            && rows.iter().all(|b| {
+                hex64(&b.plan_digest)
+                    && matches!(
+                        b.active_venue_tier.as_str(),
+                        "CPU" | "T4" | "L4" | "A100" | "H100"
+                    )
+                    && (1..=32).contains(&b.shard_count)
+                    && b.lease_expires_at > now
+                    && b.lease_expires_at <= now + 86405
+            })
+    };
+    let d = &resp.dispatcher;
+    let sessions = d.active_plans.as_deref().unwrap_or_default();
+    if !sessions.is_empty()
+        && (!valid(sessions)
+            || resp.state != models::CapacitySnapshotState::Current
+            || !matches!(
+                d.status,
+                models::DispatcherStatus::Running | models::DispatcherStatus::Attention
+            )
+            || sessions.iter().map(|b| b.shard_count).sum::<u32>() > d.active_colab_sessions)
+    {
+        return false;
+    }
+    resp.nodes.iter().all(|node| {
+        let rows = node.active_plans.as_deref().unwrap_or_default();
+        rows.is_empty()
+            || (valid(rows)
+                && node.state == models::ResearchNodeState::Running
+                && node.verification_mode == models::NodeVerificationMode::HardwareVerified
+                && timestamp(&node.verified_at).is_some_and(recent)
+                && opt(&node.expires_at)
+                    .and_then(|v| timestamp(v))
+                    .is_some_and(|ts| ts > now)
+                && rows.iter().all(|b| b.active_venue_tier == node.gpu_tier))
+    })
+}
+
 fn valid_capacity(resp: &models::ResearchCapacityResponse) -> bool {
     let d = &resp.dispatcher;
-    if d.active_colab_sessions > d.max_colab_sessions
+    if !active(resp)
+        || d.active_colab_sessions > d.max_colab_sessions
         || d.max_colab_sessions > 1024
         || d.online_research_nodes > 1024
         || d.reaped_orphans > MAX_SAFE_INT
@@ -673,7 +778,7 @@ pub(super) async fn capacity(State(s): State<AppState>, RawQuery(query): RawQuer
                 "Research capacity endpoint accepts no query parameters",
             );
         }
-        Err(fault) => return fault.into_response(),
+        Err(fault) => return unavailable(fault),
     };
     if !valid_capacity(&resp) {
         return Fault::invalid_response().into_response();

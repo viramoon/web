@@ -1,6 +1,9 @@
 //! Check the published view. Finance owns the underlying reports and approvals.
 //! A report reference is not permission to fetch a study or advance its state.
-use super::models;
+use super::{
+    evidence::{Exact, research_label},
+    models,
+};
 use models::FactorState::{
     BacktestSelectable, ObserveOnly, OutOfSampleValidation, Research, ResearchOnly,
 };
@@ -36,7 +39,8 @@ fn valid_change(change: &models::Transition, state: models::FactorState) -> bool
 }
 
 pub(super) fn valid_factor(item: &models::FactorReadItem) -> bool {
-    if !permitted(&item.access)
+    if !series::factor_reference(item)
+        || !permitted(&item.access)
         || item.tradable
         || item.selectable_for_backtest != (item.state == BacktestSelectable)
     {
@@ -51,15 +55,19 @@ pub(super) fn valid_factor(item: &models::FactorReadItem) -> bool {
                 }
                 state = change.current;
             }
-            state == item.state && !factor.data_version.trim().is_empty()
+            // Registered once per version. Legacy definitions omit the
+            // one-session default and retain their original digest.
+            state == item.state
+                && !factor.data_version.trim().is_empty()
+                && factor.approval_horizon != Some(0)
         }
         models::FactorDetails::FactorDetailsOneOf1(_) => item.state == ResearchOnly,
     }
 }
 
-pub(super) fn valid_report(report: &models::FactorEvaluationItem) -> bool {
-    permitted(&report.access) && report.peer_factors.iter().all(|p| permitted(&p.access))
-}
+mod reports;
+mod series;
+pub(super) use reports::{detail_key, valid_report};
 
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -76,22 +84,34 @@ fn opt<T>(v: &Option<Option<T>>) -> Option<&T> {
     v.as_ref().and_then(Option::as_ref)
 }
 
-fn valid_screener_cursor(cursor: &str) -> bool {
+type RankKey<'a> = (u32, &'a str, &'a str, &'a str);
+
+fn rank_key(item: &models::FactorScreenerItem) -> RankKey<'_> {
+    let r = &item.object_ref;
+    (item.rank, &r.id, &r.version, &r.kind)
+}
+
+fn cursor_key(cursor: &str) -> Option<RankKey<'_>> {
     let mut parts = cursor.split('@');
-    let (Some(rank), Some(id), Some(version)) = (parts.next(), parts.next(), parts.next()) else {
-        return false;
-    };
-    // Finance added kind for tied ranks. Read the former three fields too.
-    !rank.starts_with('0')
+    let (rank, id, version) = (parts.next()?, parts.next()?, parts.next()?);
+    // Three-part cursors consumed both kinds at a tied rank. New cursors
+    // distinguish the definition from its separately published panel.
+    let kind = parts.next().unwrap_or("factor_panel");
+    (!rank.starts_with('0')
         && rank.bytes().all(|b| b.is_ascii_digit())
-        && rank.parse::<u32>().is_ok()
         && super::lineage::valid_object_id(id)
         && super::lineage::valid_pinned_version(version)
-        && matches!(
-            parts.next(),
-            None | Some("factor_definition" | "factor_panel")
-        )
-        && parts.next().is_none()
+        && matches!(kind, "factor_definition" | "factor_panel")
+        && parts.next().is_none())
+    .then_some((rank.parse().ok()?, id, version, kind))
+}
+
+fn valid_screener_cursor(cursor: &str) -> bool {
+    cursor_key(cursor).is_some()
+}
+
+fn bounded_score(s: &str) -> bool {
+    Exact::research(s).is_some_and(|d| (Exact::MINUS_ONE..=Exact::ONE).contains(&d))
 }
 
 impl FactorScreenerQuery {
@@ -115,11 +135,32 @@ impl FactorScreenerQuery {
     }
 
     fn matches(&self, page: &models::FactorScreenerResponse) -> bool {
-        use rust_decimal::Decimal;
+        let Some(now) = chrono::Utc::now().timestamp_nanos_opt() else {
+            return false;
+        };
         let limit = usize::from(self.limit.unwrap_or(50));
         if page.schema_version != 1
             || page.items.len() > limit
-            || opt(&page.next_cursor).is_some_and(|cursor| !valid_screener_cursor(cursor))
+            || page
+                .items
+                .windows(2)
+                .any(|p| rank_key(&p[0]) >= rank_key(&p[1]))
+            || self
+                .after
+                .as_deref()
+                .and_then(cursor_key)
+                .zip(page.items.first())
+                .is_some_and(|(after, first)| rank_key(first) <= after)
+            || opt(&page.next_cursor).is_some_and(|cursor| {
+                let Some((rank, id, version, kind)) = cursor_key(cursor) else {
+                    return true;
+                };
+                page.items.last().is_none_or(|item| {
+                    let last = rank_key(item);
+                    (last.0, last.1, last.2) != (rank, id, version)
+                        || (cursor.matches('@').count() == 3 && last.3 != kind)
+                })
+            })
         {
             return false;
         }
@@ -141,21 +182,30 @@ impl FactorScreenerQuery {
                 || self
                     .review_state
                     .is_some_and(|expected| item.review_state != expected)
-                || item.title.trim().is_empty()
+                || !research_label(&item.title, 160)
                 || !super::lineage::valid_study_digest(&item.study_digest)
                 || !super::lineage::valid_license(&item.access)
                 || !item.access.display_allowed
                 || item.access.revoked.unwrap_or(false)
-                || [&item.rank_ic, &item.icir, &item.net_return, &item.turnover]
+                || opt(&item.access.expires_at_ns).is_some_and(|expiry| *expiry <= now)
+                || !bounded_score(&item.rank_ic)
+                || [&item.icir, &item.net_return]
                     .into_iter()
                     .any(|v| super::lineage::exact_decimal(v).is_none())
                 || !super::lineage::exact_nonnegative(&item.turnover)
                 || opt(&item.gross_return)
                     .is_some_and(|v| super::lineage::exact_decimal(v).is_none())
-                || opt(&item.max_pairwise_corr).is_some_and(|v| {
-                    super::lineage::exact_decimal(v).is_none_or(|d| d.abs() > Decimal::ONE)
+                || opt(&item.max_pairwise_corr).is_some_and(|v| !bounded_score(v))
+                || opt(&item.coverage_ratio).is_some_and(|v| {
+                    Exact::research(v).is_none_or(|d| !(Exact::ZERO..=Exact::ONE).contains(&d))
                 })
-                || opt(&item.coverage_ratio).is_some_and(|v| !super::lineage::exact_nonnegative(v))
+                || item.applicability_bounds.horizon_bars == 0
+                || !super::lineage::valid_source_slug(&item.applicability_bounds.universe_id)
+                || self.universe.as_ref().is_some_and(|requested| {
+                    &item.applicability_bounds.universe_id != requested
+                        && item.universes.as_ref().is_none_or(Vec::is_empty)
+                })
+                || !matches!(item.dataset_window.bar_frequency.as_str(), "1d" | "1m")
                 || item.dataset_window.start.trim().is_empty()
                 || item.dataset_window.end.trim().is_empty()
                 || item.dataset_window.start > item.dataset_window.end
@@ -182,8 +232,9 @@ impl FactorScreenerQuery {
                                 .universe
                                 .as_ref()
                                 .is_none_or(|expected| &u.id == expected)
-                            && !u.label.trim().is_empty()
+                            && research_label(&u.label, 160)
                             && u.rows.len() <= 512
+                            && series::section(u)
                             && u.rows.iter().all(|row| {
                                 seen_inst.insert(row.instrument.as_str())
                                     && super::lineage::valid_public_instrument(&row.instrument)
@@ -192,7 +243,7 @@ impl FactorScreenerQuery {
                                         .is_none_or(|v| super::lineage::exact_decimal(v).is_some())
                                     && opt(&row.percentile).is_none_or(|p| {
                                         super::lineage::exact_decimal(p).is_some_and(|d| {
-                                            d >= Decimal::ZERO && d <= Decimal::ONE_HUNDRED
+                                            (Exact::ZERO..=Exact::HUNDRED).contains(&d)
                                         })
                                     })
                                     && [&row.return_5d_percent, &row.return_20d_percent]
@@ -259,7 +310,7 @@ pub(super) async fn screener(
     {
         Ok(p) => p,
         Err(fault) if fault.status == StatusCode::BAD_REQUEST => return invalid_query(),
-        Err(fault) => return fault.into_response(),
+        Err(fault) => return super::factor_failure(fault, false),
     };
     if !q.matches(&page) {
         return crate::finance::Fault::invalid_response().into_response();

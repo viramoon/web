@@ -261,9 +261,15 @@ pub async fn subaccount_bind_profile_or_strategy(
 pub async fn subaccount_entity_detail(
     configuration: &configuration::Configuration,
     account_id: &str,
+    daily_sub_account_id: Option<&str>,
+    daily_after: Option<&str>,
+    daily_limit: Option<u32>,
 ) -> Result<models::EntityAccountDetail, Error<SubaccountEntityDetailError>> {
     // add a prefix to parameters to efficiently prevent name collisions
     let p_path_account_id = account_id;
+    let p_query_daily_sub_account_id = daily_sub_account_id;
+    let p_query_daily_after = daily_after;
+    let p_query_daily_limit = daily_limit;
 
     let uri_str = format!(
         "{}/api/v1/accounts/subaccounts/{account_id}",
@@ -272,6 +278,15 @@ pub async fn subaccount_entity_detail(
     );
     let mut req_builder = configuration.client.request(reqwest::Method::GET, &uri_str);
 
+    if let Some(ref param_value) = p_query_daily_sub_account_id {
+        req_builder = req_builder.query(&[("daily_sub_account_id", &param_value.to_string())]);
+    }
+    if let Some(ref param_value) = p_query_daily_after {
+        req_builder = req_builder.query(&[("daily_after", &param_value.to_string())]);
+    }
+    if let Some(ref param_value) = p_query_daily_limit {
+        req_builder = req_builder.query(&[("daily_limit", &param_value.to_string())]);
+    }
     if let Some(ref user_agent) = configuration.user_agent {
         req_builder = req_builder.header(reqwest::header::USER_AGENT, user_agent.clone());
     }

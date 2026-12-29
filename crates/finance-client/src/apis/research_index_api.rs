@@ -18,6 +18,7 @@ use serde::{de::Error as _, Deserialize, Serialize};
 #[serde(untagged)]
 pub enum FactorScreenerError {
     Status400(models::ErrorBody),
+    Status403(models::ErrorBody),
     Status500(models::ErrorBody),
     UnknownValue(serde_json::Value),
 }

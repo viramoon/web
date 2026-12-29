@@ -13,6 +13,8 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ResearchNodeCapacityView {
+    #[serde(rename = "active_plans", skip_serializing_if = "Option::is_none")]
+    pub active_plans: Option<Vec<models::ActivePlanBinding>>,
     #[serde(
         rename = "cuda_version",
         default,
@@ -65,6 +67,7 @@ impl ResearchNodeCapacityView {
         vram_mb: u64,
     ) -> ResearchNodeCapacityView {
         ResearchNodeCapacityView {
+            active_plans: None,
             cuda_version: None,
             expires_at: None,
             free_vram_mb: None,

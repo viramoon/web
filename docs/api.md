@@ -70,6 +70,7 @@ GET /api/v1/backtests/sample 使用锁定版本的 finance 客户端转发回测
 - `GET /api/v1/accounts` 返回已配置的各账户和资料时间，支持 `account` 本地别名筛选。模式、资产类别、账户性质与结算币种分别保留。账户摘要包括净权益、余额、持仓、保证金、历史、按维度统计、资金与费用、对账差异和缺失原因。仅汇总可比范围，实盘与试跑、不同货币分别查看。无来源时 state 为 disconnected。来源存在时，各账户单独标注 ready、stale 或 error。错误时允许附上一次成功值，不能将其当作最新余额。
 - `GET /api/v1/accounts/activity` 需要 `account` 与 `kind`。trade 为 FIFO 匹配批次，fill 为成交，flow 为资金流水，group 为显式标注的组合，order 为 Paper 核验。以 UTC 毫秒 `from_ms`（含）、`until_ms`（不含）、`symbol`、`strategy`、`group_id` 筛选。时间和事件号降序。保持筛选条件并将 next_cursor 原样传回 cursor，limit 为 1～100，默认 50。明细缺失或未启用时为 404。客户端必须核对总览与明细中的账户别名及 `view_id`。后者是本地随机标识，切换同名账户的账本或配置后会变化。
 - `GET /api/v1/portfolio` 兼容单账户组合与风险视图。多账户时用 `account` 显式选择，无选择时返回 account_selection_required。未接入时为 account_source_unconfigured。失效、过期或缺少必要余额为 account_unavailable。所有这些响应均为 200 和 disconnected。缺数据的场景请在总览核对状态与最后快照。
+- `history` 和 `snapshot.equity_history` 按估值时刻升序。每个账户最多保留 1,500 个读数，同一 UTC 日可有多次估值。组合仅投影有权益值的点。`net_cash_flow` 为本段经核对的外部净流量，入金为正。`twr_return_pct` 是从首个估值开始几何链接的累计时间加权收益百分数。两个值都按上游精确文本返回，未知时留空，不能用相邻权益差推断。
 - 非法查询返回 400，权限失败返回 401 或 403。上游响应格式、账户、过滤结果错误返回 502，不可达或超时分别返回 503、504。账户读取有独立熔断器，禁用代理、跳转和应用重试，不转发上游错误正文。
 
 `state: available` 的快照契约包含已估值时刻、账户交易日、净权益、现金及保证金、当日及累计的已实现和未实现盈亏，以及按时间升序的净权益历史。持仓含带符号数量、成本、价格、市值、权重和盈亏，并按资产类别和行业提供敞口。账户金额、金额敞口和盈亏使用账户本位币；单价使用标的报价币。权重以账户权益百分比表示，方向由符号区分。不可用值以 `null` 表示，零保留为十进制零。期权 Greeks 属于可选数据，只有授权上游提供单合约值时才可附带。所有交易数值使用精确十进制字符串。
@@ -87,6 +88,8 @@ GET /api/v1/backtests/sample 使用锁定版本的 finance 客户端转发回测
 
 - `GET /api/v1/accounts/subaccounts/audit`：只读执行控制审计台账，见下文[审计台账读取](#审计台账读取)。路径段 `audit` 为保留字，不能作为 `{account_id}` 读取。
 
+配套版本的 Finance 对虚拟子账户启用和策略换绑要求明确确认绑定修订。旧请求缺少确认字段时会被拒绝。网关不会用最新读取的版本或摘要冒充持有者确认。先查详情，核对 `binding_revision`、`strategy_version_ref`、`strategy_digest` 及适用的 `pending_strategy_ref`、`pending_strategy_digest`。在使用支持完整确认的配套版本前不要反复提交。关闭、降为仅信号及停发新单仍使用各自原有的权限检查。
+
 每次受控写请求先在 PostgreSQL `app.subaccount_execution_audit` 追加 `intent`，结算后追加最终状态、版本与确认元数据。相同 `Idempotency-Key` 与相同载荷在已成功结算后重放原结果而不重复调用上游；不同目标或载荷复用同一幂等键返回 `409 idempotency_key_conflict`。若上游写超时，网关记录 `timeout_unknown` 并返回 `504 finance_timeout` 与明确回读路径；调用方应先读取 `GET /api/v1/accounts/subaccounts/{account_id}`（或总览）核实状态，且同键重试时网关也会先回读上游实际状态，回读失败不会再次提交，回读成功后由同一幂等键串行决定是否重试。比例分配按 Finance 的资金和最小单位精确向下取整。能核实已落账并恢复完整结果时，追加 `reconciled` 后返回 `200`。若策略切换状态已有变化或已观察到目标围栏状态，缺少原始回执时返回 `409`，应核对详情和在途单。相同键的冲突记录不覆盖原结果。
 
 执行模式重放也要重新核对当前确认。若资本等字段已变化，返回 `409 confirmation_mismatch`，保留原操作终态和回执。核对再次一致时可同键重放。绑定回执恢复仅核实并返回原请求指定的字段，未提交的策略或风控字段仍为 `null`。
@@ -98,6 +101,10 @@ GET /api/v1/backtests/sample 使用锁定版本的 finance 客户端转发回测
 账户总览在任一端关闭时返回 `disconnected` 和空列表。双端启用但没有实体或筛选未命中时返回 `unconfigured` 和空列表，保留仍生效的全局围栏。仅 `available` 携带实体。总览按唯一别名校验全部实体，保留响应体字节限制。状态与内容冲突、重复账户、筛选不符或围栏无效返回 `502 finance_invalid_response`。
 
 未成交信号使用 `hypothetical_unfilled`，兼容旧拼写 `hypothetical`。该桶不得包含实际成交或已实现收益。缺失报价、费用或已实现收益分别由 Finance 标为 `missing_quote`、`missing_fee`、`missing_realized_pnl`。所有 `unknown` 归因均须附原因且已实现净额为空，缺失不补零。旧版 Finance 如仍在未知状态返回净额或省略原因，网关继续拒绝该响应，需配套升级 Finance。
+
+实体详情的 `daily_attribution_series` 只列实际发生事件的 UTC 日期和子账户。每天独立保留假设信号、回测、模拟、Paper 和 Live 五桶，未实现盈亏不按日期摊派。迟到记录会更正原日期。累计 `attribution` 不随日序列筛选变化。
+
+只读查询 `daily_limit` 为 1 至 1,500，默认 1,500。`daily_sub_account_id` 可指定单个子账户别名。首页返回最近一批，每页按日期与子账户升序排列。保留筛选并将 `daily_attribution_next_cursor` 原样 URL 编码传回 `daily_after`，向更早的记录续读。同一日期可能跨页。无别名代表实体自身，不能和其他子账户合并。切换实体或别名时重置游标。
 
 #### 审计台账读取
 
@@ -176,6 +183,7 @@ finance 未发布已批准计划（缺少 `read-v1.json` 或许可不满足本�
 | --- | --- | --- |
 | GET `/api/v1/strategy-lab` | 读取 `strategy-lab.v1` 目录、数据区间、各版策略的参数及可用状态 | 数据缺失时查看 `dataset` 和策略的 `ready`。核对版本、因子顺序及 `best` 与 `active` 对应的运行摘要 |
 | GET `/api/v1/strategy-lab/studies` | 读取已发布的研究问题、轮次、验证结果、证据和模型摘要 | 按轮次摘要核对预期、方法、反例及前后轮关联，空列表表示尚无记录 |
+| GET `/api/v1/strategy-lab/study-curve` | 按当前课题、轮次、完整摘要和试验索引取已复核的增强曲线 | 核对 `curve_digest`、方案、原始点数、验证分界和预览点 |
 | GET `/api/v1/strategy-lab/feedback` | 汇总框架、数据核查与纯行情请求进度 | 核对仍受阻、已续做、计划期限和已验证的交易日数 |
 | POST `/api/v1/strategy-lab/backtest` | 提交 `strategy_id`、`version` 与完整 `config`，只用主机已配置的数据 | 核对 `run_id`、原参数、指标、因子五分组和验证段夏普。缺失指标为 `null` |
 | POST `/api/v1/strategy-lab/activate` | 对用户选定的版本和 `run_id` 显式确认，启用本机信号 | 返回 `active`，重新读取目录核对当前 `run_id` |
@@ -184,7 +192,7 @@ finance 未发布已批准计划（缺少 `read-v1.json` 或许可不满足本�
 | POST `/api/v1/strategy-lab/execution/start` | 确认启动主机已核准的绑定 | 检查 `enabled` 与新的 `binding_revision`。等到执行进程生成回执后再核对成交 |
 | POST `/api/v1/strategy-lab/execution/stop` | 确认停止后续执行 | 核对 `enabled=false`，如需对账则由持有者处理未决订单和持仓 |
 
-八个接口成功均为 200。仅研究记录允许一个分页游标，其余接口拒绝查询参数。五项写入复用管理写限流，必须提交 JSON 和唯一的 `Idempotency-Key` 请求头（1 至 128 个可见 ASCII 字符）。Cookie 写入还须附同源 `Origin` 与 `X-CSRF-Token`。同一 Web 进程在 10 分钟内将键绑定到动作和规范化请求，改动请求后复用键返回 409。同一版本的本机信号收到新切换确认后，重放已被取代的旧请求键也返回 409。Web 不缓存授权或回测结果，重试仍由 Finance 根据内容核对运行与当前状态。进程重启后先读目录或执行状态再决定是否重试。
+十个接口成功均为 200。研究记录仅允许一个分页游标，增强曲线要求四项定位参数，其余接口拒绝查询参数。五项写入复用管理写限流，必须提交 JSON 和唯一的 `Idempotency-Key` 请求头（1 至 128 个可见 ASCII 字符）。Cookie 写入还须附同源 `Origin` 与 `X-CSRF-Token`。同一 Web 进程在 10 分钟内将键绑定到动作和规范化请求，改动请求后复用键返回 409。同一版本的本机信号收到新切换确认后，重放已被取代的旧请求键也返回 409。Web 不缓存授权或回测结果，重试仍由 Finance 根据内容核对运行与当前状态。进程重启后先读目录或执行状态再决定是否重试。
 
 本机信号的启用与停用只接受 `strategy_id`、`version`、64 位小写十六进制 `run_id` 和 `confirm: true`。安装方还需允许本机信号。信号与执行分别启停。切换信号不会提交订单、切换账户、申请 Paper 或 Live 权限。接口不接收路径、脚本、模型文件、行情记录或交易凭据。
 
@@ -193,6 +201,8 @@ finance 未发布已批准计划（缺少 `read-v1.json` 或许可不满足本�
 `armed` 和 `waiting` 表示等待执行。读取 `last_receipt` 中的交易日 `date`、阶段 `phase`、状态 `status` 和纳秒时间文本 `at_ns` 核实结果。`executed` 可能表示已入场并仍在持仓，也可能表示该窗口已结束。模拟结果为 `simulated`，实际 Paper 成交为 `filled`。`unchanged` 表示目标未变化，`pending` 需等待核实，`blocked` 表示条件不满足。停用不撤单、不平仓。遇到 `reconcile_required` 需在主机核对持仓或未决委托，不自动重发。
 
 回测的 `metrics` 是全期统计。`validation_metrics` 单独给出验证期收益、夏普、回撤和交易数，保留负值和十进制精度。`validation_sharpe` 与验证期夏普一致。`training_periods`、`validation_periods` 为训练和验证的日线收益期数，两者相加等于日线数减一。旧版缺少这三项拆分字段时不要用全期数据填补验证期。
+
+直接回测的 `equity_curve` 与 `validation_start` 同时出现时，曲线从全期首根收盘开始，累计收益、回撤初值为零。每条最多 1,500 点，保留验证分界两侧、首尾及完整十进制原文。`total_return` 是全期累计净收益，末点与全期指标相同。`benchmark_return` 是从同一起点买入并持有标的的累计毛收益，缺失时保持空缺。分界处不重算起点。
 
 目录中 `gate_only=true` 的因子只作过滤条件，不决定方向。每个因子可返回 `cutpoints`。四个十进制字符串依次对应训练段的第 20、40、60、80 百分位，按非递减顺序排列。验证段沿用这些边界，等于边界的观测归入左侧分组。重复的边界可能产生空组。旧结果未提供该字段时只显示五组统计，不反推边界。
 
@@ -206,13 +216,15 @@ finance 未发布已批准计划（缺少 `read-v1.json` 或许可不满足本�
 
 `lab-feedback.v1` 按课题和轮号统计轮次。同轮可同时含中断记录和完成记录，分别核查框架、数据。未核查、受阻、发现问题、通过、已续做的合计应等于记录数的两倍。后续记录确认该轮能继续时，原中断标为已续做，问题是否修复仍需核对。按类别及问题码合并相同问题，无码时按规范化描述归组。先列仍受阻和反复出现的问题，每组显示影响较大的状态，最多列 12 条来源，仅本机匹配的 SDK 轮次可跳转。详情受 100 组和字节上限约束，总计覆盖全部记录。
 
-最多列出 100 项补采进度，未就绪的优先。核对请求编号、期限、原因及已验证和所需的交易日数。已发布只说明持有机核验完成，研究端还要复验开发数据。反馈关闭或尚未导入时请同时检查 Agent 的本地记录。未配置服务、数据结构异常和权限失效均不能解释成「没有问题」。
+最多列出 100 项补采进度，未就绪的优先。核对请求编号、期限、原因及已验证和所需的交易日数。已发布只说明持有机核验完成，研究端还要复验开发数据。新记录可附 `frequency`、`start_date`、`end_date`、`instrument_count` 和 `source_coverage`。实验室每份行情请求对应一个标的和一个来源，总体仍为 `pending` 且部分已核验时，该来源显示 `partial`。按返回的来源、数量、状态和原因显示，旧记录只有总数时不推测来源。反馈关闭或尚未导入时请同时检查 Agent 的本地记录。未配置服务、数据结构异常和权限失效均不能解释成「没有问题」。
 
 ### 查阅和复跑研究
 
 持有者在策略实验室进入「研究记录」。Web 清空子进程环境并调用 Finance 的 `studies`，首页输入为空对象。按整轮从新到旧分页，每页最多 3 MiB，返回非空的 `next_cursor` 时用 `?cursor=<64 位小写十六进制值>` 请求下一页。旧游标返回 409 时从首页重新核对，不能将变更前后的研究拼接。结果必须符合 `strategy-studies.v1`。每轮的 `registered_at` 是本机登记时间，不能排除研究者此前已看过样本。`data.clock` 为 `public` 时按公开时间回放，可能包含假定的可见时间，`recorded` 表示按记录时间回放。`simulated_colab` 仅表示本地模拟，不构成托管 Colab 的运行证明。
 
-轮次的 `parent` 指向上轮摘要。复核会改变该轮摘要，请重新确认最新版本。每轮可发布最多 24 项证据，仍受单页字节限制。研究可以只提供表、折线、柱形或指标，不要求每项研究都有策略试验。空单元格表示缺失。日期、比例、基点与计数均以文本传输。仅接收受控的证据字段和模型输入、架构、训练截止日与输出用途。未声明的字段、原始交易路径、凭据或模型文件不得通过该接口提供。
+同一课题可跨页，逐页依次保留每一轮。核对 `object_ref` 的 `kind`、`id`、`version` 与 `digest` 四项。课题标识摘要固定在课题头，不能代替具体轮次摘要。目录因子、策略和模型也可提供各自的固定引用。当前启用、可用或最佳运行不参与定义摘要。缺少固定引用时不凭名称认定是同一版本。每轮可提供 `plan_digests` 和 `transfer_requests`，各最多 128 个互异的完整小写十六进制摘要。只按全值与计划或补采请求关联。
+
+轮次的 `parent` 指向上轮摘要。复核会改变该轮摘要，请重新确认最新版本。每轮最多 24 项附表，每项最多 10 列、120 行，受单页字节限制。更长或更宽的附表按说明查看预览，完整内容留在本机 SDK。研究可以只提供表、折线、柱形或指标，不要求每项研究都有策略试验。空单元格表示缺失。日期、比例、基点与计数均以文本传输。仅接收受控的证据字段和模型输入、架构、训练截止日与输出用途。未声明的字段、原始交易路径、凭据或模型文件不得通过该接口提供。
 
 同费率对照通过已有的表格证据交接。配套 Finance 可同时提供「成本敏感性」和「不同成本下的同日收益差」。前者列示各方案单独的累计净收益与风险，后者固定单边费率、信号与结算日，显示主方案减对照的日均净差、近似区间及剔除极端日期后的均值。空值保持缺失。Web 不从抽样曲线反推这些指标，也不接收额外行情数据。旧轮次没有这张表时继续显示已有证据。跨轮对照按名称及有序因子独立匹配。核对「同日配对复核」的说明，了解新增、移除或输入变更的未配对方案。
 
@@ -222,9 +234,17 @@ finance 未发布已批准计划（缺少 `read-v1.json` 或许可不满足本�
 
 模型摘要按训练环境 `venue`、验证期 Huber 损失 `validation_loss` 和损失上限 `loss_limit` 复核 `meets_threshold`。未达到阈值或使用本地模拟环境时仅供研究。达标也不构成执行授权。评分输出以系数加入手工得分，风险上限按波动率缩仓，风险筛选在预测回撤越限时否决，特征输出仅作为因子。
 
+有诊断证据时，`loss_curve` 最多 1,500 个递增训练轮次，末项有验证损失时须与模型摘要一致。`feature_importance` 最多 32 个已声明输入，保留正负贡献。`calibration_bins` 最多 80 组，按输出分别核对样本数及递增预测值。观测均值和预测值使用原目标单位。不从权重、预算或阈值补造诊断。
+
 每轮都需分别填写框架和数据反馈。待核查时不填写结论，核查通过须说明检查内容，发现问题或阻塞须同时给出具体观察、影响及后续处理。存在阻塞时不能保留假设。`failure_count` 记录重试或终止前的失败次数，不包含异常日志。中止的轮次仅保留申请范围及失败说明，不提供验证结果。
 
-试验包含验证期曲线、分段统计、筛选计数和止损笔数。`primary_factor` 必须对应本次输入的精确版本。`horizon_groups` 按训练段边界分组，统计下一期开盘到第 `horizon_days` 期收盘的原始收益。窗口可重叠，不能当作策略回报或独立留出结果。未通过、待复核及证据不足的轮次也可查询。
+旧试验缺少 `result.validation_start` 时，`curve` 仅含验证段预览，最多 120 点。新试验的 `curve` 覆盖全期，若有重复的 `result.equity_curve`，两者必须一致。分钟数据另有纳秒 UTC 时刻 `at`、`start_at`、`validation_start_at` 和 `end_at`，同一日期内按时刻排序。纯事后观察标有 `observations_only=true`，不提供策略试验。
+
+有 `curve_digest` 且轮次已复核时，按需查询 `study-curve`。只传课题 `study`、轮号 `number`（1 至 999999）、该轮 `digest`（64 位小写十六进制）和 `trial`（从 0 起的试验索引，最多 31）。Finance 逐次核对当前许可、轮次和预览点。Web 校验 `strategy-curve.v1` 的定位参数、分界、点数和曲线摘要。增强曲线返回 `min(original_points, 1500)` 点，原始点数为训练与验证期数之和加一。读取端再按当前选中的试验核对标签、摘要、分界、点数和预览，切换会话、课题或轮次后丢弃旧请求结果。旧证据缺失或摘要已变时保留有权读取的预览并提示重新核对。身份或权限失效时撤下相关私有内容。
+
+基准路径需要当前展示许可。上游遮蔽逐点 `benchmark_return` 时仍保留研究摘要、策略净值、原轮次 `digest` 与 `curve_digest`。此时轮次或增强曲线另带 `projection_digest`。核验时仅移除此字段，将其余展示内容按键排序，序列化为紧凑 UTF-8 JSON 并附加换行，取 SHA-256 小写十六进制。受限投影中的每条曲线及重复预览都不得带基准。原摘要用于跳转和绑定，展示摘要不能代替它。若复算许可或依赖身份无法复核，增强曲线仍不可读。权限变化后清除旧基准并重新查询。
+
+`holding_bars` 是持有期，与预测期 `horizon_days` 独立，二者均以行情条数计。验证期数减去缺信号的 `missing_signals` 等于每项因子的五分组样本数之和。到期标签数为 `max(0, periods - horizon_days + 1)`，再减去 `missing_labels` 得到预测分组样本数。缺省按原完整样本核对。试验还提供分段统计、筛选计数和止损笔数。`primary_factor` 必须对应本次输入的精确版本。`horizon_groups` 按训练段边界分组，统计下一期开盘到第 `horizon_days` 期收盘的原始收益。窗口可重叠，不能当作策略回报或独立留出结果。未通过、待复核及证据不足的轮次也可查询。
 
 当前目录和研究快照的 `scope` 标识本次数据登记。仅当当前样本、策略与因子版本匹配且 `replayable=true` 时从历史记录载入参数。回测请求应带目录返回的非空 `scope`，变更后 Finance 拒绝旧值并返回 409。字段允许旧客户端省略，显式传入空值不合法。历史记录本身不会启用信号或执行，用户需单独确认新的回测和后续操作。
 
@@ -279,6 +299,7 @@ finance 返回 `state: unavailable` 和原因时，旧作业、尚无成功结�
 | `GET /strategies/{id}/versions/{version}` | 返回 `StrategyBundlePreview`，按该版本固定的输入元数据编译。未登记时返回 404 |
 | `GET /factors` | 读取 `FactorReadPage`。可按 `factor_id`、`version` 筛选，使用 `limit` 和 `after` 翻页 |
 | `GET /factors/screener` | 读取已发布截面因子排行榜 `FactorScreenerResponse`。支持按 `factor_id`、固定 `version`（拒绝 `latest` 等可变别名）、`review_state`、`universe`、`after`、`limit`（1 至 100）筛选。续页时将 `next_cursor` 原样 URL 编码传入 `after`，兼容 `rank@id@version` 和 `rank@id@version@kind`。研究索引标的最长 32 位，允许下划线。固定版本可含 `0.0.0-rc1` 及长数字修订次段，拒绝裸 `0.0.0`。Rank IC、ICIR、净收益、换手率、覆盖率及各股票池成分分位均为精确十进制字符串，零浮点，且绝不标记为可直接交易 |
+| `GET /factors/correlations` | 按完整 `corr_matrix_ref` 读取已授权的固定版本相关矩阵。行列从 0 起，`row_start` 与 `column_start` 可独立指定，`limit` 默认 32，范围 1 至 64 |
 | `GET /factors/{id}/evaluations` | 读取 `FactorEvaluationPage`。可按 `version` 筛选，使用 `limit` 和 `after` 翻页 |
 | `GET /factors/{id}/evaluations/{evaluation_id}` | 必填查询参数 `version`，返回 `FactorEvaluationDetail`。未发布该版本评价时返回 404 |
 | `GET /research/catalog` | 有界分页读取 `ObjectRef` 统一研究目录 `ResearchCatalogPage`（`limit` 1 至 200，支持按 `kind`、`category`、`id`、`instrument`、`topic`、`quality_status`、`review_state`、`visibility_partition`、时间窗及 `cursor` 筛选），附带结构化假设、公式 DAG、参数、出处、样本区间、数据缺口、相关性块、组合权重及验证/留出元数据 |
@@ -291,9 +312,25 @@ finance 返回 `state: unavailable` 和原因时，旧作业、尚无成功结�
 
 因子页的 `limit` 为 1 至 100，默认 50，`after` 使用上页的 `next_cursor`。目录和评价分页逐项核对请求指定的代号和版本。评价详情核对因子代号、版本与评价编号，返回其他身份的成功响应按 502 处理。发布快照提供 `as_of`、版本、覆盖、许可、成分范围和可用时间规则。没有已发布快照时，列表返回空 `items` 与 `as_of: null`。报告的成本、收益、IC 等精确数值保留十进制字符串，缺失指标保留 `null`。目录按原值返回 `state`、`tradable` 和 `selectable_for_backtest`，`research_only` 只用于研究展示。[web OpenAPI](../openapi/web.openapi.json)
 
+即使当页不足 `limit` 条也要按 `next_cursor` 续页。网关核对目录与评价的顺序、末项游标和引用的同业因子权限。评价 `ic` 的期限是正整数，无需预设期限列表。评价指标沿用 `FactorDecimal` 原文，超过 32 位小数也不截断。
+
+普通因子（`details.kind=factor`）的 `details.approval_horizon` 是首次登记时固定的验收期限，以输入的交易会话计，范围 1 至 4,294,967,295。缺省沿用 1。核对 `object_ref` 时保留原始字段的存在性，从 `details` 仅移除 `history`，再连同 `factor_id` 和 `version` 计算摘要。历史研究分支无此字段。报告仍可展示任意获准的评价期限，不能据此推断通过审批、选择回测或交易的资格。私有原始评价及分块由 Finance 保管，网关仅提供已批准的摘要和序列。
+
+筛选页按名次、对象代号、版本、类型排序，同名次的定义与面板可分在两页。原有三段游标仍能续读。筛选、血缘和容量使用的 `ResearchDecimalText` 最多有 48 位整数和 32 位小数。网关按原始精度核对数值范围，筛选结果含撤销、过期或未获展示授权的条目时拒绝整页。
+
+选择固定的 `factor_id`、`version` 和 `universe` 后再读取截面明细，最多 512 行。新版排行榜只给摘要和空 `rows`，旧快照可能带行。`histogram_bins` 统计完整截面的有效观测，常规 32 箱，各箱左闭右开，末箱含上界。缺观测不补零。常量可能仅有一箱非空，旧版单箱仍可读。
+
+评价的训练和验证窗可有 `rolling_ic_series` 和 `quantile_equity_series`，分别按日期与期限、日期与组号升序。每个期限与每个分组分别保留最近 1,500 个有效点。任一序列被截短时标记 `series_truncated`。留出窗不提供逐点序列。分页可能因响应体积提前结束，单份评价不会被拆开。因子与报告若带 `object_ref`，网关核对类别、代号、固定版本和发布摘要。历史快照缺少引用时保留原始身份，不用裸代号拼装摘要。
+
+矩阵引用按 `fertile://factor_corr_matrix/<id>@<version>#sha256:<64位小写十六进制>` 整体 URL 编码。响应包含固定引用、`factor_count`、全局偏移、`rows`、`columns` 和稀疏 `cells`。只返回上三角有值的单元，行列是全局序号。轴重叠时核对同一版本和摘要。缺失相关性保持未知。许可不足返回 403，指定版本不可用返回 404。
+
+血缘相邻对象可附 `primary_metric`、`validation_score`、`deflated_score`、`combination_weight` 和 `gap_count`。只展示对应对象实际发布的值。依赖的 `metadata.gap_spans` 与行情覆盖的 `gap_spans` 用互不重叠的 UTC 左闭右开区间和原因描述缺口。不要用缺口总数反推具体时段。
+
 ### 研究计划
 
 研究任务唯一投递入口是 Google Drive 的 `research-in`。Web 只提供 `GET /api/v1/research/plans`。GET 和 HEAD 均要求管理员 Bearer 或同源会话，成功和错误响应都带 `Cache-Control: no-store`。未登录返回 401，来源不符返回 403。计划提交返回 405，已移除的预览、控制路径返回 404。网关不会向 Finance 发送这些写请求。
+
+可按 `schema`、外层 `state` 和 `study_id` 组合筛选。`limit` 为 1 至 64，默认 64。将上页 `next_cursor` 原样传给 `after`，更换条件时重新开始。`StudyEntry` 可另带 `title`、`hypothesis_summary`、`study_id`、`round_number`、`parent_plan_digest` 和 `object_ref`。同一课题可跨页，按完整计划摘要区分各轮和请求。这些外层字段不参与重写声明或计算原计划摘要。
 
 `StudyIndex.items` 最多 64 条。读取不触发补数、同步或启动会话，也不访问任务载荷、云盘凭据、行情库或私有报告。网关核验每条 `plan.canonical` 的规范 JSON 和 SHA-256 小写十六进制摘要 `plan.digest`。每条上限为 16 KiB，历史矩阵任务 `research.v4` 上限为 64 KiB。嵌套的 `StudyPreview` 仅描述只读计划。
 
@@ -302,6 +339,10 @@ finance 返回 `state: unavailable` 和原因时，旧作业、尚无成功结�
 | `colab-task.v1` | `plan.research_id` 为任务名。用规范文本内的 `manifest_sha256` 唯一定位原始任务，同名冲突可同时显示。进度必填，`state` 与 `progress.status` 一致。按任务锁定版本和[阶段与计数](studies.md#核对-drive-任务)核对补数来源、云端和 Colab 状态。可选回执仅含摘要 |
 | `research.v2` 和 `research.v3` | 按研究代号和版本定位。保留日线 19 字段以及[七种历史事件模板](studies.md#为真实数据确认映射)的 30 字段。费用、UTC 纳秒和统计小数保留原始十进制文本 |
 | `research.v4` | 四类矩阵或 GPU 研究保留固定版本的 `ObjectRef`，核对可选的 `schema_version`、`task_type`、`request_id`、`lifecycle_stage`。费用、容差和算力额度保留原始十进制文本 |
+
+`stage_timestamps` 按完成顺序列出已知阶段的 UTC 秒，`held_reasons` 仅含受限原因代码。矩阵进度可带 `completed_shards`、`total_shards`、`failed_shards` 和租约中的 `active_venue_tier`、`lease_expires_at`。容量接口中的调度器与已验证节点按 `active_plans[].plan_digest` 关联实际租约，按资源档位和到期时刻分别计分片。缺少当前证据或租约过期时，不从历史阶段推测正在运行的设备。
+
+`observed_trials` 表示实际观测试验数，最多 4,096，与 `accepted` 数量一致且不超过搜索预算。矩阵结果可带 `trial_score_histogram`、`top_trials`（最多 16 项）和 `loss_curve`。分箱和损失采用 `TrialDecimalText`，整数最多 48 位，小数最多 80 位。训练轮数与试验次数分别读取。`dispositions` 只按已产出对象的全部身份字段关联独立复核记录，缺省不推断采信。
 
 以下规则仅适用于历史研究。先重放动作核对控制状态和当前修订。进度与控制状态冲突时省略该条的 `progress`，保留已核对的声明和控制流水。暂停后可以保留重新核验的已有报告。活动计划的尝试上限已降到零时，不接受排队或运行中的进度，已有终评与缺口仍可核对。取消后只保留不带报告、绩效或候选的取消、冲突和许可诊断。声明或控制流水不一致仍报 502。
 
@@ -500,7 +541,7 @@ finance 的 `200` 和合法的部分接纳正文共同确认转发结果。收�
 
 | 路径 | 必填条件 | 返回与限制 |
 | --- | --- | --- |
-| `/api/v1/market/radar/option-overlay` | `symbol`、`session_date`（可选 `minute=570..959`、`bar_close_ns`、`expiry`、`max_contracts=1..200`） | 按指定分钟收盘纳秒截止时刻同步返回底层分钟 K 线、看涨/看跌成交额与净主动量汇总、ATM 与 25D 代理隐波偏度摘要及期权链合约行；网关强制校验 `quote_ts_ns <= bar_close_ns` 且 `oi_available_ts_ns <= bar_close_ns`，排除 T+1 盘后公布 OI 或未来报价前视污染，全字段精确十进制字符串 |
+| `/api/v1/market/radar/option-overlay` | `symbol`、`session_date`（可选 `minute=570..959`、`bar_close_ns`、`expiry`、`max_contracts=1..200`） | 按指定分钟收盘纳秒截止时刻同步返回底层分钟 K 线、看涨/看跌成交额与净主动量汇总、ATM 与 25D 代理隐波偏度摘要及期权链合约行；网关强制校验 `quote_ts_ns <= bar_close_ns` 且 `oi_available_ts_ns <= bar_close_ns`，排除 T+1 盘后公布 OI 或未来报价前视污染，全字段精确十进制字符串。可选的 `term_structure` 和 `smile_points` 同样遵循截止时刻和展示许可，最多 128 个到期日，每日最多 64 个实测波动率点，独立于本页合约数量 |
 | `/api/v1/market/radar/heatmap` | `root`、`session_date` | 每页至多 21 档行权价和 8 个到期日的双边合约。用 `expiry_offset` 换到期组，`strike_offset` 和 `center` 二选一。切换到期组后重新定位行权价。`zero_dte=true` 按最后交易日筛选，日报和曲线仍覆盖全根 |
 | `/api/v1/market/radar/prints` | 上述根与交易日，再给完整的 `expiry`、`strike`、`right=C或P`，或单独设置 `unusual=true` | 按时间倒序每页最多 50 笔。完整合约也可以只看异常大单。将 `next_cursor` 原样作为同一查询的 `before`，不跨合约复用。合约首页带分钟、近 62 个自然日的公布记录和截至所选日的累积观测 |
 | `/api/v1/market/radar/reconciliation` | `root`、`start`、`end` | 最多 62 个自然日，含首尾，仅返回已发布的日报。观察期内有无整天漏采须另外使用采集端 audit 验证 |

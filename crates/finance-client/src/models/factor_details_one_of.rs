@@ -13,6 +13,9 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize)]
 pub struct FactorDetailsOneOf {
+    /// IC horizon fixed at registration, in input sessions. Omitted means one.
+    #[serde(rename = "approval_horizon", skip_serializing_if = "Option::is_none")]
+    pub approval_horizon: Option<u32>,
     #[serde(rename = "asset_scope")]
     pub asset_scope: Vec<String>,
     #[serde(rename = "availability_rule")]
@@ -49,6 +52,7 @@ impl FactorDetailsOneOf {
         warmup_sessions: String,
     ) -> FactorDetailsOneOf {
         FactorDetailsOneOf {
+            approval_horizon: None,
             asset_scope,
             availability_rule,
             data_version,

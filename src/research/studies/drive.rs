@@ -60,6 +60,11 @@ pub(super) fn manifest(entry: &StudyEntry, doc: &Value) -> Option<String> {
         && entry.attempt_limit == 1
         && entry.priority <= 1000
         && entry.state == progress.status
+        && super::opt_field(&progress.start_date).is_none_or(|d| doc["start_date"] == *d)
+        && super::opt_field(&progress.end_date).is_none_or(|d| doc["end_date"] == *d)
+        && super::opt_field(&progress.frequency).is_none_or(|f| doc["frequency"] == *f)
+        && super::opt_field(&progress.instrument_count)
+            .is_none_or(|&n| u64::from(n) == symbols + options)
         && valid_progress(progress, symbols + options);
     valid.then(|| digest.to_owned())
 }
@@ -85,6 +90,7 @@ fn coverage(p: &StudyProgress, total: u64) -> bool {
         && required <= 100_000
         && excluded <= total
         && (!ready || (required > 0 && verified == required))
+        && sources(p, verified, required)
 }
 
 fn valid_progress(p: &StudyProgress, total: u64) -> bool {
@@ -138,4 +144,76 @@ fn valid_progress(p: &StudyProgress, total: u64) -> bool {
         && p.finding.as_ref().is_none_or(Option::is_none)
         && p.event_finding.as_ref().is_none_or(Option::is_none)
         && p.event_gaps.as_ref().is_none_or(Option::is_none)
+}
+
+// Older stock feeds have no public source mapping. An explicit subset can
+// therefore total less than the manifest coverage, never more.
+fn sources(p: &StudyProgress, verified: u64, required: u64) -> bool {
+    let Some(rows) = p.source_coverage.as_deref() else {
+        return true;
+    };
+    let mut seen = std::collections::BTreeSet::new();
+    let mut missing = 0;
+    let mut ready = 0;
+    rows.len() <= 4
+        && rows.iter().all(|r| {
+            if !matches!(
+                r.source.as_str(),
+                "databento" | "thetadata" | "ibkr_reference" | "drive_macro"
+            ) || !seen.insert(&r.source)
+                || r.verified > r.required
+                || r.required > 100_000
+            {
+                return false;
+            }
+            ready += u64::from(r.verified);
+            missing += u64::from(r.required - r.verified);
+            let code = super::opt_field(&r.code).map(String::as_str);
+            match r.state.as_str() {
+                "ready" => {
+                    r.required > 0
+                        && r.verified == r.required
+                        && code.is_none_or(|v| v == "verified")
+                }
+                "pending" => {
+                    r.required > 0 && r.verified == 0 && code.is_none_or(|v| v == "missing")
+                }
+                "partial" => {
+                    r.required > 0
+                        && (code == Some("partial_symbols")
+                            || r.verified > 0
+                                && r.verified < r.required
+                                && code.is_none_or(|v| v == "syncing"))
+                }
+                "unknown" => code.is_none(),
+                "blocked" => {
+                    (r.required == 0 || r.verified < r.required)
+                        && code.is_none_or(|v| {
+                            matches!(
+                                v,
+                                "permission"
+                                    | "not_entitled"
+                                    | "denied"
+                                    | "parameters"
+                                    | "oversized"
+                                    | "contract"
+                                    | "invalid"
+                                    | "unlisted"
+                                    | "outside_lifecycle"
+                                    | "retry_exhausted"
+                                    | "unreported"
+                                    | "unconfigured"
+                                    | "resources"
+                                    | "offline"
+                                    | "failed"
+                                    | "timeout"
+                                    | "partial_symbols"
+                            )
+                        })
+                }
+                _ => false,
+            }
+        })
+        && ready <= verified
+        && missing <= required - verified
 }

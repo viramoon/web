@@ -14,6 +14,13 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SetExecutionModeRequest {
     #[serde(
+        rename = "binding_revision",
+        default,
+        with = "::serde_with::rust::double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub binding_revision: Option<Option<u32>>,
+    #[serde(
         rename = "live_grant",
         default,
         with = "::serde_with::rust::double_option",
@@ -23,6 +30,21 @@ pub struct SetExecutionModeRequest {
     /// \"disabled\", \"signal_only\", or \"execution_enabled\"
     #[serde(rename = "mode")]
     pub mode: String,
+    #[serde(
+        rename = "strategy_digest",
+        default,
+        with = "::serde_with::rust::double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub strategy_digest: Option<Option<String>>,
+    /// Required together when enabling a child. Read all three from the same snapshot.
+    #[serde(
+        rename = "strategy_version_ref",
+        default,
+        with = "::serde_with::rust::double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub strategy_version_ref: Option<Option<String>>,
     /// Optional sub_account_id; omit to set entity-level mode.
     #[serde(
         rename = "sub_account_id",
@@ -36,8 +58,11 @@ pub struct SetExecutionModeRequest {
 impl SetExecutionModeRequest {
     pub fn new(mode: String) -> SetExecutionModeRequest {
         SetExecutionModeRequest {
+            binding_revision: None,
             live_grant: None,
             mode,
+            strategy_digest: None,
+            strategy_version_ref: None,
             sub_account_id: None,
         }
     }

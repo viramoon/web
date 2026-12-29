@@ -15,14 +15,35 @@ use serde::{Deserialize, Serialize};
 pub struct StudyProgress {
     #[serde(rename = "accepted")]
     pub accepted: Vec<u32>,
+    #[serde(
+        rename = "active_venue_tier",
+        default,
+        with = "::serde_with::rust::double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub active_venue_tier: Option<Option<String>>,
     #[serde(rename = "attempts")]
     pub attempts: u32,
+    #[serde(
+        rename = "completed_shards",
+        default,
+        with = "::serde_with::rust::double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub completed_shards: Option<Option<u32>>,
     #[serde(rename = "conflicts")]
     pub conflicts: u32,
     #[serde(rename = "coverage")]
     pub coverage: String,
     #[serde(rename = "duplicates")]
     pub duplicates: u32,
+    #[serde(
+        rename = "end_date",
+        default,
+        with = "::serde_with::rust::double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub end_date: Option<Option<String>>,
     #[serde(
         rename = "event_finding",
         default,
@@ -37,6 +58,13 @@ pub struct StudyProgress {
         skip_serializing_if = "Option::is_none"
     )]
     pub event_gaps: Option<Option<Box<models::EventGaps>>>,
+    #[serde(
+        rename = "failed_shards",
+        default,
+        with = "::serde_with::rust::double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub failed_shards: Option<Option<u32>>,
     #[serde(rename = "failures")]
     pub failures: u32,
     #[serde(
@@ -47,12 +75,40 @@ pub struct StudyProgress {
     )]
     pub finding: Option<Option<Box<models::StudyFinding>>>,
     #[serde(
+        rename = "frequency",
+        default,
+        with = "::serde_with::rust::double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub frequency: Option<Option<String>>,
+    #[serde(
+        rename = "instrument_count",
+        default,
+        with = "::serde_with::rust::double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub instrument_count: Option<Option<u32>>,
+    #[serde(
+        rename = "lease_expires_at",
+        default,
+        with = "::serde_with::rust::double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub lease_expires_at: Option<Option<i64>>,
+    #[serde(
         rename = "matrix_finding",
         default,
         with = "::serde_with::rust::double_option",
         skip_serializing_if = "Option::is_none"
     )]
     pub matrix_finding: Option<Option<Box<models::MatrixFinding>>>,
+    #[serde(
+        rename = "observed_trials",
+        default,
+        with = "::serde_with::rust::double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub observed_trials: Option<Option<u32>>,
     #[serde(rename = "paper")]
     pub paper: String,
     #[serde(rename = "pending")]
@@ -69,10 +125,26 @@ pub struct StudyProgress {
     pub revision: u32,
     #[serde(rename = "sessions")]
     pub sessions: Vec<models::StudySession>,
+    #[serde(rename = "source_coverage", skip_serializing_if = "Option::is_none")]
+    pub source_coverage: Option<Vec<models::SourceCoverage>>,
+    #[serde(
+        rename = "start_date",
+        default,
+        with = "::serde_with::rust::double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub start_date: Option<Option<String>>,
     #[serde(rename = "status")]
     pub status: String,
     #[serde(rename = "synced_at")]
     pub synced_at: i64,
+    #[serde(
+        rename = "total_shards",
+        default,
+        with = "::serde_with::rust::double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub total_shards: Option<Option<u32>>,
     #[serde(rename = "verdict")]
     pub verdict: String,
 }
@@ -99,15 +171,23 @@ impl StudyProgress {
     ) -> StudyProgress {
         StudyProgress {
             accepted,
+            active_venue_tier: None,
             attempts,
+            completed_shards: None,
             conflicts,
             coverage,
             duplicates,
+            end_date: None,
             event_finding: None,
             event_gaps: None,
+            failed_shards: None,
             failures,
             finding: None,
+            frequency: None,
+            instrument_count: None,
+            lease_expires_at: None,
             matrix_finding: None,
+            observed_trials: None,
             paper,
             pending,
             permission,
@@ -116,8 +196,11 @@ impl StudyProgress {
             resource_trend,
             revision,
             sessions,
+            source_coverage: None,
+            start_date: None,
             status,
             synced_at,
+            total_shards: None,
             verdict,
         }
     }

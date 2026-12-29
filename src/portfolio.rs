@@ -117,6 +117,10 @@ struct PortfolioEquityPoint {
     at: DateTime<Utc>,
     equity: PortfolioDecimal,
     daily_pnl: Option<PortfolioPnl>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    net_cash_flow: Option<PortfolioDecimal>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    twr_return_pct: Option<PortfolioDecimal>,
 }
 
 #[derive(Serialize, ToSchema)]
@@ -321,6 +325,8 @@ fn snapshot(a: AccountSummary) -> Option<PortfolioSnapshot> {
                 at: DateTime::from_timestamp_millis(row.at_ms)?,
                 daily_pnl: (!row.gap).then(|| daily(Some(&row))),
                 equity: amount(row.equity)?,
+                net_cash_flow: amount(row.net_cash_flow),
+                twr_return_pct: amount(row.twr_return_pct),
             })
         })
         .collect();

@@ -15,6 +15,8 @@ use serde::{Deserialize, Serialize};
 pub struct ColabDispatcherCapacityView {
     #[serde(rename = "active_colab_sessions")]
     pub active_colab_sessions: u32,
+    #[serde(rename = "active_plans", skip_serializing_if = "Option::is_none")]
+    pub active_plans: Option<Vec<models::ActivePlanBinding>>,
     #[serde(rename = "available_tiers")]
     pub available_tiers: Vec<models::GpuTierName>,
     #[serde(
@@ -56,6 +58,7 @@ impl ColabDispatcherCapacityView {
     ) -> ColabDispatcherCapacityView {
         ColabDispatcherCapacityView {
             active_colab_sessions,
+            active_plans: None,
             available_tiers,
             last_orphan_reap_at: None,
             low_cu_alert,

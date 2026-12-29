@@ -42,9 +42,10 @@
 | 状态和入口 | 调用、存储、权限与最小检查 | 失败与恢复 | 过滤词 |
 | --- | --- | --- | --- |
 | 需配置 · `scripts/research_library.py`、`research/library.rs::research_library`、`research/library/evidence.rs` | [合成导入](library.md) 产出 v1 或 v2 私有文件。`WEB_RESEARCH_LIBRARY_FILE` 默认未设。管理员页面 `/research-library` 经 `GET /research/library` 读显示值。v2 研究卡和标签定位须等新版客户端与页面验证后启用 | 检查许可时效、完整性和固定状态。核对后重发或显式回滚。撤权先关闭读取 | `research::tests::library` |
-| 需配置 · `research/studies.rs::index`、`research/studies/{drive,v4}.rs` | Google Drive 唯一下发研究任务。管理员经 `GET /research/plans` 查看补数、云端同步、Colab 和报告摘要。Web 不接受计划提交、预览或控制 | 按任务原始摘要核对同名冲突。旧写入口返回 404 或 405。状态异常时查上游和[生产快照](api.md#生产机状态) | `studies::drive` |
+| 需配置 · `research/studies.rs::index`、`research/studies/{page,drive,v4,telemetry,trials}.rs` | Google Drive 唯一下发研究任务。管理员经 `GET /research/plans` 查看分源补数、云端同步、分片、试验及独立处置，按课题与状态筛选续页。Web 不接受计划提交、预览或控制 | 按任务原始摘要核对同名冲突。旧写入口返回 404 或 405。状态异常时查上游和[生产快照](api.md#生产机状态) | `studies::drive` |
 | 需配置 · `research.rs::{validate,register,validate_paper,register_paper}` | 策略和 Paper 页面由管理员发送受限 JSON/YAML 文档。上游编译、登记和按版本读取。单独的 Paper 策略不授予账户执行权限 | 先用合成文档验证，按错误位置修改。登记超时核对版本与内容摘要 | `research` |
-| 需配置 · `research.rs::{factors,evaluations,evaluation}` | 因子页 `/factors?view=screener` 经 `GET /factors` 及评估接口读 Finance 许可快照。公式、时点、显著性、审批归上游 | 缺分区或未发布则查上游状态和证据。事件报告不生成伪截面指标 | `factor` |
+| 需配置 · `research.rs::{factors,evaluations,evaluation}`、`research/factors/series.rs`、`research/correlations.rs` | 因子页 `/factors?view=screener` 经 `GET /factors`、评价、筛选与固定引用矩阵接口读取 Finance 许可快照。公式、时点、显著性、审批归上游 | 缺分区或未发布则查上游状态和证据。事件报告不生成伪截面指标 | `factor` |
+| 需配置 · `strategy_lab.rs`、`strategy_lab/{studies,curve,feedback}.rs` | 管理员在[策略实验室](api.md#查阅和复跑研究)按整轮翻页，按需读取已复核的增强曲线、模型诊断和补采摘要。本机 SDK 保管完整资料 | 原摘要过时则重读，权限失效则清空。旧轮次按原预览读取 | `strategy_lab`、[真实进程合成测试](../tests/api/strategy_lab_evidence.py) |
 | 需配置 · `backtests.rs::{submit,by_key,datasets,list,detail}`、`backtests/` | 回测与复盘读取 Finance 作业和 `backtest-review/v1`。原有可公开作业按可见性读取，策略包及按键查询限管理员。`POST /backtests` 带幂等键。管理员读 `GET /backtests/worker-status`，同源写 `POST /backtests/{id}/cancel` 单次转发 | 超时先按原键查作业，取消超时先读作业详情。复盘不可用查数据范围、可见性及旧作业字段 | `backtest` |
 | 需配置 · `research/study_scope.rs`、`research/library/evidence.rs::bind_permissions` | [历史模板](studies.md)按代号、卡版本、摘要、截止纳秒和费用定位。发布工具在密封索引内维护 `derivable` | 资料不可用时核对发布与读取凭据。无卡仍可查独立任务摘要 | `studies::evidence` |
 | 需配置 · `decisions.rs::signals` | 管理员读 `GET /decisions/signals`（`limit`、`after`），透传 Finance 已发布决策包的信号页，十进制、整数与日期保留原文 | 404 `decision_not_published` 等待发布，502 核对许可、游标和契约 | `decisions` |

@@ -17,6 +17,17 @@ pub struct StudyEntry {
     pub actions: Vec<models::StudyAction>,
     #[serde(rename = "attempt_limit")]
     pub attempt_limit: u32,
+    #[serde(rename = "dispositions", skip_serializing_if = "Option::is_none")]
+    pub dispositions: Option<Vec<models::StudyDisposition>>,
+    #[serde(rename = "held_reasons", skip_serializing_if = "Option::is_none")]
+    pub held_reasons: Option<Vec<String>>,
+    #[serde(
+        rename = "hypothesis_summary",
+        default,
+        with = "::serde_with::rust::double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub hypothesis_summary: Option<Option<String>>,
     #[serde(
         rename = "lifecycle_stage",
         default,
@@ -24,6 +35,20 @@ pub struct StudyEntry {
         skip_serializing_if = "Option::is_none"
     )]
     pub lifecycle_stage: Option<Option<String>>,
+    #[serde(
+        rename = "object_ref",
+        default,
+        with = "::serde_with::rust::double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub object_ref: Option<Option<Box<models::ResearchObjectRef>>>,
+    #[serde(
+        rename = "parent_plan_digest",
+        default,
+        with = "::serde_with::rust::double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub parent_plan_digest: Option<Option<String>>,
     #[serde(rename = "plan")]
     pub plan: Box<models::StudyPreview>,
     #[serde(rename = "priority")]
@@ -37,8 +62,31 @@ pub struct StudyEntry {
     pub progress: Option<Option<Box<models::StudyProgress>>>,
     #[serde(rename = "revision")]
     pub revision: u32,
+    #[serde(
+        rename = "round_number",
+        default,
+        with = "::serde_with::rust::double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub round_number: Option<Option<u32>>,
+    #[serde(rename = "stage_timestamps", skip_serializing_if = "Option::is_none")]
+    pub stage_timestamps: Option<Vec<models::StudyStageTimestamp>>,
     #[serde(rename = "state")]
     pub state: String,
+    #[serde(
+        rename = "study_id",
+        default,
+        with = "::serde_with::rust::double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub study_id: Option<Option<String>>,
+    #[serde(
+        rename = "title",
+        default,
+        with = "::serde_with::rust::double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub title: Option<Option<String>>,
 }
 
 impl StudyEntry {
@@ -53,12 +101,21 @@ impl StudyEntry {
         StudyEntry {
             actions,
             attempt_limit,
+            dispositions: None,
+            held_reasons: None,
+            hypothesis_summary: None,
             lifecycle_stage: None,
+            object_ref: None,
+            parent_plan_digest: None,
             plan: Box::new(plan),
             priority,
             progress: None,
             revision,
+            round_number: None,
+            stage_timestamps: None,
             state,
+            study_id: None,
+            title: None,
         }
     }
 }

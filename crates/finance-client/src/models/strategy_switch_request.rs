@@ -16,6 +16,14 @@ pub struct StrategySwitchRequest {
     /// \"begin\", \"complete\", or \"abort\"
     #[serde(rename = "action")]
     pub action: String,
+    /// Current revision required for begin, complete and abort.
+    #[serde(
+        rename = "binding_revision",
+        default,
+        with = "::serde_with::rust::double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub binding_revision: Option<Option<u32>>,
     /// Required for \"complete\": \"retain_legacy\" or \"transfer_to_new_binding\"
     #[serde(
         rename = "handoff_mode",
@@ -24,6 +32,7 @@ pub struct StrategySwitchRequest {
         skip_serializing_if = "Option::is_none"
     )]
     pub handoff_mode: Option<Option<String>>,
+    /// Required for all actions. Complete and abort must repeat the pending target.
     #[serde(
         rename = "new_strategy",
         default,
@@ -41,6 +50,7 @@ impl StrategySwitchRequest {
     pub fn new(action: String, operator: String, sub_account_id: String) -> StrategySwitchRequest {
         StrategySwitchRequest {
             action,
+            binding_revision: None,
             handoff_mode: None,
             new_strategy: None,
             operator,

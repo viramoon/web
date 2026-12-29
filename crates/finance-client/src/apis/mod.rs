@@ -143,6 +143,7 @@ pub mod radar_options_api;
 pub mod radar_watermarks_api;
 pub mod research_api;
 pub mod research_index_api;
+pub mod research_index_correlations_api;
 pub mod research_plans_api;
 
 pub mod configuration;

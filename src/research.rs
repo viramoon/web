@@ -16,6 +16,8 @@ use finance_client::{
 use serde::Deserialize;
 use serde_json::{Value, json, value::RawValue};
 
+mod correlations;
+pub(crate) mod evidence;
 mod factors;
 mod library;
 pub(crate) use library::{
@@ -23,6 +25,7 @@ pub(crate) use library::{
     research_library_summary,
 };
 mod lineage;
+pub(crate) use lineage::valid_pinned_version;
 mod studies;
 mod study_scope;
 use studies::STUDIES;
@@ -35,6 +38,7 @@ pub(crate) const PAPER_VALIDATE: &str = "/api/v1/paper-strategies/validate";
 const PAPER_VERSION: &str = "/api/v1/paper-strategies/{id}/versions/{version}";
 const PAPER_MAX_BYTES: usize = 32 * 1024;
 const FACTORS: &str = "/api/v1/factors";
+const CORRELATIONS: &str = "/api/v1/factors/correlations";
 const FACTOR_SCREENER: &str = "/api/v1/factors/screener";
 const EVALUATIONS: &str = "/api/v1/factors/{id}/evaluations";
 const EVALUATION: &str = "/api/v1/factors/{id}/evaluations/{evaluation_id}";
@@ -58,6 +62,7 @@ pub(crate) fn routes() -> Router<AppState> {
         .route(PAPER_VERSION, get(paper_version))
         .route(FACTORS, get(factors))
         .route(FACTOR_SCREENER, get(factors::screener))
+        .route(CORRELATIONS, get(correlations::read))
         .route(EVALUATIONS, get(evaluations))
         .route(EVALUATION, get(evaluation))
 }
@@ -79,6 +84,7 @@ pub(crate) fn is_private(path: &str) -> bool {
             | PAPER_VERSION
             | FACTORS
             | FACTOR_SCREENER
+            | CORRELATIONS
             | EVALUATIONS
             | EVALUATION
     )
@@ -349,6 +355,31 @@ struct FactorQuery {
     limit: Option<u32>,
 }
 
+// Preserve public miss and permission states without forwarding upstream
+// diagnostic strings, file paths, or arbitrary error identifiers.
+fn factor_failure(fault: crate::finance::Fault, detail: bool) -> Response {
+    match fault.status {
+        StatusCode::BAD_REQUEST => invalid_factor(),
+        StatusCode::NOT_FOUND if detail => api_error(
+            fault.status,
+            "factor_evaluation_not_found",
+            "No published evaluation for this version",
+        ),
+        StatusCode::NOT_FOUND => api_error(
+            fault.status,
+            "factor_not_found",
+            "No registered factor for this query",
+        ),
+        StatusCode::FORBIDDEN => api_error(
+            fault.status,
+            "factor_display_denied",
+            "Factor display is not authorised",
+        ),
+        s if s.is_client_error() => crate::finance::Fault::invalid_response().into_response(),
+        _ => fault.into_response(),
+    }
+}
+
 async fn factors(
     State(s): State<AppState>,
     query: Result<Query<FactorQuery>, QueryRejection>,
@@ -356,6 +387,9 @@ async fn factors(
     let Ok(Query(query)) = query else {
         return invalid_factor();
     };
+    if !query.valid() {
+        return invalid_factor();
+    }
     s.finance
         .read(|cfg| {
             let query = &query;
@@ -372,23 +406,16 @@ async fn factors(
         })
         .await
         .and_then(|page| {
-            if page.schema_version == 1
-                && page.items.iter().all(|item| {
-                    query
-                        .factor_id
-                        .as_ref()
-                        .is_none_or(|id| id == &item.factor_id)
-                        && query.version.as_ref().is_none_or(|v| v == &item.version)
-                        && factors::valid_factor(item)
-                })
-            {
+            if query.matches(&page) {
                 Ok(page)
             } else {
                 Err(crate::finance::Fault::invalid_response())
             }
         })
-        .map(Json)
-        .into_response()
+        .map_or_else(
+            |fault| factor_failure(fault, false),
+            |out| Json(out).into_response(),
+        )
 }
 
 #[derive(Deserialize)]
@@ -407,7 +434,7 @@ async fn evaluations(
     let (Ok(Path(id)), Ok(Query(query))) = (path, query) else {
         return invalid_factor();
     };
-    if !safe_segment(&id) {
+    if !query.valid(&id) {
         return invalid_factor();
     }
     s.finance
@@ -426,20 +453,16 @@ async fn evaluations(
         })
         .await
         .and_then(|page| {
-            if page.schema_version == 1
-                && page.items.iter().all(|item| {
-                    item.factor_id == id
-                        && query.version.as_ref().is_none_or(|v| v == &item.version)
-                        && factors::valid_report(item)
-                })
-            {
+            if query.matches(&id, &page) {
                 Ok(page)
             } else {
                 Err(crate::finance::Fault::invalid_response())
             }
         })
-        .map(Json)
-        .into_response()
+        .map_or_else(
+            |fault| factor_failure(fault, false),
+            |out| Json(out).into_response(),
+        )
 }
 
 #[derive(Deserialize)]
@@ -456,7 +479,7 @@ async fn evaluation(
     let (Ok(Path((id, evaluation_id))), Ok(Query(query))) = (path, query) else {
         return invalid_factor();
     };
-    if !safe_segment(&id) || !safe_segment(&evaluation_id) {
+    if !factors::detail_key(&id, &evaluation_id, &query.version) {
         return invalid_factor();
     }
     s.finance
@@ -477,8 +500,7 @@ async fn evaluation(
                 Err(crate::finance::Fault::invalid_response())
             }
         })
-        .map(Json)
-        .into_response()
+        .map_or_else(|fault| factor_failure(fault, true), |out| Json(out).into_response())
 }
 
 pub(crate) fn register_openapi(spec: &mut Value, upstream: &Value) {
@@ -495,6 +517,7 @@ pub(crate) fn register_openapi(spec: &mut Value, upstream: &Value) {
         PAPER_VERSION,
         FACTORS,
         FACTOR_SCREENER,
+        CORRELATIONS,
         EVALUATIONS,
         EVALUATION,
     ];
