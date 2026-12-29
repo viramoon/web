@@ -158,7 +158,7 @@
       "source": "运行 cargo test --locked --offline market_reads::tests::minute_coverage。进程内合成美股半日市、期权分时状态与精确十进制柱，核验时间、身份和权限。固定纽约时钟、合成隔夜分钟串和指数柱也覆盖提前收市、TICK 正负值及闭合边界。"
     },
     "scripts/research_library.py": {
-      "sha256": "da5a7833f2e0638ee42d7a5ec0095183c4958f283724a91c336215bf16609f37",
+      "sha256": "5fc777acf9c47dfba8bc20600c7a45077c11dd125656dec2eede740233009694",
       "generator": "tests/test_research_library_studies.py",
       "seed": "fixed",
       "source": "手写的单文件研究资料发布器，包含模板、多批次合并校验和时点边界常量。运行 python3 -B -m unittest discover -s tests -p 'test_research_library*.py'，以临时合成导出验证七类模板、来源、映射、多批次合并冲突关闭、study_scope 就绪诊断、回滚和撤权，不含实际资料。"

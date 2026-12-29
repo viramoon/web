@@ -404,6 +404,34 @@ class MultiBatchLibraryTest(unittest.TestCase):
         reasons = {(c["kind"], c["id"], c["reason"]) for c in src_ctx.exception.conflicts}
         self.assertIn(("source", "tbl-001", "digest_mismatch"), reasons)
 
+    def test_separate_publications_preserve_source_and_card_history(self):
+        def manifest(folder, revision="r2", value="10.25", version=2, stamp="1704067200000000100"):
+            doc, doc_rule, _ = write_doc_source(folder, 1)
+            table, table_rule, _ = write_sheet_source(folder, 1, revision=revision, value_text=value)
+            card = make_card("card-history", ["doc-001"], ["tbl-001"], version=version, with_scope=True)
+            card["as_of_ns"] = stamp
+            save(folder / "manifest.json", dict(schema="library-sources.v2", target_version=2,
+                                                as_of="2025-03-11", sources=[doc, table], cards=[card]))
+            return [doc_rule, table_rule]
+
+        self.write_policy(manifest(self.batch1, version=1))
+        common = [str(self.dest), "--policy", str(self.policy)]
+        publish = ["--publish", str(self.batch1 / "manifest.json"), *common]
+        lib.run(publish)
+        original = self.dest.read_bytes()
+        lib.run(publish)
+        for change in [dict(value="99.99"), dict(revision="r1"), dict(stamp="1704067200000000010")]:
+            manifest(self.batch2, **change)
+            for action in ("--inspect-batches", "--dry-run", "--publish"):
+                with self.subTest(change=change, action=action), self.assertRaises(lib.BatchConflict):
+                    lib.run([action, str(self.batch2 / "manifest.json"), *common])
+                self.assertEqual(self.dest.read_bytes(), original)
+            with self.assertRaises(lib.BatchConflict):
+                lib.run(["--dry-run", str(self.batch1), "--merge-batch", str(self.batch2), *common])
+        manifest(self.batch2, revision="r3", value="99.99")
+        lib.run(["--publish", str(self.batch2 / "manifest.json"), *common])
+        self.assertNotEqual(self.dest.read_bytes(), original)
+
     def test_version_downgrade_and_unbumped_dependency_are_rejected(self):
         d1_spec, d1_rule, _ = write_doc_source(self.batch1, 1, revision="r2", cutoff_ns="1704067200000000050")
         t1_spec, t1_rule, _ = write_sheet_source(self.batch1, 1, revision="r2", cutoff_ns="1704067200000000060")

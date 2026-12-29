@@ -62,6 +62,8 @@ python3 -I -B "$TOOL" --publish "$BASE_BATCH" --merge-batch "$DELTA_BATCH" "$DES
 - **确定性合并与血缘保留**：跨批次按顺序合并 `sources` 与 `cards`，合并后的 `as_of` 取各批截止日的最大值。相同 `(id, version, digest)` 的来源或研究卡自动幂等去重并记入 `duplicates`；同一来源或研究卡出现更高版本且时点不回退时平滑升级，保留完整版本血缘（`lineage`），并将跨批次研究卡版本摘要一并核验与写入 `DEST.versions/index.json`（`library-history.v1`）。`--rollback <VERSION>` 原子回滚到历史完整快照的流程保持不变。
 - **冲突失败关闭（fail-closed）**：若跨批次或与 `DEST` 既有历史索引出现相同 `(id, version)` 但 `digest` 不同、版本回退（`version_downgrade`），或底层引用来源已升版而依赖它的研究卡未同步升版（`unbumped_card_dependency`），命令一律以 `revision_conflict` 失败关闭并返回结构化 `conflicts` 列表（仅含受控代号、批次序号与版本号，绝不输出私有目录路径、文件 ID、URL、正文或原始摘要），既有已核验阅读副本保持不变。
 - **`study_scope` 就绪诊断**：`--inspect-batches`（可省略或附上 `DEST`）与多批次 `--dry-run` 返回 `batches`、`sources`、`duplicates`、`upgraded`、`conflicts`、`missing_study_scope` 及 `readiness`。未声明 `study_scope` 的研究卡会被显式标记为 `missing_study_scope`（`study_ready: null`），说明依据 [ADR-0005](adr/ADR-0005-study-evidence.md) 为何在维护者显式补齐 `study_scope` 并升版前 Web 不会赋予 `study_ready`；已声明 `study_scope` 的研究卡则按 `historical` 状态、无 `data_gaps`、`data` 表非空及 `derive` 授权逐项诊断 `study_ready` 为 `true` 或 `false` 的阻塞原因，且绝不在磁盘 `library.json` 中写入 `study_ready`。
+分批检查和发布也会核对已核验归档中的来源身份、修订、全部视图摘要和截止时点。研究卡升版时不能回退 `as_of_ns`。出现冲突返回 `revision_conflict` 并保留当前副本。相同内容可重复发布，恢复旧副本使用显式 `--rollback`。
+
 
 ## 对账、发布和回读
 

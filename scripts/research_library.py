@@ -1076,7 +1076,8 @@ def compile_batches(paths, policy, *, typed_output=False, cache=None, stale_reas
                             "previous_digest": prev_record["card_digest"],
                             "incoming_digest": record["card_digest"],
                         })
-                elif record["version"] < prev_record["version"]:
+                elif (record["version"] < prev_record["version"]
+                      or ns(record["as_of_ns"]) < ns(prev_record["as_of_ns"])):
                     conflicts.append({
                         "kind": "card",
                         "id": card_id,
@@ -1466,8 +1467,71 @@ def catalog(destination, *, repair=False):
         raise Problem("catalog_unavailable") from None
 
 
-def check_revisions(index, library, *, allow_older=False, card_lineage=None):
+def published_revisions(destination, policy, index, library):
+    """Compare immutable source scopes and card evidence across verified archives."""
+    prior = {}
+    seen = {}
+    owners = {}
+    cards = {}
+    relevant = {s["scope"] for s in library["sources"]}
+    entries = {s["entry_id"] for s in library["sources"]}
+    for target in index["versions"]:
+        snapshot = restore_copy(destination, target, policy, index)
+        for card in snapshot["cards"]:
+            name = card["research_id"]
+            if name not in cards or card["version"] > cards[name]["version"]:
+                cards[name] = card
+        grouped = {}
+        for source in snapshot["sources"]:
+            scope = source["scope"]
+            if source["entry_id"] in entries:
+                owners[source["entry_id"]] = source
+            if scope in relevant:
+                grouped.setdefault(scope, []).append(source)
+                seen.setdefault(scope, set()).add(source["revision"])
+        prior.update(grouped)
+
     conflicts = []
+    incoming = {}
+    for source in library["sources"]:
+        scope, name = source["scope"], source["entry_id"]
+        owner = owners.get(name)
+        if owner and owner["scope"] != scope:
+            conflicts.append(dict(kind="source", id=name, reason="entry_id_conflict", batch=None,
+                                  previous_version=owner["revision"], incoming_version=source["revision"],
+                                  previous_digest=owner["digest"], incoming_digest=source["digest"]))
+        incoming.setdefault(scope, []).append(source)
+    for scope, views in incoming.items():
+        if scope not in prior:
+            continue
+        old, new = prior[scope], views
+        previous, current = old[0], new[0]
+        if previous["revision"] == current["revision"]:
+            if old == new:
+                continue
+            reason = "digest_mismatch"
+        elif is_revision_downgrade(previous["revision"], current["revision"],
+                                   previous["cutoff_ns"], current["cutoff_ns"], seen[scope]):
+            reason = "version_downgrade"
+        else:
+            continue
+        conflicts.append(dict(kind="source", id=",".join(v["entry_id"] for v in views),
+                              reason=reason, batch=None, previous_version=previous["revision"],
+                              incoming_version=current["revision"],
+                              previous_digest=previous["digest"] if len(old) == 1 else digest(old),
+                              incoming_digest=current["digest"] if len(new) == 1 else digest(new)))
+    for card in library["cards"]:
+        previous = cards.get(card["research_id"])
+        if previous and ns(card["as_of_ns"]) < ns(previous["as_of_ns"]):
+            conflicts.append(dict(kind="card", id=card["research_id"], reason="version_downgrade",
+                                  batch=None, previous_version=previous["version"],
+                                  incoming_version=card["version"], previous_digest=previous["card_digest"],
+                                  incoming_digest=card["card_digest"]))
+    return conflicts
+
+
+def check_revisions(index, library, *, allow_older=False, card_lineage=None, conflicts=()):
+    conflicts = list(conflicts)
     for card in library["cards"]:
         card_id = card["research_id"]
         revisions = index["cards"].setdefault(card_id, {})
@@ -1842,6 +1906,8 @@ def manage(destination, policy_file, *, manifest=None, manifests=None, action, t
             check_revisions(
                 index, library,
                 allow_older=action == "rollback" or target == index["current"],
+                conflicts=() if action == "rollback" or target == index["current"]
+                else published_revisions(destination, policy, index, library),
                 card_lineage=diagnostics["card_lineage"] if diagnostics is not None else None,
             )
             confirm_policy(policy_file, policy)
