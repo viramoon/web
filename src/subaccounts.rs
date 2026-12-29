@@ -149,7 +149,7 @@ fn valid_profile_id(s: &str) -> bool {
         && valid_ref_token(s)
 }
 
-fn valid_strategy_id(s: &str) -> bool {
+pub(crate) fn valid_strategy_id(s: &str) -> bool {
     (1..=79).contains(&s.len())
         && s.as_bytes()[0].is_ascii_lowercase()
         && s.bytes()
@@ -157,7 +157,7 @@ fn valid_strategy_id(s: &str) -> bool {
         && valid_ref_token(s)
 }
 
-fn valid_strategy_version(s: &str) -> bool {
+pub(crate) fn valid_strategy_version(s: &str) -> bool {
     (1..=32).contains(&s.len())
         && s.as_bytes()[0].is_ascii_alphanumeric()
         && s.bytes()
