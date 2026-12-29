@@ -15,6 +15,7 @@ import threading
 import time
 from urllib.error import HTTPError
 from urllib.request import Request
+from urllib.parse import urlencode
 
 from http_fixture import local_http, web_env
 from study_history import HistoricalStudies
@@ -404,6 +405,169 @@ def run_radar_stub_verification(web_bin):
         server.server_close()
 
 
+def seed_index(research_root):
+    # Seed synthetic research_root artifacts for screener, catalog, lineage, and capacity!
+    dep_digest = "sha256:" + "1" * 64
+    fac_digest = "sha256:" + "5" * 64
+    license_doc = {
+        "license_id": "synthetic.research",
+        "derive_allowed": True,
+        "display_allowed": True,
+        "cross_device": True,
+        "hosted_colab": True,
+        "revoked": False,
+    }
+    dep_ref = {"kind": "dataset_bars", "id": "bars/us_daily", "version": "1.0.0", "digest": dep_digest}
+    fac_ref = {"kind": "factor_definition", "id": "alpha/mom_20d", "version": "1.0.0", "digest": fac_digest}
+    dep_entry = {
+        "schema_version": "object-ref.v1",
+        "ref": dep_ref,
+        "source": "synthetic",
+        "created_at_ns": 1764374400000000000,
+        "as_of_ns": 1764370000000000000,
+        "window_start_ns": 1704067200000000000,
+        "window_end_ns": 1764370000000000000,
+        "quality_status": "verified",
+        "review_state": "candidate",
+        "license": license_doc,
+        "visibility_partition": "dev",
+        "instruments": ["SPY", "MSFT"],
+        "topics": ["equities"],
+        "storage_relpath": "objects/dataset_bars/1.0.0/bars.parquet",
+        "dependencies": [],
+        "outputs": [],
+    }
+    fac_entry = {
+        "schema_version": "object-ref.v1",
+        "ref": fac_ref,
+        "source": "synthetic",
+        "created_at_ns": 1764374400000000000,
+        "as_of_ns": 1764370000000000000,
+        "window_start_ns": 1704067200000000000,
+        "window_end_ns": 1764370000000000000,
+        "quality_status": "verified",
+        "review_state": "candidate",
+        "license": license_doc,
+        "visibility_partition": "dev",
+        "instruments": ["SPY", "MSFT"],
+        "topics": ["momentum"],
+        "storage_relpath": "objects/factor_definition/1.0.0/factor.json",
+        "dependencies": [dep_ref],
+        "outputs": [],
+    }
+    catalog_doc = {
+        "schema_version": "object-catalog.v1",
+        "manifest_digest": "sha256:" + "a" * 64,
+        "count": 2,
+        "entries": [dep_entry, fac_entry],
+        "object_metadata": {
+            "factor_definition:alpha/mom_20d@1.0.0": {
+                "title": "20-Day Momentum",
+                "hypothesis": "Medium-horizon continuation",
+                "combination_weights": {"alpha/mom_20d@1.0.0": "1.00000000"},
+            }
+        },
+    }
+    cat_dir = research_root / "catalog"
+    cat_dir.mkdir(mode=0o700)
+    cat_path = cat_dir / "object-catalog.v1.json"
+    cat_path.write_text(json.dumps(catalog_doc), encoding="utf-8")
+    cat_path.chmod(0o600)
+
+    screener_doc = {
+        "schema_version": 1,
+        "as_of": "2025-11-28T22:00:00Z",
+        "freshness": "fresh",
+        "items": [{
+            "rank": 1,
+            "object_ref": fac_ref,
+            "title": "20-Day Momentum",
+            "review_state": "candidate",
+            "tradable": False,
+            "study_digest": "6" * 64,
+            "rank_ic": "0.05120000",
+            "icir": "0.84200000",
+            "net_return": "0.16450000",
+            "turnover": "0.31200000",
+            "dataset_window": {
+                "as_of": "2025-11-28T21:00:00Z",
+                "bar_frequency": "1d",
+                "start": "2024-01-02",
+                "end": "2025-11-28",
+                "dataset_ref": dep_ref,
+            },
+            "applicability_bounds": {
+                "asset_scope": ["us_equity"],
+                "horizon_bars": 5,
+                "universe_id": "us_liquid_core",
+            },
+            "access": license_doc,
+            "universes": [{
+                "id": "us_liquid_core",
+                "label": "US Liquid Core",
+                "rows": [{
+                    "freshness": "fresh",
+                    "instrument": "MSFT",
+                    "rank": 1,
+                    "value": "1.84200000",
+                    "percentile": "98.5000",
+                }],
+            }],
+        }],
+    }
+    fac_dir = research_root / "factor-research"
+    fac_dir.mkdir(mode=0o700)
+    scr_path = fac_dir / "screener-v1.json"
+    scr_path.write_text(json.dumps(screener_doc), encoding="utf-8")
+    scr_path.chmod(0o600)
+
+    return cat_path, scr_path
+
+
+def verify_index(base, admin, cat_path, scr_path):
+    catalog = cat_path.read_text()
+    screener = scr_path.read_text()
+
+    def read(path, expected=200):
+        code, _, body = http_call(f"{base}/api/v1/{path}", headers=admin)
+        assert code == expected, (path, code, body)
+        return body
+
+    try:
+        for instrument, version in (("SPY", "1.0.0"), ("A" * 24, "1.0.0"), ("ES_CONT", "1.0.0"),
+                                    ("A" * 25, "1.0.0"), ("A" * 32, "0.0.0-rc1"), ("SPY", "v1.1234567890")):
+            cat_path.write_text(catalog.replace('"SPY", "MSFT"', json.dumps(instrument)).replace("1.0.0", version))
+            doc = json.loads(screener.replace('"MSFT"', json.dumps(instrument)).replace("1.0.0", version))
+            scr_path.write_text(json.dumps(doc))
+            assert len(read("research/catalog")["items"]) == 2
+            assert len(read(f"research/catalog?instrument={instrument}")["items"]) == 2
+            read(f"research/lineage?kind=factor_definition&id=alpha/mom_20d&version={version}")
+            for suffix in ("", f"?version={version}"):
+                assert read("factors/screener" + suffix)["items"][0]["object_ref"]["version"] == version
+        for bad in ("latest", "0.0.0"):
+            read(f"factors/screener?version={bad}", 400)
+        read("research/catalog?instrument=" + "A" * 33, 400)
+        for bad in ("offset:1", "1@a@latest", "1@bad//id@1", "1@a@1@unknown"):
+            read("factors/screener?" + urlencode({"after": bad}), 400)
+
+        first = doc["items"][0]
+        for n in range(2, 4):
+            ref = {**first["object_ref"], "id": f"alpha/other_{n}", "digest": "sha256:" + str(n) * 64}
+            doc["items"].append({**first, "object_ref": ref})
+        scr_path.write_text(json.dumps(doc))
+        params = {"limit": 1}
+        seen = set()
+        for _ in doc["items"]:
+            page = read("factors/screener?" + urlencode(params))
+            assert len(page["items"]) == 1
+            seen.add(page["items"][0]["object_ref"]["id"])
+            params["after"] = page.get("next_cursor")
+        assert params["after"] is None and len(seen) == len(doc["items"])
+    finally:
+        cat_path.write_text(catalog)
+        scr_path.write_text(screener)
+
+
 def run_two_process_finance_verification(web_bin, finance_bin):
     """Run real web + real finance-api serve-isolated across research.v4, screener, catalog, lineage, capacity, and library summary."""
     with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
@@ -420,120 +584,7 @@ def run_two_process_finance_verification(web_bin, finance_bin):
         )
         library_file = root / "published/library.json"
 
-        # Seed synthetic research_root artifacts for screener, catalog, lineage, and capacity!
-        dep_digest = "sha256:" + "1" * 64
-        fac_digest = "sha256:" + "5" * 64
-        license_doc = {
-            "license_id": "synthetic.research",
-            "derive_allowed": True,
-            "display_allowed": True,
-            "cross_device": True,
-            "hosted_colab": True,
-            "revoked": False,
-        }
-        dep_ref = {"kind": "dataset_bars", "id": "bars/us_daily", "version": "1.0.0", "digest": dep_digest}
-        fac_ref = {"kind": "factor_definition", "id": "alpha/mom_20d", "version": "1.0.0", "digest": fac_digest}
-        dep_entry = {
-            "schema_version": "object-ref.v1",
-            "ref": dep_ref,
-            "source": "synthetic",
-            "created_at_ns": 1764374400000000000,
-            "as_of_ns": 1764370000000000000,
-            "window_start_ns": 1704067200000000000,
-            "window_end_ns": 1764370000000000000,
-            "quality_status": "verified",
-            "review_state": "candidate",
-            "license": license_doc,
-            "visibility_partition": "dev",
-            "instruments": ["SPY", "MSFT"],
-            "topics": ["equities"],
-            "storage_relpath": "objects/dataset_bars/1.0.0/bars.parquet",
-            "dependencies": [],
-            "outputs": [],
-        }
-        fac_entry = {
-            "schema_version": "object-ref.v1",
-            "ref": fac_ref,
-            "source": "synthetic",
-            "created_at_ns": 1764374400000000000,
-            "as_of_ns": 1764370000000000000,
-            "window_start_ns": 1704067200000000000,
-            "window_end_ns": 1764370000000000000,
-            "quality_status": "verified",
-            "review_state": "candidate",
-            "license": license_doc,
-            "visibility_partition": "dev",
-            "instruments": ["SPY", "MSFT"],
-            "topics": ["momentum"],
-            "storage_relpath": "objects/factor_definition/1.0.0/factor.json",
-            "dependencies": [dep_ref],
-            "outputs": [],
-        }
-        catalog_doc = {
-            "schema_version": "object-catalog.v1",
-            "manifest_digest": "sha256:" + "a" * 64,
-            "count": 2,
-            "entries": [dep_entry, fac_entry],
-            "object_metadata": {
-                "factor_definition:alpha/mom_20d@1.0.0": {
-                    "title": "20-Day Momentum",
-                    "hypothesis": "Medium-horizon continuation",
-                    "combination_weights": {"alpha/mom_20d@1.0.0": "1.00000000"},
-                }
-            },
-        }
-        cat_dir = research_root / "catalog"
-        cat_dir.mkdir(mode=0o700)
-        cat_path = cat_dir / "object-catalog.v1.json"
-        cat_path.write_text(json.dumps(catalog_doc), encoding="utf-8")
-        cat_path.chmod(0o600)
-
-        screener_doc = {
-            "schema_version": 1,
-            "as_of": "2025-11-28T22:00:00Z",
-            "freshness": "fresh",
-            "items": [{
-                "rank": 1,
-                "object_ref": fac_ref,
-                "title": "20-Day Momentum",
-                "review_state": "candidate",
-                "tradable": False,
-                "study_digest": "6" * 64,
-                "rank_ic": "0.05120000",
-                "icir": "0.84200000",
-                "net_return": "0.16450000",
-                "turnover": "0.31200000",
-                "dataset_window": {
-                    "as_of": "2025-11-28T21:00:00Z",
-                    "bar_frequency": "1d",
-                    "start": "2024-01-02",
-                    "end": "2025-11-28",
-                    "dataset_ref": dep_ref,
-                },
-                "applicability_bounds": {
-                    "asset_scope": ["us_equity"],
-                    "horizon_bars": 5,
-                    "universe_id": "us_liquid_core",
-                },
-                "access": license_doc,
-                "universes": [{
-                    "id": "us_liquid_core",
-                    "label": "US Liquid Core",
-                    "rows": [{
-                        "freshness": "fresh",
-                        "instrument": "MSFT",
-                        "rank": 1,
-                        "value": "1.84200000",
-                        "percentile": "98.5000",
-                    }],
-                }],
-            }],
-        }
-        fac_dir = research_root / "factor-research"
-        fac_dir.mkdir(mode=0o700)
-        scr_path = fac_dir / "screener-v1.json"
-        scr_path.write_text(json.dumps(screener_doc), encoding="utf-8")
-        scr_path.chmod(0o600)
+        cat_path, scr_path = seed_index(research_root)
 
         history = HistoricalStudies(finance_bin, research_root)
         v4 = synthetic_v4_plan("factor_combination_search")
@@ -601,6 +652,8 @@ def run_two_process_finance_verification(web_bin, finance_bin):
                     headers=admin,
                 )
                 assert code == 200 and len(lin["reverse_consumers"]) == 1, (code, lin)
+
+                verify_index(base, admin, cat_path, scr_path)
 
                 # 4. Lightweight library summary vs full library
                 code, _, summary = http_call(f"{base}/api/v1/research/library/summary?limit=5", headers=admin)

@@ -76,6 +76,24 @@ fn opt<T>(v: &Option<Option<T>>) -> Option<&T> {
     v.as_ref().and_then(Option::as_ref)
 }
 
+fn valid_screener_cursor(cursor: &str) -> bool {
+    let mut parts = cursor.split('@');
+    let (Some(rank), Some(id), Some(version)) = (parts.next(), parts.next(), parts.next()) else {
+        return false;
+    };
+    // Finance added kind for tied ranks. Read the former three fields too.
+    !rank.starts_with('0')
+        && rank.bytes().all(|b| b.is_ascii_digit())
+        && rank.parse::<u32>().is_ok()
+        && super::lineage::valid_object_id(id)
+        && super::lineage::valid_pinned_version(version)
+        && matches!(
+            parts.next(),
+            None | Some("factor_definition" | "factor_panel")
+        )
+        && parts.next().is_none()
+}
+
 impl FactorScreenerQuery {
     fn valid(&self) -> bool {
         let limit = self.limit.unwrap_or(50);
@@ -93,19 +111,16 @@ impl FactorScreenerQuery {
                 .universe
                 .as_deref()
                 .is_none_or(super::lineage::valid_source_slug)
-            && self.after.as_deref().is_none_or(|cursor| {
-                cursor.strip_prefix("offset:").is_some_and(|d| {
-                    (1..=9).contains(&d.len()) && d.bytes().all(|b| b.is_ascii_digit())
-                }) || cursor.rsplit_once('@').is_some_and(|(id, ver)| {
-                    super::lineage::valid_object_id(id) && super::lineage::valid_pinned_version(ver)
-                })
-            })
+            && self.after.as_deref().is_none_or(valid_screener_cursor)
     }
 
     fn matches(&self, page: &models::FactorScreenerResponse) -> bool {
         use rust_decimal::Decimal;
         let limit = usize::from(self.limit.unwrap_or(50));
-        if page.schema_version != 1 || page.items.len() > limit {
+        if page.schema_version != 1
+            || page.items.len() > limit
+            || opt(&page.next_cursor).is_some_and(|cursor| !valid_screener_cursor(cursor))
+        {
             return false;
         }
         let mut seen_slots = std::collections::BTreeSet::new();
@@ -250,4 +265,32 @@ pub(super) async fn screener(
         return crate::finance::Fault::invalid_response().into_response();
     }
     Json(page).into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn screener_cursors_include_rank_and_optionally_kind() {
+        for cursor in [
+            "1@alpha/rev_5d@0.0.0-rc1",
+            "1@alpha/rev_5d@v1.1234567890@factor_definition",
+            "100@alpha/rev_5d@1@factor_panel",
+        ] {
+            assert!(valid_screener_cursor(cursor));
+        }
+        for bad in [
+            "offset:1",
+            "a@1",
+            "0@a@1",
+            "2@a@latest",
+            "1@a@0.0.0",
+            "1@a@1@bad",
+            "1@a@1@factor_panel@extra",
+            "3@a//b@1",
+        ] {
+            assert!(!valid_screener_cursor(bad));
+        }
+    }
 }

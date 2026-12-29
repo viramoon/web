@@ -276,7 +276,7 @@ finance 返回 `state: unavailable` 和原因时，旧作业、尚无成功结�
 | `GET /strategies` | 可按 `id` 筛选，`limit` 为 1 至 100，默认 20，`after` 使用上页的 `next_cursor`。返回 `StrategyVersionPage` |
 | `GET /strategies/{id}/versions/{version}` | 返回 `StrategyBundlePreview`，按该版本固定的输入元数据编译。未登记时返回 404 |
 | `GET /factors` | 读取 `FactorReadPage`。可按 `factor_id`、`version` 筛选，使用 `limit` 和 `after` 翻页 |
-| `GET /factors/screener` | 读取已发布截面因子排行榜 `FactorScreenerResponse`。支持按 `factor_id`、固定 `version`（拒绝 `latest` 等可变别名）、`review_state`、`universe`、`after`、`limit`（1 至 100）筛选。Rank IC、ICIR、净收益、换手率、覆盖率及各股票池成分分位均为精确十进制字符串，零浮点，且绝不标记为可直接交易 |
+| `GET /factors/screener` | 读取已发布截面因子排行榜 `FactorScreenerResponse`。支持按 `factor_id`、固定 `version`（拒绝 `latest` 等可变别名）、`review_state`、`universe`、`after`、`limit`（1 至 100）筛选。续页时将 `next_cursor` 原样 URL 编码传入 `after`，兼容 `rank@id@version` 和 `rank@id@version@kind`。研究索引标的最长 32 位，允许下划线。固定版本可含 `0.0.0-rc1` 及长数字修订次段，拒绝裸 `0.0.0`。Rank IC、ICIR、净收益、换手率、覆盖率及各股票池成分分位均为精确十进制字符串，零浮点，且绝不标记为可直接交易 |
 | `GET /factors/{id}/evaluations` | 读取 `FactorEvaluationPage`。可按 `version` 筛选，使用 `limit` 和 `after` 翻页 |
 | `GET /factors/{id}/evaluations/{evaluation_id}` | 必填查询参数 `version`，返回 `FactorEvaluationDetail`。未发布该版本评价时返回 404 |
 | `GET /research/catalog` | 有界分页读取 `ObjectRef` 统一研究目录 `ResearchCatalogPage`（`limit` 1 至 200，支持按 `kind`、`category`、`id`、`instrument`、`topic`、`quality_status`、`review_state`、`visibility_partition`、时间窗及 `cursor` 筛选），附带结构化假设、公式 DAG、参数、出处、样本区间、数据缺口、相关性块、组合权重及验证/留出元数据 |
