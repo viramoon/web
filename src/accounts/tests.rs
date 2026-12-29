@@ -294,3 +294,38 @@ fn venue_token_units_are_allowed_only_in_fee_or_movement_fields() {
         assert!(!safe("", &json!({"fee_currency":unsafe_value})));
     }
 }
+
+#[test]
+fn utc_valuations_preserve_intraday_history_and_require_verified_flow() {
+    let initial: AccountDay =
+        serde_json::from_value(summary("first")["history"][0].clone()).unwrap();
+    let mut later = initial.clone();
+    later.at_ms += 1;
+    later.external = Some(Some("0.1000".into()));
+    later.net_cash_flow = Some(Some("0.1".into()));
+    later.twr_return_pct = Some(Some("-0.43478260869565217391304347826087".into()));
+    assert!(valid_history(&[initial.clone(), later.clone()]));
+    assert!(!valid_history(&[later.clone(), initial.clone()]));
+    assert!(!valid_history(&[initial.clone(), initial.clone()]));
+    for (key, value) in [
+        ("day", json!("2023-11-15")),
+        ("equity", Value::Null),
+        ("external", Value::Null),
+        ("external", json!("0.10000000000000000000000000000001")),
+    ] {
+        let mut changed = json!(later);
+        changed[key] = value;
+        assert!(!valid_history(&[
+            initial.clone(),
+            serde_json::from_value(changed).unwrap()
+        ]));
+    }
+    let points = (0..=1500)
+        .map(|i| AccountDay {
+            at_ms: initial.at_ms + i,
+            ..initial.clone()
+        })
+        .collect::<Vec<_>>();
+    assert!(valid_history(&points[..1500]));
+    assert!(!valid_history(&points));
+}

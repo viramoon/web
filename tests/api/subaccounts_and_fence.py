@@ -141,7 +141,7 @@ class SubaccountFinanceStub(BaseHTTPRequestHandler):
                         "exposures": [],
                         "issues": [],
                         "differences": [],
-                        "history": [{"day": "2026-12-26", "at_ms": 1766700000000, "equity": "100000.00", "gap": False}],
+                        "history": [{"day": "2025-12-25", "at_ms": 1766700000000, "equity": "100000.00", "gap": False}],
                         "statistics": [],
                         "fills": 0,
                         "flows": 0,
@@ -759,6 +759,8 @@ def run_suite(root, mock, socket_dir):
         assert code == 200 and body["state"] == "available" and hdrs["Cache-Control"] == "no-store"
         code, hdrs, body = call_http(port, "/api/v1/portfolio?account=paper_main", headers=bearer)
         assert code == 200 and body["state"] == "available" and hdrs["Cache-Control"] == "no-store"
+
+        assert body["snapshot"]["equity_history"][0]["at"] == "2025-12-25T22:00:00Z"
 
         # 2. Anonymous callers rejected (401) with Cache-Control: no-store across all 7 routes
         for method, path in [

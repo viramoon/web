@@ -1,11 +1,10 @@
 //! Administrator-only radar 3-tier watermarks, gap-to-partition receipt drilldown,
 //! and point-in-time (PIT) underlying + option overlay gateway reads.
 use super::{
-    AppState, DateTime, Decimal, HashSet, Json, MarketReadError, NaiveDate, New_York,
-    OptionReadError, ProductPolicy, Query, QueryRejection, State, Utc, future_expiry, grant,
-    invalid, opt, parsed,
+    AppState, DateTime, HashSet, Json, MarketReadError, NaiveDate, New_York, OptionReadError,
+    ProductPolicy, Query, QueryRejection, State, Utc, future_expiry, grant, invalid, opt, parsed,
 };
-use crate::market_types::valid_gap_symbol;
+use crate::{market_types::valid_gap_symbol, research::evidence::Exact};
 use chrono::{Datelike, Duration, Timelike, Weekday};
 use finance_client::{
     apis::radar_watermarks_api,
@@ -130,39 +129,16 @@ pub(super) fn valid_partition_key(raw: &str) -> bool {
     true
 }
 
-/// Canonical fixed-point decimal string matching `^-?(?:0|[1-9][0-9]{0,47})(?:\.[0-9]{1,32})?$`.
-/// Rejects scientific notation (`1e-5`), leading `+`, `-0` with non-digits, and trailing dots.
-pub(super) fn exact_decimal(s: &str) -> Option<Decimal> {
-    let body = s.strip_prefix('-').unwrap_or(s);
-    if body.is_empty() {
-        return None;
-    }
-    let (whole, frac) = match body.split_once('.') {
-        Some((w, f)) => {
-            if f.is_empty() || f.len() > 32 || !f.bytes().all(|b| b.is_ascii_digit()) {
-                return None;
-            }
-            (w, f)
-        }
-        None => (body, ""),
-    };
-    if whole.is_empty()
-        || whole.len() > 48
-        || (whole.len() > 1 && whole.starts_with('0'))
-        || !whole.bytes().all(|b| b.is_ascii_digit())
-    {
-        return None;
-    }
-    let _ = frac;
-    Decimal::from_str_exact(s).ok()
+fn exact_decimal(s: &str) -> Option<Exact<'_>> {
+    Exact::research(s)
 }
 
 fn exact_nonnegative(s: &str) -> bool {
-    exact_decimal(s).is_some_and(|v| v >= Decimal::ZERO)
+    exact_decimal(s).is_some_and(|v| v >= Exact::ZERO)
 }
 
 fn exact_positive(s: &str) -> bool {
-    exact_decimal(s).is_some_and(|v| v > Decimal::ZERO)
+    exact_decimal(s).is_some_and(|v| v > Exact::ZERO)
 }
 
 fn parse_strict_date(s: &str) -> Option<NaiveDate> {
@@ -452,6 +428,53 @@ impl OptionOverlayQuery {
             && (1..=MAX_OVERLAY_CONTRACTS).contains(&max_contracts)
     }
 
+    fn surface(&self, resp: &OptionOverlayResponse) -> bool {
+        // The visible surface is produced before truncating the displayed
+        // chain. Do not discard strikes outside the chain page.
+        let terms = resp.term_structure.as_deref().unwrap_or_default();
+        let smile = resp.smile_points.as_deref().unwrap_or_default();
+        let expiry = |s: &str| {
+            parse_strict_date(s)
+                .is_some_and(|e| e >= self.session_date && self.expiry.is_none_or(|d| d == e))
+        };
+        let mut prior = None;
+        let mut counts = std::collections::BTreeMap::new();
+        let mut observed = HashSet::new();
+        if terms.len() > 128
+            || smile.len() > 128 * 64
+            || !smile.iter().all(|p| {
+                let Some(strike) = exact_decimal(&p.strike).filter(|s| *s > Exact::ZERO) else {
+                    return false;
+                };
+                let Some(iv) = exact_decimal(&p.iv).filter(|s| *s > Exact::ZERO) else {
+                    return false;
+                };
+                let key = (&p.expiry, strike, &p.right);
+                let count = counts.entry(&p.expiry).or_insert(0);
+                *count += 1;
+                observed.insert((&p.expiry, strike, iv));
+                *count <= 64
+                    && expiry(&p.expiry)
+                    && matches!(p.right.as_str(), "C" | "P")
+                    && prior.replace(key).is_none_or(|v| v < key)
+            })
+            || counts.len() > 128
+        {
+            return false;
+        }
+        terms.windows(2).all(|p| p[0].expiry < p[1].expiry)
+            && terms.iter().all(|p| {
+                let Some((strike, iv)) = exact_decimal(&p.atm_strike).zip(exact_decimal(&p.atm_iv))
+                else {
+                    return false;
+                };
+                expiry(&p.expiry)
+                    && strike > Exact::ZERO
+                    && iv > Exact::ZERO
+                    && (smile.is_empty() || observed.contains(&(&p.expiry, strike, iv)))
+            })
+    }
+
     fn validate(&self, resp: &OptionOverlayResponse) -> Result<(), OptionReadError> {
         grant(&resp.underlying_access)?;
         grant(&resp.options_access)?;
@@ -490,8 +513,8 @@ impl OptionOverlayQuery {
             };
             if bar.minute != resp.bar_minute
                 || !valid_cause_slug(&bar.gap_class)
-                || l <= Decimal::ZERO
-                || h > Decimal::from(100_000_000u32)
+                || l <= Exact::ZERO
+                || h > Exact::research("100000000").unwrap()
                 || l > o.min(c)
                 || h < o.max(c)
                 || opt(&bar.volume).is_some_and(|v| !exact_nonnegative(v))
@@ -539,18 +562,21 @@ impl OptionOverlayQuery {
             return Err(invalid());
         }
 
+        if !self.surface(resp) {
+            return Err(invalid());
+        }
         let mut seen_contracts = HashSet::new();
         for row in &resp.chain {
             let Some(exp) = parse_strict_date(&row.expiry) else {
                 return Err(invalid());
             };
-            let Some(strike_dec) = exact_decimal(&row.strike).filter(|d| *d > Decimal::ZERO) else {
+            let Some(strike_dec) = exact_decimal(&row.strike).filter(|d| *d > Exact::ZERO) else {
                 return Err(invalid());
             };
             if exp < self.session_date
                 || self.expiry.is_some_and(|expected| exp != expected)
                 || !matches!(row.right.as_str(), "C" | "P")
-                || !seen_contracts.insert((exp, strike_dec.normalize(), row.right.as_str()))
+                || !seen_contracts.insert((exp, strike_dec, row.right.as_str()))
                 || !exact_nonnegative(&row.cumulative_volume)
                 || row.trade_count > MAX_SAFE_INT
                 || [

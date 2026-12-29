@@ -1,10 +1,12 @@
 //! Offline experiments, local signals and controls for a pre-bound execution worker.
 mod account_strategies;
+mod curve;
 mod execution;
 pub(crate) use execution::{EXECUTION, EXECUTION_HINT, START, STOP};
 mod keys;
 pub(crate) use keys::RequestKeys;
 mod feedback;
+mod identity;
 mod runner;
 mod studies;
 mod wire;
@@ -24,6 +26,7 @@ use wire::*;
 
 pub(crate) const ACCOUNT_STRATEGIES: &str = "/api/v1/strategy-lab/account-strategies";
 pub(crate) const FEEDBACK: &str = "/api/v1/strategy-lab/feedback";
+pub(crate) const STUDY_CURVE: &str = "/api/v1/strategy-lab/study-curve";
 pub(crate) const STUDIES: &str = "/api/v1/strategy-lab/studies";
 pub(crate) const CATALOG: &str = "/api/v1/strategy-lab";
 pub(crate) const BACKTEST: &str = "/api/v1/strategy-lab/backtest";
@@ -37,6 +40,7 @@ pub(crate) fn routes() -> Router<AppState> {
         .route(CATALOG, get(catalog))
         .route(STUDIES, get(studies::read))
         .route(ACCOUNT_STRATEGIES, get(account_strategies::read))
+        .route(STUDY_CURVE, get(curve::read))
         .route(FEEDBACK, get(feedback::read))
         .route(BACKTEST, post(backtest))
         .route(ACTIVATE, post(activate))
@@ -53,6 +57,7 @@ pub(crate) fn routes() -> Router<AppState> {
         catalog,
         studies::read,
         account_strategies::read,
+        curve::read,
         feedback::read,
         backtest,
         activate,
@@ -69,6 +74,7 @@ pub(crate) struct StrategyLabApi;
 enum Action {
     Catalog,
     Studies,
+    StudyCurve,
     Feedback,
     AccountStrategies,
     Backtest,
@@ -85,6 +91,7 @@ impl Action {
         match self {
             Self::AccountStrategies => "account-strategies",
             Self::Feedback => "feedback",
+            Self::StudyCurve => "study-curve",
             Self::Studies => "studies",
             Self::Catalog => "catalog",
             Self::Backtest => "backtest",

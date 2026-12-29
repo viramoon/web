@@ -39,6 +39,8 @@ pub struct ResearchArtifactMetadata {
         skip_serializing_if = "Option::is_none"
     )]
     pub formula_dag_summary: Option<Option<Box<models::FormulaDagSummary>>>,
+    #[serde(rename = "gap_spans", skip_serializing_if = "Option::is_none")]
+    pub gap_spans: Option<Vec<models::GapSpan>>,
     #[serde(
         rename = "hypothesis",
         default,
@@ -86,6 +88,7 @@ impl ResearchArtifactMetadata {
             correlation_blocks: None,
             data_gaps: None,
             formula_dag_summary: None,
+            gap_spans: None,
             hypothesis: None,
             parameters: None,
             sample_interval: None,

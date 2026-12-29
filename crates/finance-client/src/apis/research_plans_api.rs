@@ -17,16 +17,44 @@ use serde::{de::Error as _, Deserialize, Serialize};
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum ListStudiesError {
+    Status400(models::ErrorBody),
     Status503(models::ErrorBody),
     UnknownValue(serde_json::Value),
 }
 
 pub async fn list_studies(
     configuration: &configuration::Configuration,
+    schema: Option<&str>,
+    state: Option<&str>,
+    study_id: Option<&str>,
+    limit: Option<u32>,
+    after: Option<&str>,
 ) -> Result<models::StudyIndex, Error<ListStudiesError>> {
+    // add a prefix to parameters to efficiently prevent name collisions
+    let p_query_schema = schema;
+    let p_query_state = state;
+    let p_query_study_id = study_id;
+    let p_query_limit = limit;
+    let p_query_after = after;
+
     let uri_str = format!("{}/api/v1/research/plans", configuration.base_path);
     let mut req_builder = configuration.client.request(reqwest::Method::GET, &uri_str);
 
+    if let Some(ref param_value) = p_query_schema {
+        req_builder = req_builder.query(&[("schema", &param_value.to_string())]);
+    }
+    if let Some(ref param_value) = p_query_state {
+        req_builder = req_builder.query(&[("state", &param_value.to_string())]);
+    }
+    if let Some(ref param_value) = p_query_study_id {
+        req_builder = req_builder.query(&[("study_id", &param_value.to_string())]);
+    }
+    if let Some(ref param_value) = p_query_limit {
+        req_builder = req_builder.query(&[("limit", &param_value.to_string())]);
+    }
+    if let Some(ref param_value) = p_query_after {
+        req_builder = req_builder.query(&[("after", &param_value.to_string())]);
+    }
     if let Some(ref user_agent) = configuration.user_agent {
         req_builder = req_builder.header(reqwest::header::USER_AGENT, user_agent.clone());
     }

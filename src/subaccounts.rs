@@ -40,6 +40,7 @@ use utoipa::{IntoParams, OpenApi, ToSchema};
 use uuid::Uuid;
 
 mod audit;
+mod daily;
 pub(crate) use audit::AUDIT;
 
 pub(crate) const OVERVIEW: &str = "/api/v1/accounts/subaccounts";
@@ -291,6 +292,8 @@ fn validate_virtual_subaccount(sub: &models::VirtualSubAccountView) -> bool {
         && opt_double_str(&sub.strategy_version_ref).is_none_or(valid_strategy_ref)
         && opt_double_str(&sub.strategy_digest).is_none_or(valid_hex64)
         && opt_double_str(&sub.pending_strategy_ref).is_none_or(valid_strategy_ref)
+        && opt_double_str(&sub.pending_strategy_digest)
+            .is_none_or(|d| valid_hex64(d) && opt_double_str(&sub.pending_strategy_ref).is_some())
         && opt_double_str(&sub.legacy_strategy_ref).is_none_or(valid_strategy_ref)
         && sub
             .legacy_positions
@@ -497,15 +500,7 @@ fn validate_entity_detail(detail: &models::EntityAccountDetail, expected_account
                 && valid_ref_token(&h.decision)
                 && valid_slug_reason(&h.reason)
         })
-        && validate_attribution_bucket(
-            &detail.attribution.signal_hypothetical,
-            "signal_hypothetical",
-            true,
-        )
-        && validate_attribution_bucket(&detail.attribution.backtest, "backtest", false)
-        && validate_attribution_bucket(&detail.attribution.simulation, "simulation", false)
-        && validate_attribution_bucket(&detail.attribution.paper, "paper", false)
-        && validate_attribution_bucket(&detail.attribution.live, "live", false)
+        && daily::valid_breakdown(&detail.attribution, false)
 }
 
 fn validate_binding_response(
@@ -1466,14 +1461,29 @@ async fn fetch_validated_detail(
     state: &AppState,
     account_id: &str,
 ) -> Result<models::EntityAccountDetail, Fault> {
+    // Control checks always read the unfiltered entity.
+    fetch_detail_page(state, account_id, &daily::Page::default()).await
+}
+
+async fn fetch_detail_page(
+    state: &AppState,
+    account_id: &str,
+    query: &daily::Page,
+) -> Result<models::EntityAccountDetail, Fault> {
     let detail = state
         .finance
-        .call_subaccounts(|cfg| {
-            let id = account_id.to_owned();
-            async move { sub_api::subaccount_entity_detail(&cfg, &id).await }
+        .call_subaccounts(|cfg| async move {
+            sub_api::subaccount_entity_detail(
+                &cfg,
+                account_id,
+                query.daily_sub_account_id.as_deref(),
+                query.daily_after.as_deref(),
+                query.daily_limit.map(u32::from),
+            )
+            .await
         })
         .await?;
-    if !validate_entity_detail(&detail, account_id) {
+    if !validate_entity_detail(&detail, account_id) || !query.matches(&detail) {
         return Err(Fault::invalid_response());
     }
     Ok(detail)
@@ -1537,11 +1547,14 @@ async fn overview(
 
 async fn detail(
     State(state): State<AppState>,
-    raw_query: RawQuery,
+    query: Result<Query<daily::Page>, QueryRejection>,
     path: Result<Path<String>, PathRejection>,
 ) -> Response {
-    if let Err(resp) = ensure_no_query(raw_query) {
-        return resp.into_response();
+    let Ok(Query(q)) = query else {
+        return daily::invalid();
+    };
+    if !q.valid() {
+        return daily::invalid();
     }
     let Ok(Path(account_id)) = path else {
         return api_error(
@@ -1564,7 +1577,7 @@ async fn detail(
             "Account unavailable",
         );
     }
-    match fetch_validated_detail(&state, &account_id).await {
+    match fetch_detail_page(&state, &account_id, &q).await {
         Ok(detail) => Json(detail).into_response(),
         Err(fault) => fault.into_response(),
     }
@@ -2572,7 +2585,13 @@ pub(crate) async fn set_execution_mode(
         Err(Err(err)) => return db_unavailable_response(err),
     };
 
+    // The old request carries no revision or digest. Do not fabricate a
+    // confirmation from a fresh read. Finance rejects incomplete virtual
+    // enables, while entity-level operations and deactivation remain usable.
     let upstream_req = models::SetExecutionModeRequest {
+        binding_revision: None,
+        strategy_version_ref: None,
+        strategy_digest: None,
         sub_account_id: req.sub_account_id.clone().map(Some),
         mode: req.mode.clone(),
         live_grant: req.live_grant.as_ref().map(|g| {
@@ -2804,6 +2823,8 @@ pub(crate) async fn strategy_switch(
 
     let sub_id_expected = req.sub_account_id.clone();
     let upstream_req = models::StrategySwitchRequest {
+        // Never guess a revision for an unconfirmed switch.
+        binding_revision: None,
         sub_account_id: req.sub_account_id,
         action: req.action,
         operator: req.operator,

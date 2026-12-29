@@ -2,8 +2,8 @@
 //! Validates the canonical read projection and rejects floats, duplicate keys,
 //! mutable versions, cross-window label leakage, or inconsistent shard/tier receipts.
 
+use crate::research::evidence::Exact;
 use finance_client::models;
-use rust_decimal::Decimal;
 use serde::{Deserialize, Deserializer, Serialize, de};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -647,45 +647,21 @@ fn valid_ident_key(s: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'_')
 }
 
-fn parse_exact_decimal(text: &str, signed: bool) -> Option<Decimal> {
-    if text.is_empty() || text.len() > 36 {
+// v4 declarations and their original headline metrics allow 18+16 digits.
+// All 34 digits fit in i128 at this fixed scale, even when a 96-bit
+// decimal coefficient would overflow. Trial diagnostics have a wider type.
+const SCALE: i128 = 10_000_000_000_000_000;
+
+fn parse_exact_decimal(text: &str, signed: bool) -> Option<i128> {
+    let value = Exact::parse(text, 18, 16)?;
+    if !signed && value < Exact::ZERO {
         return None;
     }
-    let unsigned = if let Some(rest) = text.strip_prefix('-') {
-        if !signed {
-            return None;
-        }
-        rest
-    } else {
-        if text.starts_with('+') {
-            return None;
-        }
-        text
-    };
-    let (whole, frac) = match unsigned.split_once('.') {
-        Some((w, f)) => {
-            if f.is_empty() || f.len() > 16 {
-                return None;
-            }
-            (w, f)
-        }
-        None => (unsigned, ""),
-    };
-    if whole.is_empty()
-        || whole.len() > 18
-        || (whole.len() > 1 && whole.starts_with('0'))
-        || !whole
-            .bytes()
-            .chain(frac.bytes())
-            .all(|b| b.is_ascii_digit())
-    {
-        return None;
-    }
-    if text.starts_with('-') && whole.bytes().all(|b| b == b'0') && frac.bytes().all(|b| b == b'0')
-    {
-        return None;
-    }
-    Decimal::from_str_exact(text).ok()
+    let raw = text.strip_prefix('-').unwrap_or(text);
+    let (whole, frac) = raw.split_once('.').unwrap_or((raw, "0"));
+    let units = whole.parse::<i128>().ok()? * SCALE
+        + frac.parse::<i128>().ok()? * 10_i128.pow(16 - frac.len() as u32);
+    Some(if value < Exact::ZERO { -units } else { units })
 }
 
 fn has_unsafe_token(s: &str) -> bool {
@@ -830,20 +806,17 @@ impl V4Request {
         };
         match vp.mode.as_str() {
             "exact_decimal" => {
-                m.compute_dtype == "decimal_exact"
-                    && abs_tol.is_zero()
-                    && rel_tol.is_zero()
-                    && frac == Decimal::ONE
+                m.compute_dtype == "decimal_exact" && abs_tol == 0 && rel_tol == 0 && frac == SCALE
             }
             "seeded_cpu_spotcheck" => {
-                let max_abs = Decimal::new(1, 2);
-                let max_rel = Decimal::new(5, 2);
-                abs_tol > Decimal::ZERO
+                let max_abs = SCALE / 100;
+                let max_rel = SCALE / 20;
+                abs_tol > 0
                     && abs_tol <= max_abs
-                    && rel_tol > Decimal::ZERO
+                    && rel_tol > 0
                     && rel_tol <= max_rel
-                    && frac > Decimal::ZERO
-                    && frac <= Decimal::ONE
+                    && frac > 0
+                    && frac <= SCALE
             }
             _ => false,
         }
@@ -859,10 +832,10 @@ impl V4Request {
         ) else {
             return false;
         };
-        if comm > Decimal::from(1_000)
-            || slip > Decimal::from(1_000)
-            || borrow > Decimal::from(10_000)
-            || min_notional > Decimal::from(1_000_000_000)
+        if comm > 1_000 * SCALE
+            || slip > 1_000 * SCALE
+            || borrow > 10_000 * SCALE
+            || min_notional > 1_000_000_000 * SCALE
         {
             return false;
         }
@@ -919,18 +892,17 @@ impl V4Request {
         ) else {
             return false;
         };
-        if turnover <= Decimal::ZERO
-            || turnover > Decimal::from(100)
-            || corr <= Decimal::ZERO
-            || corr > Decimal::ONE
-            || min_w < -Decimal::ONE
-            || min_w > Decimal::ONE
-            || (c.long_only && min_w < Decimal::ZERO)
-            || max_w <= Decimal::ZERO
-            || max_w > Decimal::ONE
+        if turnover <= 0
+            || turnover > 100 * SCALE
+            || corr <= 0
+            || corr > SCALE
+            || !(-SCALE..=SCALE).contains(&min_w)
+            || (c.long_only && min_w < 0)
+            || max_w <= 0
+            || max_w > SCALE
             || min_w > max_w
-            || cov <= Decimal::ZERO
-            || cov > Decimal::ONE
+            || cov <= 0
+            || cov > SCALE
         {
             return false;
         }
@@ -960,7 +932,7 @@ impl V4Request {
             let Some(w) = parse_exact_decimal(v, true) else {
                 return false;
             };
-            if !w.is_zero() {
+            if w != 0 {
                 has_nonzero = true;
             }
         }
@@ -973,8 +945,8 @@ impl V4Request {
             return false;
         };
         if !(30..=86_400).contains(&b.max_wall_seconds)
-            || max_cu <= Decimal::ZERO
-            || max_cu > Decimal::from(100_000)
+            || max_cu <= 0
+            || max_cu > 100_000 * SCALE
             || !(1..=128).contains(&b.max_attempts)
             || b.priority > 9
             || !(1..=1_i64 << 40).contains(&b.expires_at)
@@ -1091,7 +1063,7 @@ fn valid_matrix_finding(mf: &models::MatrixFinding, r: &V4Request, expected_dige
         let Some(val) = parse_exact_decimal(ic, true) else {
             return false;
         };
-        if val.abs() > Decimal::ONE {
+        if val.abs() > SCALE {
             return false;
         }
     }
@@ -1142,6 +1114,10 @@ pub(super) fn valid_summary(
         return false;
     }
     let completed = p.status == "complete";
+    let observed = opt(&p.observed_trials).copied();
+    if (!completed && observed.is_some()) || !super::telemetry::shards(p, r) {
+        return false;
+    }
     let synthetic = r.is_synthetic();
     let permission_ok = p.permission == "unknown"
         || (p.permission == "generated" && synthetic)
@@ -1157,8 +1133,10 @@ pub(super) fn valid_summary(
         if !hash_ok(&p.report)
             || p.reason != "none"
             || !p.pending.is_empty()
-            || p.accepted.len() != r.search_space.trials as usize
-            || p.attempts < r.search_space.trials
+            || observed.is_some_and(|n| !(1..=r.search_space.trials).contains(&n))
+            || p.accepted.len() != observed.unwrap_or(r.search_space.trials) as usize
+            || p.attempts < observed.unwrap_or(r.search_space.trials)
+            || !super::trials::valid(mf, r, &p.accepted, observed.is_some())
             || p.conflicts != 0
             || !valid_matrix_finding(mf, r, expected_digest)
             || if synthetic {

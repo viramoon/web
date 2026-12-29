@@ -27,6 +27,8 @@ pub struct MatrixFinding {
     pub estimated_vram_mb: u32,
     #[serde(rename = "execution_verification")]
     pub execution_verification: String,
+    #[serde(rename = "loss_curve", skip_serializing_if = "Option::is_none")]
+    pub loss_curve: Option<Vec<models::EpochLoss>>,
     #[serde(rename = "max_abs_error")]
     pub max_abs_error: String,
     #[serde(rename = "max_rel_error")]
@@ -57,8 +59,15 @@ pub struct MatrixFinding {
     pub schema: String,
     #[serde(rename = "task_type")]
     pub task_type: String,
+    #[serde(rename = "top_trials", skip_serializing_if = "Option::is_none")]
+    pub top_trials: Option<Vec<models::TopTrial>>,
     #[serde(rename = "total_shards")]
     pub total_shards: u32,
+    #[serde(
+        rename = "trial_score_histogram",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub trial_score_histogram: Option<Vec<models::TrialHistogramBin>>,
     #[serde(
         rename = "turnover",
         default,
@@ -104,6 +113,7 @@ impl MatrixFinding {
             emitted_refs,
             estimated_vram_mb,
             execution_verification,
+            loss_curve: None,
             max_abs_error,
             max_rel_error,
             net_return: None,
@@ -114,7 +124,9 @@ impl MatrixFinding {
             request_digest,
             schema,
             task_type,
+            top_trials: None,
             total_shards,
+            trial_score_histogram: None,
             turnover: None,
             verification_mode,
             verification_passed,

@@ -15,10 +15,20 @@ use serde::{Deserialize, Serialize};
 pub struct StudyIndex {
     #[serde(rename = "items")]
     pub items: Vec<models::StudyEntry>,
+    #[serde(
+        rename = "next_cursor",
+        default,
+        with = "::serde_with::rust::double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub next_cursor: Option<Option<String>>,
 }
 
 impl StudyIndex {
     pub fn new(items: Vec<models::StudyEntry>) -> StudyIndex {
-        StudyIndex { items }
+        StudyIndex {
+            items,
+            next_cursor: None,
+        }
     }
 }

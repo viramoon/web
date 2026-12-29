@@ -50,6 +50,55 @@ async fn study_reference_preserves_the_daily_report_digest_but_cannot_promote_a_
 }
 
 #[tokio::test]
+async fn registration_binds_the_approval_horizon_to_the_definition_not_the_history() {
+    fn definition_ref(item: &Value) -> Value {
+        let mut details = item["details"].clone();
+        details.as_object_mut().unwrap().remove("history");
+        let material =
+            json!({"factor_id":item["factor_id"],"version":item["version"],"details":details});
+        json!({"kind":"factor_definition","id":item["factor_id"],"version":item["version"],
+            "digest":format!("sha256:{:x}",Sha256::digest(material.to_string()))})
+    }
+
+    let mut original = reviewed();
+    original["object_ref"] = definition_ref(&original);
+    assert_eq!(
+        with_page(original.clone(), StatusCode::OK).await["items"][0],
+        original
+    );
+    for sessions in [1_u32, 2, 37, 1_u32 << 31, u32::MAX] {
+        let mut item = reviewed();
+        item["details"]["approval_horizon"] = json!(sessions);
+        item["object_ref"] = definition_ref(&item);
+        assert_eq!(
+            with_page(item.clone(), StatusCode::OK).await["items"][0],
+            item
+        );
+        item["details"]["history"][0]["reason"] = json!("Reviewed again");
+        assert_eq!(
+            with_page(item.clone(), StatusCode::OK).await["items"][0],
+            item
+        );
+        item["object_ref"] = original["object_ref"].clone();
+        with_page(item, StatusCode::BAD_GATEWAY).await;
+    }
+    for invalid in [
+        json!(0),
+        json!(-1),
+        json!(u64::from(u32::MAX) + 1),
+        json!("37"),
+        json!(true),
+        Value::Null,
+    ] {
+        let mut item = reviewed();
+        item["details"]["approval_horizon"] = invalid;
+        item["object_ref"] = definition_ref(&item);
+        let error = with_page(item, StatusCode::BAD_GATEWAY).await;
+        assert_eq!(error["error"]["code"], "finance_invalid_response");
+    }
+}
+
+#[tokio::test]
 async fn reject_a_report_with_missing_derivative_or_peer_permissions() {
     let mut item = factor_report();
     item["access"]["record_local"] = json!(false);

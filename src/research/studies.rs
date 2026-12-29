@@ -2,6 +2,9 @@
 //! local credentials, task payloads or arbitrary metadata.
 mod drive;
 mod events;
+mod page;
+mod telemetry;
+mod trials;
 mod v4;
 
 use super::*;
@@ -20,6 +23,7 @@ pub(super) fn routes() -> Router<AppState> {
 fn failed(fault: Fault) -> Response {
     use StatusCode as S;
     match fault.status {
+        S::BAD_REQUEST => page::invalid(),
         S::NOT_FOUND | S::METHOD_NOT_ALLOWED => api_error(
             S::SERVICE_UNAVAILABLE,
             "study_unavailable",
@@ -274,7 +278,7 @@ fn matches_journal(entry: &models::StudyEntry, doc: &Value) -> bool {
         }
     }
     (entry.revision < 128 || state == "cancelled")
-        && state == entry.state
+        && (state == entry.state || telemetry::dispatch_stop(entry))
         && u64::from(entry.priority) == priority
         && entry.attempt_limit == limit
 }
@@ -322,9 +326,10 @@ fn matches_control(entry: &models::StudyEntry, p: &models::StudyProgress) -> boo
 enum StudyKey {
     Historical(String, u32),
     Manifest(String),
+    Request(String, String),
 }
 
-fn checked_key(entry: &mut models::StudyEntry) -> Option<StudyKey> {
+fn checked_key(entry: &mut models::StudyEntry, query: &page::List) -> Option<StudyKey> {
     let plan = &entry.plan;
     let raw = &plan.canonical;
     if raw.len() > v4::MAX_V4_BYTES
@@ -333,6 +338,11 @@ fn checked_key(entry: &mut models::StudyEntry) -> Option<StudyKey> {
         return None;
     }
     let doc: Value = serde_json::from_str(raw).ok()?;
+    if !query.matches(entry, doc["schema"].as_str()?)
+        || !telemetry::entry(entry, doc["schema"].as_str()?)
+    {
+        return None;
+    }
     let matrix = if doc["schema"] == v4::SCHEMA_V4 {
         Some(matrix_request(entry)?)
     } else {
@@ -361,7 +371,11 @@ fn checked_key(entry: &mut models::StudyEntry) -> Option<StudyKey> {
     if !matches_journal(entry, &doc) {
         return None;
     }
-    let key = StudyKey::Historical(plan.research_id.clone(), plan.version);
+    // SDK rounds of one research project can share the same version.
+    let key = match opt_field(&plan.request_id) {
+        Some(id) => StudyKey::Request(plan.research_id.clone(), id.clone()),
+        None => StudyKey::Historical(plan.research_id.clone(), plan.version),
+    };
     let Some(p) = entry.progress.as_ref().and_then(|v| v.as_deref()) else {
         return Some(key);
     };
@@ -374,6 +388,8 @@ fn checked_key(entry: &mut models::StudyEntry) -> Option<StudyKey> {
     // hide the journal, the current revision or the rest of the inbox.
     if !matches_control(entry, p) || (entry.state == "cancelled" && !valid) {
         entry.progress = None;
+        entry.dispositions = None;
+        entry.held_reasons = None;
         return Some(key);
     }
     valid.then_some(key)
@@ -470,18 +486,42 @@ fn safe_progress(p: &models::StudyProgress, doc: &Value, revision: u32) -> bool 
         }
 }
 
-async fn index(State(s): State<AppState>) -> Result<Json<models::StudyIndex>, Response> {
+async fn index(
+    State(s): State<AppState>,
+    query: Result<Query<page::List>, QueryRejection>,
+) -> Result<Json<models::StudyIndex>, Response> {
+    let Ok(Query(q)) = query else {
+        return Err(page::invalid());
+    };
+    if !q.valid() {
+        return Err(page::invalid());
+    }
+    let query = &q;
     let mut items = s
         .finance
-        .read(|cfg| async move { upstream::list_studies(&cfg).await })
+        .read(|cfg| async move {
+            upstream::list_studies(
+                &cfg,
+                query.schema.as_deref(),
+                query.state.as_deref(),
+                query.study_id.as_deref(),
+                query.limit.map(u32::from),
+                query.after.as_deref(),
+            )
+            .await
+        })
         .await
         .map_err(failed)?;
     let mut keys = BTreeSet::new();
-    if items.items.len() > 64
-        || !items
-            .items
-            .iter_mut()
-            .all(|e| checked_key(e).is_some_and(|key| keys.insert(key)))
+    let mut digests = BTreeSet::new();
+    if items.items.len() > usize::from(q.limit.unwrap_or(64))
+        || opt_field(&items.next_cursor).is_some_and(|next| {
+            !hex(next, 64) || Some(next) == q.after.as_ref() || items.items.is_empty()
+        })
+        || !items.items.iter_mut().all(|e| {
+            digests.insert(e.plan.digest.clone())
+                && checked_key(e, query).is_some_and(|key| keys.insert(key))
+        })
     {
         return Err(Fault::invalid_response().into_response());
     }
