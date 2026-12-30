@@ -56,10 +56,10 @@
       "source": "运行 cargo test --locked --offline --lib f10c_。期权、深度、敞口、历史、预算、覆盖和版本 3.0 的证据都在测试运行时构造。回环替身按固定错误码构造读源未接入响应，随后返回空产品目录，核对六条查询路径。 合成持仓量比较跨美东夏令时并保留超过安全整数的张数。"
     },
     "openapi/finance.openapi.json": {
-      "sha256": "5e6066977dc900cdd59fadf7e6d06e84b95d94fca86f341733dbfecb50c10af9",
+      "sha256": "7b03c36e518a1920f11eb63646dcb3e43409ca99a204e19dace40ebbdebfde0a",
       "generator": "scripts/gen-finance-client.sh",
       "seed": "openapi/finance.commit 记录的 Finance 提交",
-      "source": "运行 scripts/gen-finance-client.sh from-finance LOCAL_FINANCE SHA，其中 SHA 取自 openapi/finance.commit。finance-api 从 handler 和类型紧凑导出 HTTP 契约，包含指标目录、逐笔与跨市场分析、索引行情分区查询、回测轻量列表与复盘，以及自选订阅的部分接受结果。 新增同一到期日的两日持仓量窗口、市场雷达、按日大单归档和 Theta 公布日比较。扫描器增加只读榜单、名次、筛选与实时覆盖结构。账户总览、精确十进制、敞口、对账和明细分页查询，以及多实体账户与虚拟子账户分配归因、父子双层风控与三级停发新单围栏契约。 PaperStrategy v1 和 v2 仅导出校验、登记、摘要和指定版本预览契约，不包含实际策略。v2 预览可带上游的指数类型校验范围。 研究计划仅保留只读任务列表和匿名报告结构，不含任何外部计划或结果。 新增事件完成摘要与无评分阶段诊断契约，不含数据。 新增实际系列、逐笔规格、可计价张数、底层回执和持仓单位契约。"
+      "source": "运行 scripts/gen-finance-client.sh from-finance LOCAL_FINANCE SHA，其中 SHA 取自 openapi/finance.commit。finance-api 从 handler 和类型紧凑导出 HTTP 契约，包含指标目录、逐笔与跨市场分析、索引行情分区查询、回测轻量列表与复盘，以及自选订阅的部分接受结果。 新增同一到期日的两日持仓量窗口、市场雷达、按日大单归档和 Theta 公布日比较。扫描器增加只读榜单、名次、筛选与实时覆盖结构。账户总览、精确十进制、敞口、对账和明细分页查询，以及多实体账户与虚拟子账户分配归因、父子双层风控与三级停发新单围栏契约。 PaperStrategy v1 和 v2 仅导出校验、登记、摘要和指定版本预览契约，不包含实际策略。v2 预览可带上游的指数类型校验范围。 研究计划仅保留只读任务列表和匿名报告结构，不含任何外部计划或结果。 新增事件完成摘要与无评分阶段诊断契约，不含数据。 新增实际系列、逐笔规格、可计价张数、底层回执和持仓单位契约。 包含可选的实际最后交易时刻字段。"
     },
     "openapi/finance.option-flow-stream-examples.json": {
       "sha256": "ccaa760e1b7f854a9a612df0053d4660f73592839bb5100241a84b3d77399450",
@@ -158,10 +158,10 @@
       "source": "运行 cargo test --locked --offline market_reads::tests::option_history。用固定的合成期权根、日期与精确十进制在进程内构造矩阵、逐笔和 6 组比较，仅通过回环替身复核管理员权限、报价时钟与分母。"
     },
     "src/market_reads/tests/minute_coverage.rs": {
-      "sha256": "4701f15241402afaadf87539606d9529e897caca3e60466f0c0e29c513b372b6",
+      "sha256": "850cce64222681d97c12d9bed90ab0fc14e9cc472cbfe2f949868bfef1051887",
       "generator": "src/market_reads/tests.rs",
       "seed": "fixed",
-      "source": "运行 cargo test --locked --offline market_reads::tests::minute_coverage。进程内合成美股半日市、期权分时状态与精确十进制柱，核验时间、身份和权限。固定纽约时钟、合成隔夜分钟串和指数柱也覆盖提前收市、TICK 正负值及闭合边界。"
+      "source": "运行 cargo test --locked --offline market_reads::tests::minute_coverage。进程内合成美股半日市、期权分时状态与精确十进制柱，核验时间、身份和权限。固定纽约时钟、合成隔夜分钟串和指数柱也覆盖提前收市、TICK 正负值及闭合边界。 以合成分钟串和时刻检验期货最后交易日的闭合与截止边界、错日、错位和不适用资产。"
     },
     "scripts/research_library.py": {
       "sha256": "5fc777acf9c47dfba8bc20600c7a45077c11dd125656dec2eede740233009694",
@@ -194,10 +194,10 @@
       "source": "运行 cargo test --lib --locked w1_http_tests。用固定的合成 OHLC 探针检查脱敏，临时文件、隔离套接字与内存路由验证管理员会话、游客和主机配置。策略实验室子模块用隔离的合成进程验证信号与执行回执。 新增 market_controls 子模块，用内存路由和本机临时套接字核验清单及许可写操作的会话、来源和防重放要求。"
     },
     "src/market_options/radar/coverage.rs": {
-      "sha256": "3e0d345fa8aa723c392b8685915830fb3b70cd716f8a9b2ce85c954f633e98e1",
+      "sha256": "1e446f8c3558a769daea0006839ee9c9820447594ee36eedb382f6ffdb6b078c",
       "generator": "src/market_reads/tests/minute_coverage.rs",
       "seed": "fixed",
-      "source": "运行 cargo test --locked --offline market_options::radar::coverage 与 market_reads::tests::minute_coverage。通过回环替身构建固定日期和精确 OHLC，另在查询层核对纽约开盘前后的日期上限。 使用名称投影验证所有已支持的定月格式和历史指数。"
+      "source": "运行 cargo test --locked --offline market_options::radar::coverage 与 market_reads::tests::minute_coverage。通过回环替身构建固定日期和精确 OHLC，另在查询层核对纽约开盘前后的日期上限。 使用名称投影验证所有已支持的定月格式和历史指数。 核验期货最后交易时刻与受限分钟后缀。"
     },
     "src/market-names.json": {
       "sha256": "66b0b18d0062fbb83b4ecc0ae74c3d7c64b09853350c700516bad8346239268c",
