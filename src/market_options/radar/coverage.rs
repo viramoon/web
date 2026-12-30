@@ -83,6 +83,35 @@ impl Request {
         }
         future_expiry(&self.symbol).is_some_and(|exp| date >= exp)
     }
+    fn session_matches(
+        &self,
+        date: NaiveDate,
+        day: &CoverageDay,
+        option: bool,
+        future: bool,
+    ) -> bool {
+        let Some(stamp) = opt(&day.last_trade_at) else {
+            return valid_day(day, option, future, self.outside(date));
+        };
+        // The final trade date alone gives no intraday boundary. Only an
+        // explicit instant can admit this row. Keep original receipt lengths.
+        let Ok(cutoff) = DateTime::parse_from_rfc3339(stamp) else {
+            return false;
+        };
+        let local = cutoff.with_timezone(&New_York);
+        let end = 360 + local.num_seconds_from_midnight() as usize / 60;
+        future
+            && day.start_minute == 0
+            && future_expiry(&self.symbol) == Some(date)
+            && local.date_naive() == date
+            && end <= 1380
+            && !matches!(
+                day.state.as_str(),
+                "closed" | "outside" | "unlisted" | "unplanned" | "seed"
+            )
+            && day.minutes.trim_end_matches('o').len() == end.min(day.minutes.len())
+            && valid_day(day, option, future, false)
+    }
     fn validate(&self, page: &MinuteCoverage) -> Result<(), OptionReadError> {
         grant(&page.access)?;
         let option = self.expiry.is_some();
@@ -133,7 +162,7 @@ impl Request {
         for (d, row) in self.start.iter_days().zip(&page.days) {
             let overnight = future && row.start_minute == 0;
             if row.session_date != d.to_string()
-                || !valid_day(row, option, future, self.outside(d))
+                || !self.session_matches(d, row, option, future)
                 || opt(&row.receipt).is_some_and(|r| {
                     !super::watermarks::valid_day_receipt(r, overnight, row.minutes.len())
                 })
@@ -154,6 +183,11 @@ impl Request {
             };
             let closed = elapsed.saturating_sub(2) / 60;
             for (i, code) in row.minutes.bytes().enumerate() {
+                if code == b'o' {
+                    // session_matches verified the entire suffix. It cannot
+                    // carry bars, even if that clock minute has not elapsed.
+                    continue;
+                }
                 let minute = row.start_minute + i as u32;
                 if (code == b'f') != (minute >= closed) {
                     return Err(invalid());
@@ -247,7 +281,12 @@ fn valid_day(day: &CoverageDay, option: bool, future: bool, outside: bool) -> bo
         "retry" | "blocked" if option => b"bpzqnlwrxf",
         _ => return false,
     };
-    day.minutes.bytes().all(|b| allowed.contains(&b))
+    let active = if future && opt(&day.last_trade_at).is_some() {
+        day.minutes.trim_end_matches('o')
+    } else {
+        day.minutes.as_str()
+    };
+    active.bytes().all(|b| allowed.contains(&b))
 }
 fn valid_bar(b: &CoverageBar, asset: &str, symbol: &str) -> bool {
     let [Some(o), Some(h), Some(l), Some(c)] =

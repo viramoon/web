@@ -283,3 +283,58 @@ async fn reject_shortened_overnight_masks_wrong_asset_and_expired_futures() {
             .await;
     }
 }
+
+#[tokio::test]
+async fn final_future_session_requires_a_matching_instant_and_closed_suffix() {
+    // 18:00 on the preceding evening to 09:30 Eastern. Keep all 1,140
+    // positions from the short-day ledger so a sparse receipt stays verifiable.
+    let symbol = "ES-20251128";
+    let path = STOCK.replace("TEST", symbol);
+    let mut data = future_page(symbol, 1140);
+    let mask = format!("b{}{}", "n".repeat(929), "o".repeat(210));
+    data["days"][1]["minutes"] = mask.clone().into();
+    data["days"][1]["last_trade_at"] = "2025-11-28T14:30:00Z".into();
+    let mut intraday = data.clone();
+    intraday["as_of"] = "2025-11-28T14:29:00Z".into();
+    intraday["days"][1]["minutes"] = format!("b{}ff{}", "n".repeat(927), "o".repeat(210)).into();
+    let mut full = data.clone();
+    full["days"][1]["last_trade_at"] = "2025-11-28T18:00:00Z".into();
+    full["days"][1]["minutes"] = format!("b{}", "n".repeat(1139)).into();
+    for ok in [data.clone(), intraday, full] {
+        let f = Fixture::start(vec![Exchange::ok(path.clone(), ok.clone())]).await;
+        assert_eq!(f.get_json(&path, StatusCode::OK).await, ok);
+        f.upstream_expectations_met();
+    }
+    for (field, value) in [
+        ("last_trade_at", Value::Null),
+        ("last_trade_at", json!("2025-11-28T14:31:00Z")),
+        ("last_trade_at", json!("2025-11-27T14:30:00Z")),
+        ("last_trade_at", json!("bad-clock")),
+        (
+            "minutes",
+            json!(format!("b{}{}", "n".repeat(928), "o".repeat(210))),
+        ),
+        ("minutes", json!(mask.replacen("o", "n", 1))),
+        ("minutes", json!(mask.replacen("n", "o", 1))),
+        ("minutes", json!(mask.replacen("o", "b", 1))),
+    ] {
+        let mut bad = data.clone();
+        bad["days"][1][field] = value;
+        let f = Fixture::start(vec![Exchange::ok(path.clone(), bad)]).await;
+        f.get_json(&path, StatusCode::BAD_GATEWAY).await;
+        f.upstream_expectations_met();
+    }
+    for wrong in ["ES-20251127", "ES-20251219"] {
+        let mut bad = data.clone();
+        bad["symbol"] = wrong.into();
+        let other = STOCK.replace("TEST", wrong);
+        let f = Fixture::start(vec![Exchange::ok(other.clone(), bad)]).await;
+        f.get_json(&other, StatusCode::BAD_GATEWAY).await;
+        f.upstream_expectations_met();
+    }
+    let mut stock = page(false);
+    stock["days"][1]["last_trade_at"] = data["days"][1]["last_trade_at"].clone();
+    let f = Fixture::start(vec![Exchange::ok(STOCK.into(), stock)]).await;
+    f.get_json(STOCK, StatusCode::BAD_GATEWAY).await;
+    f.upstream_expectations_met();
+}

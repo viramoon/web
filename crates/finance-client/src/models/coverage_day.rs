@@ -13,6 +13,14 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize)]
 pub struct CoverageDay {
+    /// Verified final trading instant. A trailing 'o' is outside the contract lifecycle.
+    #[serde(
+        rename = "last_trade_at",
+        default,
+        with = "::serde_with::rust::double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub last_trade_at: Option<Option<String>>,
     #[serde(rename = "minutes")]
     pub minutes: String,
     #[serde(
@@ -45,6 +53,7 @@ impl CoverageDay {
         state: String,
     ) -> CoverageDay {
         CoverageDay {
+            last_trade_at: None,
             minutes,
             reason: None,
             receipt: None,
