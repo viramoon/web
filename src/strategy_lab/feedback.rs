@@ -82,7 +82,7 @@ struct LabFeedbackRef {
     linked: bool,
 }
 
-#[derive(Serialize, Deserialize, ToSchema)]
+#[derive(PartialEq, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "snake_case")]
 enum LabTransferState {
     Pending,
@@ -99,6 +99,14 @@ struct LabMarketTransfer {
     required: u32,
     verified: u32,
     expires_at: u64,
+    /// Counts request partitions, which may share a trading date.
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[schema(nullable = false)]
+    coverage_unit: Option<LabCoverageUnit>,
     #[serde(
         default,
         deserialize_with = "present",
@@ -137,14 +145,23 @@ struct LabMarketTransfer {
 }
 
 #[derive(Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+enum LabCoverageUnit {
+    Partition,
+}
+
+#[derive(Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
 enum LabFrequency {
     #[serde(rename = "1m")]
     Minute,
     #[serde(rename = "1d")]
     Day,
+    Mixed,
+    Event,
 }
 
-#[derive(Serialize, Deserialize, ToSchema)]
+#[derive(PartialEq, Eq, Hash, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "snake_case")]
 enum LabMarketSource {
     Databento,
@@ -234,68 +251,131 @@ impl LabFeedbackGroup {
     }
 }
 
+impl LabTransferState {
+    fn from_code(code: &str) -> Option<Self> {
+        match code {
+            "verified" => Some(Self::Ready),
+            "missing" | "deferred" | "syncing" => Some(Self::Pending),
+            "catalog_missing"
+            | "unlisted"
+            | "identity_conflict"
+            | "outside_lifecycle"
+            | "ambiguous_source"
+            | "basis_conflict"
+            | "insufficient_granularity"
+            | "permission"
+            | "unconfigured"
+            | "contract"
+            | "as_of"
+            | "partial_coverage"
+            | "no_observations"
+            | "invalid"
+            | "expired"
+            | "limit"
+            | "cancelled"
+            | "not_entitled"
+            | "retry_exhausted" => Some(Self::Blocked),
+            _ => None,
+        }
+    }
+
+    fn coverage_state(&self, verified: u32, required: u32) -> LabCoverageState {
+        match self {
+            Self::Pending if 0 < verified && verified < required => LabCoverageState::Partial,
+            Self::Pending => LabCoverageState::Pending,
+            Self::Ready => LabCoverageState::Ready,
+            Self::Blocked => LabCoverageState::Blocked,
+        }
+    }
+}
+
 impl LabMarketTransfer {
-    // Each data-only ticket binds a single instrument and route. Drive task
-    // coverage is a different multi-source contract, not inferred here.
+    // Old single-instrument scope must still match the whole ticket. The
+    // partition contract instead reports an exhaustive set of provider totals.
     fn coverage_valid(&self) -> bool {
-        let item = match (
+        let (frequency, count, rows) = match (
             &self.frequency,
             self.start_date,
             self.end_date,
             self.instrument_count,
             self.source_coverage.as_deref(),
         ) {
-            (None, None, None, None, None) => return true,
-            (Some(_), Some(start), Some(end), Some(1), Some([item])) if start <= end => item,
+            (None, None, None, None, None) => return self.coverage_unit.is_none(),
+            (Some(frequency), Some(start), Some(end), Some(count), Some(rows)) if start <= end => {
+                (frequency, count, rows)
+            }
             _ => return false,
         };
-        let expected = match self.state {
-            LabTransferState::Pending if 0 < self.verified && self.verified < self.required => {
-                LabCoverageState::Partial
-            }
-            LabTransferState::Pending => LabCoverageState::Pending,
-            LabTransferState::Ready => LabCoverageState::Ready,
-            LabTransferState::Blocked => LabCoverageState::Blocked,
+        if self.coverage_unit.is_some() {
+            return self.partitions_valid(frequency, count, rows);
+        }
+        let [item] = rows else {
+            return false;
         };
-        item.state == expected
+        count == 1
+            && matches!(frequency, LabFrequency::Minute | LabFrequency::Day)
+            && item.state == self.state.coverage_state(self.verified, self.required)
             && item.required == self.required
             && item.verified == self.verified
             && item.code.as_ref().is_none_or(|code| code == &self.code)
     }
 
+    fn partitions_valid(
+        &self,
+        frequency: &LabFrequency,
+        count: u32,
+        rows: &[LabSourceCoverage],
+    ) -> bool {
+        if !(1..=self.required.min(500)).contains(&count)
+            || !(1..=3).contains(&rows.len())
+            || rows.len() > count as usize
+            || (matches!(frequency, LabFrequency::Mixed) && self.required < 2)
+        {
+            return false;
+        }
+        let mut seen = HashSet::new();
+        let (mut verified, mut required) = (0, 0);
+        // Mirror the owner: waiting work precedes blocks. Within each class use
+        // the first reason in lexical order, independent of the provider order.
+        let mut leading = (2, "verified");
+        for row in rows {
+            let Some(code) = row.code.as_deref() else {
+                return false;
+            };
+            let Some(state) = LabTransferState::from_code(code) else {
+                return false;
+            };
+            if matches!(row.source, LabMarketSource::DriveMacro)
+                || (matches!(frequency, LabFrequency::Event)
+                    && !matches!(row.source, LabMarketSource::Thetadata))
+                || !seen.insert(&row.source)
+                || !(1..=self.required).contains(&row.required)
+                || row.verified > row.required
+                || (state == LabTransferState::Ready && row.verified != row.required)
+                || state.coverage_state(row.verified, row.required) != row.state
+            {
+                return false;
+            }
+            verified += row.verified;
+            required += row.required;
+            let rank = match state {
+                LabTransferState::Pending => 0,
+                LabTransferState::Blocked => 1,
+                LabTransferState::Ready => 2,
+            };
+            leading = leading.min((rank, code));
+        }
+        required == self.required && verified == self.verified && leading.1 == self.code
+    }
+
     fn valid(&self) -> bool {
         sha(&self.request)
-            && self.coverage_valid()
             && (1..=100_000).contains(&self.required)
             && self.verified <= self.required
             && (1..=8_640_000_000_000).contains(&self.expires_at)
-            && match self.state {
-                LabTransferState::Ready => {
-                    self.code == "verified" && self.verified == self.required
-                }
-                LabTransferState::Pending => {
-                    matches!(self.code.as_str(), "missing" | "deferred" | "syncing")
-                }
-                LabTransferState::Blocked => matches!(
-                    self.code.as_str(),
-                    "catalog_missing"
-                        | "unlisted"
-                        | "identity_conflict"
-                        | "outside_lifecycle"
-                        | "ambiguous_source"
-                        | "basis_conflict"
-                        | "insufficient_granularity"
-                        | "permission"
-                        | "unconfigured"
-                        | "contract"
-                        | "as_of"
-                        | "partial_coverage"
-                        | "no_observations"
-                        | "invalid"
-                        | "expired"
-                        | "limit"
-                ),
-            }
+            && LabTransferState::from_code(&self.code).as_ref() == Some(&self.state)
+            && (self.state != LabTransferState::Ready || self.verified == self.required)
+            && self.coverage_valid()
     }
 }
 
