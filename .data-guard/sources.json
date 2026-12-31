@@ -20,10 +20,10 @@
       "source": "运行 cargo test --locked market_reads::tests::chart。该测试用固定时钟、虚构标的、合成 OHLCV 和固定十进制指标值构造图表投影。用固定 SMA 参数和输出元数据构造指标目录，覆盖授权、查询和精度校验。"
     },
     "src/market_stream/replay/tests.rs": {
-      "sha256": "9854b024eb2cdd8a4154cfa385836021945ef215a532fb1d0d7fb7dd054a074a",
+      "sha256": "8a0badb0126f1b6a9471db65155f0e6ca40a9b6ead2e52a73641d84582dd3552",
       "generator": "src/market_stream/fixture.rs",
       "seed": "fixed",
-      "source": "运行 cargo test --locked --offline market_stream::replay。用固定时钟、十进制和超出 JavaScript 安全整数的序号构造合成快照、增量、重置和永续合约上下文。"
+      "source": "运行 cargo test --locked --offline market_stream::replay。用固定时钟、十进制和超出 JavaScript 安全整数的序号构造合成快照、增量、连接状态、盘口修订、重置和永续合约上下文。"
     },
     "src/market_stream/transport_tests.rs": {
       "sha256": "c109c527b8fa586fd523049d9669d329f856cd4d0281f88a3a9a97c6d1e7fdd6",

@@ -174,6 +174,22 @@ fn check_record(
     Ok(())
 }
 
+/// Neither the REST fold nor a streaming consumer can apply deltas across
+/// a loss of continuity or a retroactive change to the book.
+pub(crate) fn invalidates_book(message: &models::Message) -> bool {
+    use models::{ConnectionState, MarketMessage, Message};
+
+    match message {
+        Message::MessageOneOf3(_) | Message::MessageOneOf4(_) => true,
+        Message::MessageOneOf6(status) => status.payload.state != ConnectionState::Connected,
+        Message::MessageOneOf2(correction) => matches!(
+            correction.payload.replacement.as_ref(),
+            MarketMessage::MarketMessageOneOf2(_) | MarketMessage::MarketMessageOneOf3(_)
+        ),
+        _ => false,
+    }
+}
+
 pub(crate) fn event_version_matches(event: &models::Event) -> bool {
     use models::Message;
 
