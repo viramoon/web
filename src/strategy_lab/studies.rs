@@ -16,7 +16,7 @@ use chrono::{DateTime, NaiveDate, NaiveDateTime};
 mod model;
 use model::{LabModel, models};
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use utoipa::ToSchema;
 
 #[derive(Serialize, Deserialize, ToSchema)]
@@ -473,6 +473,7 @@ impl LabRound {
             return false;
         };
         (1..=999_999).contains(&self.number)
+            && (self.number == 1) == self.parent.is_none()
             && linked_digests(self.plan_digests.as_deref())
             && linked_digests(self.transfer_requests.as_deref())
             && data
@@ -581,6 +582,32 @@ impl LabRound {
     }
 }
 
+impl LabStudy {
+    fn valid_rounds(&self) -> bool {
+        let mut by_number = HashMap::new();
+        let mut by_digest = HashMap::new();
+        for round in &self.rounds {
+            if !round.valid()
+                || by_number.insert(round.number, &round.digest).is_some()
+                || by_digest.insert(&round.digest, round.number).is_some()
+            {
+                return false;
+            }
+        }
+        // A page may arrive newest-first or omit the preceding round. Check
+        // both directions when either the claimed digest or number is visible.
+        self.rounds.iter().all(|round| {
+            round.parent.as_ref().is_none_or(|parent| {
+                let previous = round.number - 1;
+                by_number
+                    .get(&previous)
+                    .is_none_or(|digest| *digest == parent)
+                    && by_digest.get(parent).is_none_or(|n| *n == previous)
+            })
+        })
+    }
+}
+
 impl LabStudies {
     fn valid(&self) -> bool {
         let mut ids = HashSet::new();
@@ -593,8 +620,6 @@ impl LabStudies {
             && models(&self.models, false)
             && self.studies.len() <= 50
             && self.studies.iter().all(|s| {
-                let mut digests = HashSet::new();
-                let mut numbers = HashSet::new();
                 id(&s.id)
                 && text(&s.id)
                 && ids.insert(&s.id)
@@ -608,9 +633,7 @@ impl LabStudies {
                 && text(&s.question)
                 && refs(&s.documents)
                 && s.rounds.len() <= 64
-                && s.rounds
-                    .iter()
-                    .all(|r| digests.insert(&r.digest) && numbers.insert(r.number) && r.valid())
+                && s.valid_rounds()
             })
     }
 }

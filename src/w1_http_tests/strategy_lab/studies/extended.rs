@@ -165,6 +165,85 @@ fn paged_study() -> Value {
 }
 
 #[tokio::test]
+async fn validation_ranking_requires_funded_trades_within_the_reported_window() {
+    let (app, admin, dir) = fixture(None);
+    let file = dir.path().join("studies.json");
+    for (total, funded, reported, ranked, status) in [
+        (1, 0, Value::Null, Value::Null, 200),
+        (1, 0, json!("0"), Value::Null, 200),
+        (1, 0, json!("0"), json!("0"), 502),
+        (1, 1, json!("-0.2"), json!("0.2"), 502),
+        (0, 1, json!("-0.2"), json!("-0.2"), 502),
+        (18, 1, json!("-0.2"), json!("-0.2"), 502),
+    ] {
+        let mut book = ledger();
+        let trial = &mut book["studies"][0]["rounds"][0]["trials"][0];
+        trial["result"]["metrics"]["trades"] = json!(total);
+        trial["result"]["validation_metrics"]["trades"] = json!(funded);
+        trial["result"]["validation_metrics"]["sharpe"] = reported;
+        trial["result"]["validation_sharpe"] = ranked;
+        trial["funnel"]["funded"] = json!(funded);
+        trial["segments"][0]["trades"] = json!(funded);
+        trial["stops"] = json!(0);
+        fs::write(&file, book.to_string()).unwrap();
+        let response = send(
+            &app,
+            Request::get(STUDIES).header(header::AUTHORIZATION, &admin),
+            Body::empty(),
+        )
+        .await;
+        assert_eq!(response.status(), status);
+        assert_no_store(&response);
+        if status == 200 {
+            assert_eq!(response_json(response).await, book);
+        }
+    }
+}
+
+#[tokio::test]
+async fn visible_rounds_must_link_even_when_individually_sealed_and_out_of_order() {
+    let (app, admin, dir) = fixture(None);
+    let file = dir.path().join("studies.json");
+    let mut book = paged_study();
+    let first = book["studies"][0]["rounds"][0].clone();
+    let round = |number: u32, parent: Value| {
+        let mut item = first.clone();
+        item["number"] = json!(number);
+        item["parent"] = parent;
+        seal(&mut item);
+        item
+    };
+    let second = round(2, first["digest"].clone());
+    let third = round(3, second["digest"].clone());
+    for (rounds, status) in [
+        (json!([third, first, second]), 200),
+        (json!([third, first]), 200),
+        (json!([second]), 200),
+        (json!([round(1, json!("e".repeat(64)))]), 502),
+        (json!([round(2, Value::Null)]), 502),
+        (json!([round(2, json!("e".repeat(64))), first]), 502),
+        (json!([first, round(3, first["digest"].clone())]), 502),
+    ] {
+        book["studies"][0]["rounds"] = rounds;
+        fs::write(&file, book.to_string()).unwrap();
+        let response = send(
+            &app,
+            Request::get(STUDIES).header(header::AUTHORIZATION, &admin),
+            Body::empty(),
+        )
+        .await;
+        assert_eq!(response.status(), status);
+        assert_no_store(&response);
+        let body = response_json(response).await;
+        if status == 200 {
+            assert_eq!(body, book);
+        } else {
+            assert!(!body.to_string().contains(first["digest"].as_str().unwrap()));
+        }
+    }
+}
+
+#[tokio::test]
 async fn pagination_preserves_study_identity_and_sparse_full_window_counts() {
     let (app, admin, dir) = fixture(None);
     let file = dir.path().join("studies.json");

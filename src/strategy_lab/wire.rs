@@ -397,7 +397,19 @@ impl LabResult {
             self.validation_periods,
         ) {
             (None, None, None) => true,
-            (Some(m), Some(1..), Some(1..)) => m.valid() && m.sharpe == self.validation_sharpe,
+            (Some(m), Some(train @ 1..), Some(validation @ 1..)) => {
+                // A raw Sharpe can be reported for a flat path. Only funded
+                // validation trades produce an eligible comparison score.
+                m.valid()
+                    && m.trades <= validation
+                    && m.trades <= self.metrics.trades
+                    && self.metrics.trades <= train.saturating_add(validation)
+                    && if m.trades == 0 {
+                        self.validation_sharpe.is_none()
+                    } else {
+                        self.validation_sharpe == m.sharpe
+                    }
+            }
             _ => false,
         };
         let mut ids = HashSet::new();

@@ -228,6 +228,12 @@
       "generator": "src/w1_http_tests.rs",
       "seed": "fixed",
       "source": "运行 cargo test --locked --offline market_controls。进程内会话、临时 Unix 套接字、虚构确认字符串和拒绝响应验证两项管理操作。"
+    },
+    "src/w1_http_tests/strategy_lab/studies/extended.rs": {
+      "sha256": "29cc7f6abc0d62468cde0cfdfeba79e6a2daad1bdebed55454802dcdadfaf676",
+      "generator": "src/w1_http_tests/strategy_lab/studies.rs",
+      "seed": "fixed",
+      "source": "由 ledger() 合成固定验证窗口、分组、交易笔数和精确小数。paged_study() 与 seal() 在内存构造首轮、后继、缺页、乱序与父轮矛盾，另组合零成交、评级为空及笔数超界的反例。运行 cargo test --locked --lib w1_http_tests::strategy_lab::studies::extended 复核，不读取真实账户或行情。"
     }
   }
 }
