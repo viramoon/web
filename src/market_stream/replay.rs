@@ -2,7 +2,7 @@ use super::AUTH_INTERVAL;
 use crate::{
     auth::WriteAccess,
     finance::Finance,
-    market_reads::{event_version_matches, wal_page},
+    market_reads::{event_version_matches, invalidates_book, wal_page},
     market_types::{valid_instrument_id, valid_token},
 };
 use axum::http::{HeaderMap, StatusCode};
@@ -271,12 +271,12 @@ impl Delivery {
                 return Err(discontinuity);
             }
         }
-        match *event.message {
+        match event.message.as_ref() {
             Message::MarketMessageOneOf2(_) => self.has_book_snapshot = true,
             Message::MarketMessageOneOf3(_) if !self.has_book_snapshot => {
                 return Err(ReplayError::ResetRequired(ResetReason::SnapshotRequired));
             }
-            Message::MessageOneOf3(_) | Message::MessageOneOf4(_) => self.has_book_snapshot = false,
+            message if invalidates_book(message) => self.has_book_snapshot = false,
             _ => {}
         }
         let event = Arc::new(event);

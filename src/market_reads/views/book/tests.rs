@@ -1,7 +1,7 @@
 use super::*;
 use finance_client::models::{
-    self, BookDelta, BookSnapshot, BookUpdate, Event, MarketMessageOneOf2, MarketMessageOneOf3,
-    market_message_one_of_2, market_message_one_of_3,
+    self, BookDelta, BookSnapshot, BookUpdate, ConnectionState, Event, MarketMessageOneOf2,
+    MarketMessageOneOf3, market_message_one_of_2, market_message_one_of_3,
 };
 
 fn query() -> WindowQuery {
@@ -53,6 +53,72 @@ fn delta(seq: u64, venue_instrument: &str) -> WalRecord {
             ]),
         ))),
     )
+}
+
+fn status(seq: u64, state: ConnectionState) -> WalRecord {
+    record(
+        seq,
+        "SYNTH.XNYS",
+        Message::MessageOneOf6(Box::new(models::MessageOneOf6::new(
+            models::message_one_of_6::Kind::Status,
+            models::Status::new(state),
+        ))),
+    )
+}
+
+#[test]
+fn connection_recovery_alone_cannot_restore_an_old_quote() {
+    let instrument = "SYNTH.XNYS";
+    for state in [ConnectionState::Degraded, ConnectionState::Disconnected] {
+        let page = [
+            snapshot(1, instrument),
+            status(2, ConnectionState::Connected),
+            status(3, state),
+            status(4, ConnectionState::Connected),
+            delta(5, instrument),
+            snapshot(6, instrument),
+        ];
+        let read = |end| FoldedBook::read(&query(), &page[..end]).ok().unwrap();
+        assert_eq!(read(2).observation.unwrap().seq, "1");
+        for end in 3..=5 {
+            let lost = read(end);
+            assert!(matches!(lost.state(), BookState::SnapshotRequired));
+            assert!(lost.levels.is_none());
+        }
+        let renewed = read(6);
+        assert!(matches!(renewed.state(), BookState::Observed));
+        assert_eq!(renewed.observation.unwrap().seq, "6");
+        assert_eq!(
+            renewed.levels.unwrap().into_quote().0.unwrap().price,
+            "10.00"
+        );
+    }
+}
+
+#[test]
+fn single_level_snapshots_replace_both_sides_and_validate_every_entry() {
+    let mut page: Vec<_> = (1..=126).map(|seq| snapshot(seq, "SYNTH.XNYS")).collect();
+    page.push(depth(127, vec![], levels_at(&["12.0100"])));
+    let book = FoldedBook::read(&query(), &page).ok().unwrap();
+    let (bid, ask) = book.levels.unwrap().into_quote();
+    assert!(bid.is_none());
+    assert_eq!(ask.unwrap().price, "12.0100");
+    page.push(depth(128, vec![], vec![]));
+    let empty = FoldedBook::read(&query(), &page).ok().unwrap();
+    assert!(matches!(empty.state(), BookState::Observed));
+    assert_eq!(empty.levels.unwrap().into_book(), (vec![], vec![]));
+
+    for (price, quantity) in [("01", "1"), ("12", "0.000"), ("12", "-1")] {
+        page[1] = depth(
+            2,
+            vec![BookLevel::new(price.into(), quantity.into())],
+            vec![],
+        );
+        assert!(matches!(
+            FoldedBook::read(&query(), &page),
+            Err(MarketReadError::InvalidResponse)
+        ));
+    }
 }
 
 #[test]

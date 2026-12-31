@@ -456,6 +456,8 @@ Cookie 使用 `HttpOnly; Secure; SameSite=Strict; Path=/`，作用域为当前�
 
 WAL 视图使用 `source`、`product` 和 F1 `instrument_id`。盘口和报价还须指定 `channel`。视图每页最多扫描 128 条 WAL 记录，响应给出实际覆盖和继续游标。历史列表可用带时区的半开区间 `[from, until)` 筛选 bar 的开盘时间或事件的交易所时间，`as_of` 按首次可用时间筛选。盘口状态为 `observed`、`snapshot_required` 或 `unknown`，失同步后盘口及最佳档为空。报价为所选频道的观察。它的时效以观测时间与 WAL 覆盖为准。
 
+`/market/book` 和 `/market/quotes` 逐条核验可见快照。单档快照也会完整替换两侧，缺少的一侧不会沿用旧报价。连接降级（`degraded`）、断开（`disconnected`）、缺口、重置或盘口修订都会使旧盘口失效。此时返回 `snapshot_required`，单独收到 `connected` 或后续增量仍不能恢复，须等同一分区的新快照。
+
 finance 可因字节上限提前返回 WAL 页。直读 WAL 时沿实际 `next_after` 续读并固定 `through`。派生视图在本次扫描条数上限内读取后续短页，再用已校验的连续记录重建盘口和报价或筛选历史。`scanned_records` 统计过滤前的记录，匹配结果为空时也可能有下一页。
 
 自选用 `GET /watchlists/{id}` 读取，用 `PUT /watchlists/{id}` 以 `{revision, instrument_ids}` 替换有序列表。未保存的自选返回 revision 0 和空列表。每次保存增加 revision，陈旧 revision 返回 409。web 接受最多 64 个不重复的 F1 标的 ID 并校验语法，finance 注册表验证见 [W15](#w15-订阅需求转发)。
@@ -477,6 +479,8 @@ finance 可因字节上限提前返回 WAL 页。直读 WAL 时沿实际 `next_a
 `GET /stream/market` 对有效的 WebSocket 升级返回 101。无效升级返回 400，身份或 Origin 校验失败返回 401 或 403，16 条连接已满时返回 429，finance 不可达时返回 503 `finance_unavailable`。finance 的就绪端点实际返回 HTTP 503 且正文符合健康检查契约时，web 将其视为可达但未就绪，仍允许客户端尝试订阅。升级完成后用文本帧发送 `subscribe`，选择源、产品、频道和标的，或显式设置 `use_depth_focus`。每条连接可持有一个订阅。八个共享槽位占满时，后续订阅收到 `subscription_quota_exceeded`。退订、断开、重置或授权失效均释放槽位。
 
 数据帧沿用 F10a 的 F1 v1.0 事件格式。web 控制帧使用 `type` 区分 `checkpoint`、`reset`、`error` 和 `unsubscribed`。仅对通过当前展示许可的 WAL 发送数据。重连重新鉴权，提交最后确认的同分区 WAL `after` 游标。缺少可验证的盘口基线时收到 `snapshot_required`，消费者掉队时收到 `consumer_lagged`。重置后清空旧盘口，再建立订阅。连接内的上游、订阅及许可错误通过控制帧报告。
+
+行情流与 REST 使用相同的盘口失效条件。客户端收到降级、断开、缺口、重置或盘口修订事件时应清空旧盘口。若新快照先于下一条盘口增量到达，可继续订阅。否则网关用 `snapshot_required` 重置订阅，不发送该页增量，也不推进该页确认位置。
 
 连接建立或收到匹配的 Pong 后，服务端在 15 秒后发送 RFC 6455 Ping，每次携带新的 16 字节标识。无论是否订阅、是否有新行情，都需要在 30 秒内原样回复本次载荷。浏览器自动处理。主动发送的 Pong、过期的回复、其他命令和行情写入均不能续期。没有收到匹配回复时服务端中止在途读取，释放订阅并结束连接。客户端无需发送额外的 JSON 心跳。
 

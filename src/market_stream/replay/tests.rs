@@ -1,5 +1,6 @@
 use super::*;
 use crate::market_stream::fixture::{SEQ, delta, page, perpetual_context, reset, snapshot};
+use finance_client::models::{self, ConnectionState, MarketMessage};
 use serde_json::Value;
 
 fn replay(after: u64) -> MarketReplay {
@@ -91,6 +92,72 @@ fn replay_drops_old_book_on_producer_reset_and_requires_fresh_snapshot() {
             .len(),
         2
     );
+}
+
+fn connection(position: u64, state: ConnectionState) -> models::WalRecord {
+    let mut row = snapshot(position, 1, SEQ + position - 1);
+    *row.event.message = Message::MessageOneOf6(Box::new(models::MessageOneOf6::new(
+        models::message_one_of_6::Kind::Status,
+        models::Status::new(state),
+    )));
+    row
+}
+
+#[test]
+fn replay_needs_a_new_snapshot_after_connection_loss_or_book_correction() {
+    let mut correction = snapshot(2, 1, SEQ + 1);
+    let Message::MarketMessageOneOf2(replacement) = *correction.event.message else {
+        unreachable!()
+    };
+    correction.event.revision = "1".into();
+    correction.event.message = Box::new(Message::MessageOneOf2(Box::new(
+        models::MessageOneOf2::new(
+            models::message_one_of_2::Kind::Correction,
+            models::Correction::new(
+                MarketMessage::MarketMessageOneOf2(replacement),
+                "1".into(),
+                SEQ.to_string(),
+            ),
+        ),
+    )));
+    for invalidator in [
+        connection(2, ConnectionState::Degraded),
+        connection(2, ConnectionState::Disconnected),
+        correction,
+    ] {
+        let mut reader = replay(0);
+        let controls = reader
+            .accept(page(
+                3,
+                3,
+                None,
+                vec![
+                    snapshot(1, 1, SEQ),
+                    invalidator,
+                    connection(3, ConnectionState::Connected),
+                ],
+            ))
+            .unwrap();
+        assert_eq!(controls.len(), 3);
+        assert_eq!(
+            reader.accept(page(4, 4, None, vec![delta(4, 1, SEQ + 3)])),
+            Err(ReplayError::ResetRequired(ResetReason::SnapshotRequired))
+        );
+        assert_eq!(reader.after, 3);
+        let renewed = reader
+            .accept(page(
+                6,
+                6,
+                None,
+                vec![
+                    snapshot(4, 1, SEQ + 3),
+                    connection(5, ConnectionState::Connected),
+                    delta(6, 1, SEQ + 5),
+                ],
+            ))
+            .unwrap();
+        assert_eq!(renewed.len(), 3);
+    }
 }
 
 #[test]

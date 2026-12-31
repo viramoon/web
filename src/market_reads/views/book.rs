@@ -1,14 +1,14 @@
 //! Reconstructs only a single F1 book partition rooted at a committed snapshot.
 
 use super::{MarketReadError, MarketViewMetadata, WindowQuery, parse_u64, parsed, read_window};
-use crate::{AppState, ErrorBody, market_preferences::MarketPreferences};
+use crate::{
+    AppState, ErrorBody, market_preferences::MarketPreferences, market_reads::invalidates_book,
+};
 use axum::{
     Extension, Json,
     extract::{Query, State, rejection::QueryRejection},
 };
-use finance_client::models::{
-    BookLevel, BookSide, ConnectionState, MarketMessage, Message, WalRecord,
-};
+use finance_client::models::{BookLevel, BookSide, Message, WalRecord};
 use rust_decimal::Decimal;
 use serde::Serialize;
 use std::{collections::BTreeMap, sync::Arc};
@@ -92,6 +92,18 @@ fn decimal(value: &str) -> Result<Decimal, MarketReadError> {
 }
 
 impl<'a> Levels<'a> {
+    fn clear_snapshot(&mut self) {
+        for side in [&mut self.bids, &mut self.asks] {
+            // Removing the only level keeps the leaf allocated for the next
+            // top-of-book snapshot. Drop larger trees in one pass.
+            if side.len() == 1 {
+                side.pop_first();
+            } else {
+                side.clear();
+            }
+        }
+    }
+
     fn update(
         &mut self,
         side: BookSide,
@@ -193,7 +205,8 @@ impl<'a> FoldedBook<'a> {
             prior = Some((epoch, seq, message));
             match message {
                 Message::MarketMessageOneOf2(snapshot) => {
-                    let mut next = Levels::default();
+                    let next = levels.get_or_insert_default();
+                    next.clear_snapshot();
                     for (side, entries) in [
                         (BookSide::Bid, &snapshot.payload.bids),
                         (BookSide::Ask, &snapshot.payload.asks),
@@ -202,7 +215,6 @@ impl<'a> FoldedBook<'a> {
                             next.update(side, &entry.price, &entry.quantity, true)?;
                         }
                     }
-                    levels = Some(next);
                     observation = Some(record);
                 }
                 Message::MarketMessageOneOf3(delta) => {
@@ -213,23 +225,7 @@ impl<'a> FoldedBook<'a> {
                     }
                     observation = Some(record);
                 }
-                Message::MessageOneOf3(_) | Message::MessageOneOf4(_) => {
-                    levels = None;
-                    observation = Some(record);
-                }
-                Message::MessageOneOf2(correction)
-                    if matches!(
-                        correction.payload.replacement.as_ref(),
-                        MarketMessage::MarketMessageOneOf2(_)
-                            | MarketMessage::MarketMessageOneOf3(_),
-                    ) =>
-                {
-                    levels = None;
-                    observation = Some(record);
-                }
-                Message::MessageOneOf6(status)
-                    if status.payload.state == ConnectionState::Disconnected =>
-                {
+                message if invalidates_book(message) => {
                     levels = None;
                     observation = Some(record);
                 }
