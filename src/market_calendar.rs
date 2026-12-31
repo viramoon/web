@@ -91,11 +91,16 @@ pub(crate) async fn calendar(
     Ok(Json(build(from, until)))
 }
 
-/// Only general official calendar facts, independent of all personal watchlists.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CalendarView {
+    Full,
+    Public,
+}
+
+/// Only general calendar facts, independent of all personal watchlists.
 pub(crate) fn public_events(now: DateTime<Utc>) -> Vec<(DateTime<Utc>, String)> {
     let from = now.date_naive();
-    build(from, from + Days::new(31))
-        .events
+    sorted_events(from, from + Days::new(31), CalendarView::Public)
         .into_iter()
         .filter(|e| {
             e.starts_at > now
@@ -115,12 +120,12 @@ fn query_day(value: &str) -> Result<NaiveDate, MarketReadError> {
         .ok_or(MarketReadError::InvalidQuery)
 }
 
-fn build(from: NaiveDate, until: NaiveDate) -> MarketCalendar {
+fn candidates(from: NaiveDate, until: NaiveDate, view: CalendarView) -> Vec<MarketEvent> {
     let mut events = Vec::new();
     // A previous New York date can extend past UTC midnight.
     let previous = from.pred_opt().expect("prior calendar date");
     for date in previous.iter_days().take_while(|date| *date < until) {
-        if FUNDING_YEARS.contains(&date.year()) {
+        if view == CalendarView::Full && FUNDING_YEARS.contains(&date.year()) {
             crypto_events(date, &mut events);
         }
         equity_events(date, &mut events);
@@ -128,12 +133,17 @@ fn build(from: NaiveDate, until: NaiveDate) -> MarketCalendar {
     for year in previous.year().max(RULE_YEARS.start)..=until.year().min(RULE_YEARS.end - 1) {
         dst_events(year, &mut events);
         if OPTIONS_YEARS.contains(&year) {
-            options_events(year, &mut events);
+            options_events(year, view, &mut events);
         }
         if EQUITY_YEARS.contains(&year) {
             quarter_events(year, &mut events);
         }
     }
+    events
+}
+
+fn sorted_events(from: NaiveDate, until: NaiveDate, view: CalendarView) -> Vec<MarketEvent> {
+    let mut events = candidates(from, until, view);
     let start = utc(from, 0);
     let end = utc(until, 0);
     events.retain(|event| {
@@ -145,8 +155,12 @@ fn build(from: NaiveDate, until: NaiveDate) -> MarketCalendar {
     events.sort_unstable_by(|left, right| {
         (left.starts_at, left.id.as_str()).cmp(&(right.starts_at, right.id.as_str()))
     });
+    events
+}
+
+fn build(from: NaiveDate, until: NaiveDate) -> MarketCalendar {
     MarketCalendar {
-        events,
+        events: sorted_events(from, until, CalendarView::Full),
         coverage: vec![
             coverage(Scope::UsEquities, EQUITY_YEARS, NYSE),
             coverage(Scope::UsBonds, BOND_YEARS, SIFMA),
@@ -433,7 +447,7 @@ fn next_month(year: i32, month: u32) -> (i32, u32) {
     }
 }
 
-fn options_events(year: i32, events: &mut Vec<MarketEvent>) {
+fn options_events(year: i32, view: CalendarView, events: &mut Vec<MarketEvent>) {
     for month in 1..=12 {
         let third_friday = nth_weekday(year, month, Weekday::Fri, 3);
         let expiry = if options_session(third_friday) {
@@ -469,6 +483,10 @@ fn options_events(year: i32, events: &mut Vec<MarketEvent>) {
                 item.detail = Some("三巫日／四巫日为市场俗称。此日期为月度期权与季度合约同日到期的日历提示，个别合约以交易所规格为准。".into());
                 events.push(item);
             }
+        }
+        // VX expiry always carries a symbol, so the public board excludes it.
+        if view == CalendarView::Public {
+            continue;
         }
         let (following_year, following_month) = next_month(year, month);
         if !OPTIONS_YEARS.contains(&following_year) {

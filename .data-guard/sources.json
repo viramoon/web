@@ -1,6 +1,12 @@
 {
   "version": 1,
   "fixtures": {
+    "src/market_calendar/tests.rs": {
+      "sha256": "ab2fdfa15e773ad8856e985f13405b4a95bbd5a736a848869c1ea7685a5048ce",
+      "generator": "src/market_calendar.rs",
+      "seed": "固定 UTC 和美东日期，含 2026 年夏令时、季度末和跨年窗口",
+      "source": "运行 cargo test --locked --offline --lib market_calendar。在进程内用日历规则构造事件，逐项对照公开列表和完整日历的筛选结果，核对生成与排序的条数。"
+    },
     "src/market_reads/tests.rs": {
       "sha256": "ca636f5b894d762548abf48fcedb752a923827777a6a53bbb4d3defa1cb44238",
       "generator": "src/market_reads/tests/synthetic.rs",

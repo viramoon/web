@@ -15,6 +15,56 @@ fn unique(events: &[MarketEvent], kind: Kind) -> &MarketEvent {
 }
 
 #[test]
+fn public_events_match_the_full_calendar_filter() {
+    for now in [
+        utc(day(2025, 12, 1), 0), // NYSE coverage starts exactly at the excluded end.
+        utc(day(2025, 12, 2), 0),
+        utc(day(2026, 3, 7), 12), // Weekend before the DST transition.
+        eastern(day(2026, 3, 9), 9, 30), // An event starting now is excluded.
+        utc(day(2026, 5, 18), 0), // VX expiry must stay private.
+        utc(day(2026, 6, 17), 23), // Two option events share a start time.
+        utc(day(2026, 11, 1), 5),
+        utc(day(2026, 12, 28), 22), // Year-end and quarter-end overlap.
+        utc(day(2028, 12, 31), 23),
+    ] {
+        let from = now.date_naive();
+        let expected: Vec<_> = build(from, from + Days::new(31))
+            .events
+            .into_iter()
+            .filter(|e| {
+                e.starts_at > now
+                    && e.symbols.is_empty()
+                    && !matches!(e.kind, Kind::Funding | Kind::External)
+                    && e.status != Status::Unverified
+            })
+            .take(16)
+            .map(|e| (e.starts_at, e.title))
+            .collect();
+        assert_eq!(public_events(now), expected, "{now}");
+    }
+}
+
+#[test]
+fn public_candidates_skip_funding_and_vx_before_windowing_and_sorting() {
+    let from = day(2026, 3, 1);
+    let until = from + Days::new(31);
+    let full = candidates(from, until, CalendarView::Full);
+    let public = candidates(from, until, CalendarView::Public);
+    // 32 dates including the prior day, plus one VX expiry per month of 2026.
+    assert_eq!(full.len(), public.len() + 32 * (24 + 3) + 12);
+    assert!(
+        public
+            .iter()
+            .all(|e| !matches!(e.kind, Kind::Funding | Kind::VixExpiry))
+    );
+
+    // The UTC window retains 31 funding days and only the March VX expiry.
+    let full = sorted_events(from, until, CalendarView::Full);
+    let public = sorted_events(from, until, CalendarView::Public);
+    assert_eq!(full.len(), public.len() + 31 * (24 + 3) + 1);
+}
+
+#[test]
 fn official_holidays_and_early_closes_preserve_exchange_scope() {
     let holiday = dates("2026-11-26", "2026-11-27");
     let equity_close = unique(&holiday.events, Kind::EquityClosed);
