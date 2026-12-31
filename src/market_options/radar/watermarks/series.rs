@@ -6,6 +6,8 @@ use crate::market_types::{cash_index, listing_underlying};
 use finance_client::models::{OptionOverlayActivitySummary, OptionOverlayContractRow};
 use std::collections::HashMap;
 
+pub(super) type ChainIvs<'a> = HashMap<(&'a str, Exact<'a>, &'a str), Option<Exact<'a>>>;
+
 fn reason(unpriced: u128, value: Option<&String>) -> bool {
     match value.map(String::as_str) {
         Some("unknown_multiplier" | "missing_prints") => unpriced > 0,
@@ -202,48 +204,105 @@ impl OptionOverlayQuery {
             && reason(u, opt(&row.amount_reason))
     }
 
-    // Generic PIT validation above checks sorting, day bounds, positive IV,
-    // page sizes and expiry membership. Bind each observed point to its root
-    // and exact right as well. An ATM point must be in the typed smile.
-    pub(super) fn check_surface(&self, r: &OptionOverlayResponse) -> Result<(), OptionReadError> {
+    // The surface is selected before the chain page is truncated. Join the
+    // ordered smile and term slices by expiry, indexing only the paged chain.
+    pub(super) fn check_surface(
+        &self,
+        r: &OptionOverlayResponse,
+        chain: &ChainIvs<'_>,
+    ) -> Result<(), OptionReadError> {
         let terms = r.term_structure.as_deref().unwrap_or_default();
         let smiles = r.smile_points.as_deref().unwrap_or_default();
-        if self.listing_root.is_none() {
-            return if terms
+        let visible = r.activity_summary.visible_contracts as usize;
+        if terms.len() > 128
+            || smiles.len() > (128 * 64).min(visible)
+            || !terms.windows(2).all(|p| p[0].expiry < p[1].expiry)
+        {
+            return Err(invalid());
+        }
+        let expiry_ok = |s: &str| {
+            parse_strict_date(s)
+                .is_some_and(|e| e >= self.session_date && self.expiry.is_none_or(|d| d == e))
+        };
+        let root = self.listing_root.as_ref();
+        // Legacy archives can contain a term curve without a smile.
+        if root.is_none() && smiles.is_empty() {
+            return terms
                 .iter()
-                .all(|p| opt(&p.listing_root).is_none() && opt(&p.contract_id).is_none())
-                && smiles
-                    .iter()
-                    .all(|p| opt(&p.listing_root).is_none() && opt(&p.contract_id).is_none())
-            {
-                Ok(())
-            } else {
-                Err(invalid())
-            };
-        }
-        let mut observed = HashMap::new();
-        for mark in smiles {
-            let key = terms::native_id(&self.symbol, &mark.expiry, &mark.strike, &mark.right)
-                .ok_or_else(invalid)?;
-            if opt(&mark.listing_root) != Some(&self.symbol)
-                || opt(&mark.contract_id) != Some(&key)
-                || observed.insert(key, exact_decimal(&mark.iv)).is_some()
-            {
-                return Err(invalid());
-            }
-        }
-        for point in terms {
-            if opt(&point.listing_root) != Some(&self.symbol)
-                || !["C", "P"].iter().any(|right| {
-                    terms::native_id(&self.symbol, &point.expiry, &point.atm_strike, right)
-                        .is_some_and(|key| {
-                            opt(&point.contract_id) == Some(&key)
-                                && observed.get(&key) == Some(&exact_decimal(&point.atm_iv))
-                        })
+                .all(|t| {
+                    expiry_ok(&t.expiry)
+                        && exact_positive(&t.atm_strike)
+                        && exact_positive(&t.atm_iv)
+                        && opt(&t.listing_root).is_none()
+                        && opt(&t.contract_id).is_none()
                 })
+                .then_some(())
+                .ok_or_else(invalid);
+        }
+        let mut terms = terms.iter().peekable();
+        let mut distinct = chain.len();
+        let mut prior_expiry = None;
+        for (index, group) in smiles.chunk_by(|a, b| a.expiry == b.expiry).enumerate() {
+            let expiry = group[0].expiry.as_str();
+            if index >= 128
+                || group.len() > 64
+                || !expiry_ok(expiry)
+                || prior_expiry.replace(expiry).is_some_and(|d| d >= expiry)
             {
                 return Err(invalid());
             }
+            let mut atm = None;
+            if let Some(t) = terms.next_if(|t| t.expiry == expiry) {
+                if opt(&t.listing_root) != root {
+                    return Err(invalid());
+                }
+                atm = Some((
+                    exact_decimal(&t.atm_strike).ok_or_else(invalid)?,
+                    exact_decimal(&t.atm_iv).ok_or_else(invalid)?,
+                    opt(&t.contract_id),
+                ));
+            }
+            let mut prior = None;
+            for point in group {
+                let strike = exact_decimal(&point.strike).ok_or_else(invalid)?;
+                let iv = exact_decimal(&point.iv).ok_or_else(invalid)?;
+                let right = point.right.as_str();
+                let id = opt(&point.contract_id);
+                if strike <= Exact::ZERO
+                    || iv <= Exact::ZERO
+                    || !matches!(right, "C" | "P")
+                    || prior
+                        .replace((strike, right))
+                        .is_some_and(|v| v >= (strike, right))
+                    || opt(&point.listing_root) != root
+                    || match root {
+                        Some(root) => {
+                            id.is_none()
+                                || id
+                                    != terms::native_id(root, expiry, &point.strike, right).as_ref()
+                        }
+                        None => id.is_some(),
+                    }
+                {
+                    return Err(invalid());
+                }
+                if let Some(value) = chain.get(&(expiry, strike, right)) {
+                    if *value != Some(iv) {
+                        return Err(invalid());
+                    }
+                } else {
+                    distinct += 1;
+                }
+                if atm == Some((strike, iv, id)) {
+                    atm = None;
+                }
+            }
+            if atm.is_some() {
+                return Err(invalid());
+            }
+        }
+        if terms.next().is_some() || distinct > visible {
+            return Err(invalid());
         }
         Ok(())
     }

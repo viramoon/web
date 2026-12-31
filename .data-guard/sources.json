@@ -218,10 +218,10 @@
       "source": "运行 cargo test --locked --offline subaccounts::tests::exact_contract_amount。固定合成定点数、单位与日期在内存构造，验证带方向名义金额、非整数合约、乘数、原币市值与截断。 运行 cargo test --locked --offline --lib subaccounts::tests，使用固定的策略版本、合成摘要和命名字段检查绑定请求、执行确认及回读。"
     },
     "src/market_reads/tests/watermarks_overlay.rs": {
-      "sha256": "95508a55ce742044d46de0941f3e6c72212ac60de8645cf2129343e393b76786",
+      "sha256": "5deec33762652594a92a1fe098edac256643aa80c62f706653c3b543b5a5735d",
       "generator": "src/market_reads/tests.rs",
       "seed": "fixed",
-      "source": "运行 cargo test --locked --offline watermarks_overlay。用固定日期和合成只读路由校验实际根、关联底层、精确时间、行情许可、未计价张数与曲面观测。"
+      "source": "运行 cargo test --locked --offline watermarks_overlay。用固定日期和合成只读路由校验实际根、关联底层、精确时间、行情许可、未计价张数与曲面观测。 用合成看涨、看跌合约和多到期日数据核对链页与曲面的隐含波动率、覆盖数和期限匹配。"
     },
     "src/w1_http_tests/market_controls.rs": {
       "sha256": "fd333cf5991c64bf5a0349b4fca7f8c7eb5526dcab6e6c21e3b1cd75e6dc60c2",

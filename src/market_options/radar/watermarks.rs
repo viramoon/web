@@ -432,53 +432,6 @@ impl OptionOverlayQuery {
             && (1..=MAX_OVERLAY_CONTRACTS).contains(&max_contracts)
     }
 
-    fn surface(&self, resp: &OptionOverlayResponse) -> bool {
-        // The visible surface is produced before truncating the displayed
-        // chain. Do not discard strikes outside the chain page.
-        let terms = resp.term_structure.as_deref().unwrap_or_default();
-        let smile = resp.smile_points.as_deref().unwrap_or_default();
-        let expiry = |s: &str| {
-            parse_strict_date(s)
-                .is_some_and(|e| e >= self.session_date && self.expiry.is_none_or(|d| d == e))
-        };
-        let mut prior = None;
-        let mut counts = std::collections::BTreeMap::new();
-        let mut observed = HashSet::new();
-        if terms.len() > 128
-            || smile.len() > 128 * 64
-            || !smile.iter().all(|p| {
-                let Some(strike) = exact_decimal(&p.strike).filter(|s| *s > Exact::ZERO) else {
-                    return false;
-                };
-                let Some(iv) = exact_decimal(&p.iv).filter(|s| *s > Exact::ZERO) else {
-                    return false;
-                };
-                let key = (&p.expiry, strike, &p.right);
-                let count = counts.entry(&p.expiry).or_insert(0);
-                *count += 1;
-                observed.insert((&p.expiry, strike, iv));
-                *count <= 64
-                    && expiry(&p.expiry)
-                    && matches!(p.right.as_str(), "C" | "P")
-                    && prior.replace(key).is_none_or(|v| v < key)
-            })
-            || counts.len() > 128
-        {
-            return false;
-        }
-        terms.windows(2).all(|p| p[0].expiry < p[1].expiry)
-            && terms.iter().all(|p| {
-                let Some((strike, iv)) = exact_decimal(&p.atm_strike).zip(exact_decimal(&p.atm_iv))
-                else {
-                    return false;
-                };
-                expiry(&p.expiry)
-                    && strike > Exact::ZERO
-                    && iv > Exact::ZERO
-                    && (smile.is_empty() || observed.contains(&(&p.expiry, strike, iv)))
-            })
-    }
-
     fn validate(&self, resp: &OptionOverlayResponse) -> Result<(), OptionReadError> {
         self.check_reference(resp)?;
         grant(&resp.options_access)?;
@@ -561,10 +514,7 @@ impl OptionOverlayQuery {
             return Err(invalid());
         }
 
-        if !self.surface(resp) {
-            return Err(invalid());
-        }
-        let mut seen_contracts = HashSet::new();
+        let mut chain = series::ChainIvs::with_capacity(resp.chain.len());
         for row in &resp.chain {
             let Some(exp) = parse_strict_date(&row.expiry) else {
                 return Err(invalid());
@@ -572,10 +522,18 @@ impl OptionOverlayQuery {
             let Some(strike_dec) = exact_decimal(&row.strike).filter(|d| *d > Exact::ZERO) else {
                 return Err(invalid());
             };
+            let iv = match opt(&row.iv) {
+                Some(v) => Some(
+                    exact_decimal(v)
+                        .filter(|n| *n >= Exact::ZERO)
+                        .ok_or_else(invalid)?,
+                ),
+                None => None,
+            };
             if exp < self.session_date
                 || self.expiry.is_some_and(|expected| exp != expected)
                 || !matches!(row.right.as_str(), "C" | "P")
-                || !seen_contracts.insert((exp, strike_dec, row.right.as_str()))
+                || chain.insert((&row.expiry, strike_dec, &row.right), iv).is_some()
                 || !self.valid_contract(row)
                 || !exact_nonnegative(&row.cumulative_volume)
                 || row.trade_count > MAX_SAFE_INT
@@ -585,7 +543,6 @@ impl OptionOverlayQuery {
                     &row.mid,
                     &row.last_trade_price,
                     &row.visible_oi,
-                    &row.iv,
                 ]
                 .into_iter()
                 .filter_map(opt)
@@ -604,7 +561,7 @@ impl OptionOverlayQuery {
                 return Err(invalid());
             }
         }
-        self.check_surface(resp)
+        self.check_surface(resp, &chain)
     }
 }
 

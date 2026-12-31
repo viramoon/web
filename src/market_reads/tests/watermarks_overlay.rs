@@ -729,6 +729,83 @@ async fn native_series_binds_private_licenses_time_membership_and_amount_coverag
 }
 
 #[tokio::test]
+async fn overlay_surface_matches_chain_iv_and_counts_distinct_contracts_across_pages() {
+    let (query, mut page) = series_overlay("TEST", "TEST", "equity");
+    // Both rights at the same strike can have different IVs. The put is not
+    // in this chain page. The call's 0.18450000 and 0.1845 are equivalent.
+    page["activity_summary"]["visible_contracts"] = json!(2);
+    let mut put = page["smile_points"][0].clone();
+    put["right"] = json!("P");
+    put["contract_id"] = json!("TEST:2025-12-19:410000:P");
+    put["iv"] = json!("0.25");
+    page["smile_points"].as_array_mut().unwrap().push(put);
+    let mut outside = page.clone();
+    outside["smile_points"].as_array_mut().unwrap().remove(0);
+    outside["term_structure"] = json!([]);
+    let mut undercount = outside.clone();
+    undercount["activity_summary"]["visible_contracts"] = json!(1);
+    let mut conflicting = page.clone();
+    conflicting["chain"][0]["iv"] = json!("0.18450000000000000000000000000001");
+    let mut missing = page.clone();
+    missing["chain"][0]["iv"] = Value::Null;
+    let mut wrong_right = page.clone();
+    wrong_right["term_structure"][0]["contract_id"] = json!("TEST:2025-12-19:410000:P");
+    let f = Fixture::start(vec![
+        Exchange::ok(query.clone(), page.clone()),
+        Exchange::ok(query.clone(), outside.clone()),
+        Exchange::ok(query.clone(), conflicting),
+        Exchange::ok(query.clone(), missing),
+        Exchange::ok(query.clone(), undercount),
+        Exchange::ok(query.clone(), wrong_right),
+    ])
+    .await;
+    assert_eq!(f.get_json(&query, StatusCode::OK).await, page);
+    assert_eq!(f.get_json(&query, StatusCode::OK).await, outside);
+    for _ in 0..4 {
+        f.get_json(&query, StatusCode::BAD_GATEWAY).await;
+    }
+    f.upstream_expectations_met();
+}
+
+#[tokio::test]
+async fn overlay_legacy_terms_match_their_own_expiry_when_smiles_are_present() {
+    let query = OVERLAY_QUERY.replace("&expiry=2025-12-19", "");
+    let mut page = synthetic_overlay_payload();
+    page["activity_summary"]["visible_contracts"] = json!(3);
+    page["term_structure"] = json!([
+        {"expiry":"2025-12-19","atm_strike":"410","atm_iv":"0.1845"},
+        {"expiry":"2025-12-26","atm_strike":"410","atm_iv":"0.25"}
+    ]);
+    let standalone = page.clone();
+    page["smile_points"] = json!([
+        {"expiry":"2025-12-12","strike":"410","right":"C","iv":"0.25"},
+        {"expiry":"2025-12-19","strike":"410","right":"C","iv":"0.1845"},
+        {"expiry":"2025-12-26","strike":"410","right":"C","iv":"0.25"}
+    ]);
+    let mut absent = page.clone();
+    absent["smile_points"].as_array_mut().unwrap().pop();
+    let mut swapped = page.clone();
+    swapped["smile_points"].as_array_mut().unwrap().swap(0, 1);
+    let mut duplicate = page.clone();
+    duplicate["smile_points"][1] = page["smile_points"][0].clone();
+    duplicate["smile_points"][1]["strike"] = json!("410.0");
+    let f = Fixture::start(vec![
+        Exchange::ok(query.clone(), page.clone()),
+        Exchange::ok(query.clone(), standalone.clone()),
+        Exchange::ok(query.clone(), absent),
+        Exchange::ok(query.clone(), swapped),
+        Exchange::ok(query.clone(), duplicate),
+    ])
+    .await;
+    assert_eq!(f.get_json(&query, StatusCode::OK).await, page);
+    assert_eq!(f.get_json(&query, StatusCode::OK).await, standalone);
+    for _ in 0..3 {
+        f.get_json(&query, StatusCode::BAD_GATEWAY).await;
+    }
+    f.upstream_expectations_met();
+}
+
+#[tokio::test]
 async fn adjusted_native_series_never_silently_borrows_the_unadjusted_spot() {
     let (query, mut row) = series_overlay("QQQ1", "QQQ1", "unknown");
     row["missing_reason"] = json!("unknown_underlying");
