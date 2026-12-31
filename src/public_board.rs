@@ -27,6 +27,8 @@ use tempfile::NamedTempFile;
 
 pub(crate) const BOARD: &str = "/public/board";
 pub(crate) const SETTINGS: &str = "/manage/publication";
+const RECENT_GROUPS: u32 = 100;
+const CONCURRENT_READS: usize = 3;
 
 pub(crate) fn routes() -> Router<AppState> {
     Router::new()
@@ -114,24 +116,63 @@ fn unavailable() -> Response {
     StatusCode::SERVICE_UNAVAILABLE.into_response()
 }
 
-fn candidates(accounts: &[AccountSummary]) -> BTreeMap<String, BTreeSet<String>> {
-    accounts
+type Choices = BTreeMap<String, BTreeSet<String>>;
+
+// Already selected strategies may temporarily leave the recent activity page.
+// Revalidate additions only, so a missing series cannot block an unrelated edit.
+fn additions(previous: &Publication, request: &Publication) -> Choices {
+    let mut result = Choices::new();
+    for (id, names) in &request.accounts {
+        if let Some(old) = previous.accounts.get(id) {
+            if !names.is_subset(old) {
+                result.insert(id.clone(), names.difference(old).cloned().collect());
+            }
+        } else {
+            result.insert(id.clone(), names.clone());
+        }
+    }
+    result
+}
+
+fn eligible_names(a: &AccountSummary, requested: Option<&BTreeSet<String>>) -> BTreeSet<String> {
+    a.statistics
         .iter()
-        .filter(|a| a.state != "error" && matches!(a.mode.as_str(), "live" | "paper"))
-        .map(|a| {
-            let strategies = a
-                .statistics
-                .iter()
-                .filter(|s| {
-                    s.dimension == "strategy"
-                        && !matches!(s.name.as_str(), "mixed" | "unknown" | "unassigned")
-                        && s.currency == a.currency
-                })
-                .map(|s| s.name.clone())
-                .collect();
-            (a.id.clone(), strategies)
+        .filter(|v| {
+            v.dimension == "strategy"
+                && !matches!(v.name.as_str(), "mixed" | "unknown" | "unassigned")
+                && accounts::name(&v.name)
+                && v.currency == a.currency
+                && requested.is_none_or(|names| names.contains(&v.name))
         })
+        .map(|v| v.name.clone())
         .collect()
+}
+
+async fn candidates(s: &AppState, accounts: &[AccountSummary], added: Option<&Choices>) -> Choices {
+    let mut choices = Choices::new();
+    for batch in accounts.chunks(CONCURRENT_READS) {
+        let work = batch
+            .iter()
+            .filter(|a| {
+                a.state != "error"
+                    && matches!(a.mode.as_str(), "live" | "paper")
+                    && added.is_none_or(|values| values.contains_key(&a.id))
+            })
+            .map(|a| async move {
+                let selected = eligible_names(a, added.and_then(|values| values.get(&a.id)));
+                let names = if !selected.is_empty()
+                    && card(a).is_some()
+                    && let Some(page) = recent_groups(s, &a.id).await
+                {
+                    completed_groups(a, &selected, page).into_keys().collect()
+                } else {
+                    BTreeSet::new()
+                };
+                (a.id.clone(), names)
+            });
+        choices.extend(futures_util::future::join_all(work).await);
+    }
+    choices
 }
 
 async fn settings(State(s): State<AppState>, RawQuery(query): RawQuery) -> Response {
@@ -141,10 +182,10 @@ async fn settings(State(s): State<AppState>, RawQuery(query): RawQuery) -> Respo
     let Some(current) = s.config.ops.guest_board_dir.as_deref().and_then(load) else {
         return unavailable();
     };
-    let choices = accounts::read(&s, None)
-        .await
-        .map(|r| candidates(&r.accounts))
-        .unwrap_or_default();
+    let choices = match accounts::read(&s, None).await {
+        Ok(r) => candidates(&s, &r.accounts, None).await,
+        Err(_) => Choices::new(),
+    };
     (
         [(header::ETAG, current.etag())],
         Json(json!({"current":current,"choices":choices})),
@@ -177,17 +218,13 @@ async fn update(
     {
         return StatusCode::CONFLICT.into_response();
     }
-    let adds = request
-        .accounts
-        .iter()
-        .any(|(id, v)| previous.accounts.get(id).is_none_or(|p| !v.is_subset(p)));
-    if adds {
+    let added = additions(&previous, &request);
+    if !added.is_empty() {
         let Ok(source) = accounts::read(&s, None).await else {
             return unavailable();
         };
-        let choices = candidates(&source.accounts);
-        if request
-            .accounts
+        let choices = candidates(&s, &source.accounts, Some(&added)).await;
+        if added
             .iter()
             .any(|(id, v)| choices.get(id).is_none_or(|p| !v.is_subset(p)))
         {
@@ -326,9 +363,17 @@ async fn completed(
     if selected.is_empty() {
         return Vec::new();
     }
-    let id = &a.id;
-    let Ok(page) = s
-        .finance
+    let names = eligible_names(a, Some(selected));
+    if !names.is_empty()
+        && let Some(page) = recent_groups(s, &a.id).await
+    {
+        return completed_page(a, &names, page);
+    }
+    Vec::new()
+}
+
+async fn recent_groups(s: &AppState, id: &str) -> Option<AccountActivityPage> {
+    s.finance
         .read_accounts(|cfg| async move {
             accounts_api::account_activity(
                 &cfg,
@@ -339,16 +384,13 @@ async fn completed(
                 None,
                 None,
                 None,
-                Some(100),
+                Some(RECENT_GROUPS),
                 None,
             )
             .await
         })
         .await
-    else {
-        return vec![];
-    };
-    completed_page(a, selected, page)
+        .ok()
 }
 
 fn completed_page(
@@ -356,14 +398,29 @@ fn completed_page(
     selected: &BTreeSet<String>,
     page: AccountActivityPage,
 ) -> Vec<Vec<Closed>> {
+    // Only the anonymous series cross the guest boundary.
+    completed_groups(a, selected, page)
+        .into_values()
+        .map(|mut series| {
+            series.sort_by_key(|p| p.closed);
+            series
+        })
+        .collect()
+}
+
+fn completed_groups(
+    a: &AccountSummary,
+    selected: &BTreeSet<String>,
+    page: AccountActivityPage,
+) -> BTreeMap<String, Vec<Closed>> {
     // Aliases survive a ledger swap. Only join events from the overview's view.
     if page.account != a.id
         || page.view_id != a.view_id
         || a.view_id.is_empty()
         || page.state != "ready"
-        || page.items.len() > 100
+        || page.items.len() > RECENT_GROUPS as usize
     {
-        return vec![];
+        return BTreeMap::new();
     }
     let mut results = BTreeMap::<String, Vec<Closed>>::new();
     for group in page.items {
@@ -376,12 +433,6 @@ fn completed_page(
         }
     }
     results
-        .into_values()
-        .map(|mut series| {
-            series.sort_by_key(|p| p.closed);
-            series
-        })
-        .collect()
 }
 
 async fn board(State(s): State<AppState>, RawQuery(query): RawQuery) -> Response {
@@ -410,7 +461,7 @@ async fn board(State(s): State<AppState>, RawQuery(query): RawQuery) -> Response
             {
                 result.accounts.push(card);
                 pending.push(completed(&s, a, strategies));
-                if pending.len() == 3 {
+                if pending.len() == CONCURRENT_READS {
                     result.strategies.extend(
                         futures_util::future::join_all(pending.drain(..))
                             .await
@@ -437,7 +488,7 @@ async fn board(State(s): State<AppState>, RawQuery(query): RawQuery) -> Response
 #[cfg(test)]
 mod tests {
     use super::*;
-    use finance_client::models::AccountDay;
+    use finance_client::models::{AccountDay, AccountStats};
     use std::os::unix::fs::PermissionsExt;
 
     #[test]
@@ -502,6 +553,114 @@ mod tests {
         assert!(next.days[89].pnl.is_none());
         a.mode = "backtest".into();
         assert!(card(&a).is_none());
+    }
+
+    #[test]
+    fn validate_only_new_publications_even_when_a_selected_series_is_temporarily_absent() {
+        let mut old = Publication::default();
+        old.accounts
+            .insert("paper".into(), BTreeSet::from(["waiting".to_string()]));
+        old.accounts.insert("drop".into(), BTreeSet::new());
+        let mut next = old.clone();
+        next.accounts.remove("drop");
+        assert!(additions(&old, &next).is_empty());
+        next.accounts.get_mut("paper").unwrap().insert("new".into());
+        next.accounts.insert("card".into(), BTreeSet::new());
+        assert_eq!(
+            additions(&old, &next),
+            BTreeMap::from([
+                ("paper".to_string(), BTreeSet::from(["new".to_string()])),
+                ("card".to_string(), BTreeSet::new()),
+            ])
+        );
+    }
+
+    #[test]
+    fn public_strategy_choices_require_the_same_closed_groups_as_the_guest_series() {
+        let account = AccountSummary {
+            id: "paper".into(),
+            view_id: "a".repeat(32),
+            currency: "USD".into(),
+            as_of_ms: Some(Some(172800000)),
+            statistics: [
+                "baseline",
+                "second",
+                "partial",
+                "outside",
+                "mixed",
+                "other_currency",
+            ]
+            .into_iter()
+            .map(|name| AccountStats {
+                dimension: "strategy".into(),
+                currency: if name == "other_currency" {
+                    "EUR"
+                } else {
+                    "USD"
+                }
+                .into(),
+                name: name.into(),
+                ..Default::default()
+            })
+            .collect(),
+            ..Default::default()
+        };
+        let names = eligible_names(&account, None);
+        let events: Vec<_> = [
+            "baseline",
+            "second",
+            "partial",
+            "no_stats",
+            "mixed",
+            "other_currency",
+        ]
+        .into_iter()
+        .map(|name| AccountEvent {
+            kind: "group".into(),
+            strategy: Some(Some(name.into())),
+            group_id: Some(Some("private".into())),
+            at_ms: 172800000,
+            currency: "USD".into(),
+            check: Some(Some(
+                if name == "partial" {
+                    "incomplete"
+                } else {
+                    "matched"
+                }
+                .into(),
+            )),
+            opened_ms: Some(Some(86400000)),
+            return_pct: Some(Some(if name == "baseline" { "1.25" } else { "5" }.into())),
+            ..Default::default()
+        })
+        .collect();
+        let mut page = AccountActivityPage::new(
+            account.id.clone(),
+            172800000,
+            events,
+            "ready".into(),
+            account.view_id.clone(),
+        );
+        let choices = completed_groups(&account, &names, page.clone());
+        assert_eq!(
+            choices.into_keys().collect::<Vec<_>>(),
+            ["baseline", "second"]
+        );
+        let selected = BTreeSet::from([
+            "baseline".to_string(),
+            "partial".to_string(),
+            "no_stats".to_string(),
+        ]);
+        let allowed = eligible_names(&account, Some(&selected));
+        assert_eq!(
+            serde_json::to_value(completed_page(&account, &allowed, page.clone())).unwrap(),
+            json!([[{"opened":"1970-01-02","closed":"1970-01-03","percent":"1.25"}]])
+        );
+        page.view_id = "b".repeat(32);
+        assert!(completed_groups(&account, &names, page.clone()).is_empty());
+        page.view_id = account.view_id.clone();
+        page.items = vec![page.items[0].clone(); 101];
+        assert!(completed_groups(&account, &names, page).is_empty());
     }
 
     #[test]

@@ -33,6 +33,7 @@ enum ProductionState {
 #[serde(rename_all = "snake_case")]
 enum ProductionComponent {
     Gateway,
+    Databento,
     Terminal,
     Drive,
     Universe,
@@ -68,6 +69,7 @@ struct ProductionService {
 #[derive(Clone, Copy, Deserialize, Serialize, ToSchema, PartialEq, Eq, Hash)]
 #[serde(rename_all = "snake_case")]
 enum ProductionProduct {
+    Databento,
     #[serde(alias = "ib")]
     Ibkr,
     #[serde(alias = "options")]
@@ -130,6 +132,9 @@ struct ProductionDetail {
     services: Vec<ProductionService>,
     coverage: Vec<ProductionCoverage>,
     symbols: u32,
+    /// Absent on older hosts. False denotes unavailable evidence, never an empty roster.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    symbols_known: Option<bool>,
     storage: ProductionStorage,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     research_dispatcher: Option<ProductionResearchDispatcher>,
@@ -161,7 +166,8 @@ impl ProductionDetail {
         let max_retry = now + chrono::Duration::days(366);
         let valid_observed =
             |ts: Option<DateTime<Utc>>| ts.is_none_or(|t| t >= min_epoch && t <= latest_allowed);
-        !self.services.is_empty()
+        (self.symbols_known != Some(false) || self.symbols == 0)
+            && !self.services.is_empty()
             && self.services.iter().all(|s| services.insert(s.component))
             && self.coverage.iter().all(|c| {
                 products.insert(c.product)
@@ -319,6 +325,18 @@ mod tests {
         assert_eq!(read(122).state, Stale);
         assert_eq!(read(-20).state, Invalid);
         assert_eq!(read(0).detail.unwrap().symbols, 8);
+        let mut equities = detail.clone();
+        equities["services"][0]["component"] = json!("databento");
+        equities["coverage"][0]["product"] = json!("databento");
+        equities["symbols_known"] = json!(true);
+        fs::write(&status, equities.to_string()).unwrap();
+        assert_eq!(read(0).detail.unwrap().symbols_known, Some(true));
+        equities["symbols_known"] = json!(false);
+        fs::write(&status, equities.to_string()).unwrap();
+        assert_eq!(read(0).state, Invalid);
+        equities["symbols"] = json!(0);
+        fs::write(&status, equities.to_string()).unwrap();
+        assert_eq!(read(0).detail.unwrap().symbols_known, Some(false));
         for (field, value) in [
             (
                 "/services/0",
