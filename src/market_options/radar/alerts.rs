@@ -24,8 +24,8 @@ pub(crate) struct AlertQuery {
 
 fn key(a: &RadarAlert) -> (u32, String) {
     let id = format!(
-        "{}:{}:{}:{}:{}:{}",
-        a.root, a.expiry, a.strike, a.right, a.exchange, a.sequence
+        "{}:{}:{}:{}:{}:{}:{}",
+        a.root, a.expiry, a.strike, a.right, a.exchange, a.sequence, a.condition
     );
     (a.ms, format!("{:x}", Sha256::digest(id.as_bytes())))
 }

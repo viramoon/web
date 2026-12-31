@@ -2,8 +2,8 @@
 //! identity and day before allowing a detail bar through the admin gateway.
 use super::{
     AppState, DateTime, Decimal, Json, NaiveDate, New_York, OptionReadError, Query, QueryRejection,
-    RawValue, State, Timelike, Utc, decimal, future_expiry, grant, invalid, opt, parsed,
-    radar_symbol, signed_reference, unsigned,
+    RawValue, State, Timelike, Utc, decimal, display_grant, future_expiry, grant, invalid, opt,
+    parsed, radar_symbol, signed_reference, unsigned, valid_token,
 };
 use finance_client::{
     apis::radar_coverage_api,
@@ -32,6 +32,10 @@ fn strike(s: &str) -> bool {
         })
 }
 impl Request {
+    fn mini_symbol(&self) -> Option<&str> {
+        self.symbol.strip_prefix("EQUS.MINI:")
+    }
+
     fn asset(&self) -> &'static str {
         if self.expiry.is_some() {
             return "option";
@@ -55,20 +59,26 @@ impl Request {
     }
     fn valid(&self, now: DateTime<chrono_tz::Tz>) -> bool {
         let first = NaiveDate::from_ymd_opt(2007, 1, 1).unwrap();
+        let root = self.mini_symbol().unwrap_or(&self.symbol);
         let valid_contract = match (self.expiry, self.strike.as_deref(), self.right.as_deref()) {
+            (None, None, None) if self.mini_symbol().is_some() => {
+                !crate::market_types::dated_candidate(root)
+                    && !crate::market_types::historical_index(root)
+            }
             (None, None, None) => {
                 !crate::market_types::dated_candidate(&self.symbol)
                     || future_expiry(&self.symbol).is_some()
             }
             (Some(day), Some(s), Some("C" | "P")) => {
-                !crate::market_types::dated_candidate(&self.symbol)
+                self.mini_symbol().is_none()
+                    && !crate::market_types::dated_candidate(&self.symbol)
                     && future_expiry(&self.symbol).is_none()
                     && strike(s)
                     && (first..=NaiveDate::from_ymd_opt(9999, 12, 31).unwrap()).contains(&day)
             }
             _ => false,
         };
-        radar_symbol(&self.symbol)
+        radar_symbol(root)
             && valid_contract
             && self.start >= first
             && self.end <= self.last_day(now)
@@ -113,9 +123,21 @@ impl Request {
             && valid_day(day, option, future, false)
     }
     fn validate(&self, page: &MinuteCoverage) -> Result<(), OptionReadError> {
-        grant(&page.access)?;
         let option = self.expiry.is_some();
-        let source = if option { "thetadata" } else { "ibkr" };
+        let mini = self.mini_symbol();
+        let source = if mini.is_some() {
+            if page.access.product != "equs.mini"
+                || !valid_token(&page.access.license)
+                || opt(&page.watermarks).is_some()
+            {
+                return Err(invalid());
+            }
+            display_grant(&page.access)?;
+            "databento"
+        } else {
+            grant(&page.access)?;
+            if option { "thetadata" } else { "ibkr" }
+        };
         let now_utc = Utc::now();
         let now = DateTime::parse_from_rfc3339(&page.as_of)
             .map_err(|_| invalid())?
@@ -138,7 +160,7 @@ impl Request {
             },
         ) || page.access.source != source
             || page.asset != self.asset()
-            || page.symbol != self.symbol
+            || page.symbol != mini.unwrap_or(&self.symbol)
             || opt(&page.expiry).cloned() != self.expiry.map(|d| d.to_string())
             || opt(&page.right) != self.right.as_ref()
             || opt(&page.strike) != self.strike.as_ref()
@@ -163,6 +185,15 @@ impl Request {
             let overnight = future && row.start_minute == 0;
             if row.session_date != d.to_string()
                 || !self.session_matches(d, row, option, future)
+                || opt(&row.reason).is_some_and(|reason| match reason.as_str() {
+                    "pending" | "payment_required" | "unavailable" => mini.is_none(),
+                    "settled_sparse" | "no_trade_confirmed" => mini.is_some(),
+                    _ => false,
+                })
+                || (mini.is_some()
+                    && (!matches!(row.minutes.len(), 0 | 210 | 390)
+                        || matches!(row.state.as_str(), "seed" | "settled_sparse")
+                        || opt(&row.receipt).is_some_and(|r| r.settled_sparse)))
                 || opt(&row.receipt).is_some_and(|r| {
                     !super::watermarks::valid_day_receipt(r, overnight, row.minutes.len())
                 })
@@ -195,7 +226,9 @@ impl Request {
                 if self.detail == Some(d)
                     && matches!(code, b'b' | b'p')
                     && !bars.next().is_some_and(|b| {
-                        b.minute == minute && valid_bar(b, &page.asset, &page.symbol)
+                        b.minute == minute
+                            && valid_bar(b, &page.asset, &page.symbol)
+                            && (mini.is_none() || opt(&b.volume).is_some_and(|v| unsigned(v)))
                     })
                 {
                     return Err(invalid());
@@ -241,6 +274,9 @@ fn valid_day(day: &CoverageDay, option: bool, future: bool, outside: bool) -> bo
                     | "oversized"
                     | "terminal"
                     | "unreported"
+                    | "pending"
+                    | "payment_required"
+                    | "unavailable"
             )
         })
     {
