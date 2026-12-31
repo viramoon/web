@@ -248,6 +248,13 @@ def check(root, finance, launcher, *, derived_only=False):
                                       for point in before["curve"]]
         assert not (lab / "execution.json").exists()
         assert not any(p.is_file() for p in (lab / "isolated").rglob("*"))
+        # A reading machine may have received the archive without a local
+        # strategy catalog. Preserve the same licensed projection and identity.
+        (lab / "catalog.json").rename(root / "detached-catalog")
+        request(LAB, holder, 503)
+        archive, _ = request(LAB + "/studies", holder)
+        assert archive == restricted == cli("studies", {})
+        request(LAB + "/studies", {}, 401)
     log = (root / "web.log").read_text()
     assert token not in log and dense["digest"] not in log and str(lab) not in log
     print("PASS synthetic SDK → Web HTTP: 2 pages, (11+9)×1500 reviewed points, direct 1500, sparse minutes, "
