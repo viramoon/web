@@ -47,7 +47,7 @@ pub(super) fn cell(c: &OptionCell, day: &str) -> bool {
         .into_iter()
         .filter_map(opt)
         .any(|n| !count(n))
-        || opt(&c.volume) != opt(&c.eod_volume).or(opt(&c.tape_volume))
+        || opt(&c.volume) != opt(&c.tape_volume)
         || !amounts(opt(&c.premium), opt(&c.buy), opt(&c.sell))
         || ![&c.gex, &c.gamma]
             .into_iter()

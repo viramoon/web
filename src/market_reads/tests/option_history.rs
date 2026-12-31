@@ -73,6 +73,27 @@ async fn exact_options_private_pages_and_denominators() {
 }
 
 #[tokio::test]
+async fn heatmap_keeps_eod_separate_from_tape_and_rejects_a_switched_volume() {
+    let mut both = matrix();
+    both["cells"][0]["eod_volume"] = json!("117");
+    let mut eod = matrix();
+    eod["cells"][0] = json!({"expiry":"2025-12-15","strike":"12.125",
+        "right":"P","last_trade":"2025-12-15","eod_volume":"117"});
+    let mut mixed = both.clone();
+    mixed["cells"][0]["volume"] = json!("117");
+    let f = Fixture::start(vec![
+        Exchange::ok(MATRIX.into(), both.clone()),
+        Exchange::ok(MATRIX.into(), eod.clone()),
+        Exchange::ok(MATRIX.into(), mixed),
+    ])
+    .await;
+    assert_eq!(f.get_json(MATRIX, StatusCode::OK).await, both);
+    assert_eq!(f.get_json(MATRIX, StatusCode::OK).await, eod);
+    f.get_json(MATRIX, StatusCode::BAD_GATEWAY).await;
+    f.upstream_expectations_met();
+}
+
+#[tokio::test]
 async fn previous_only_gaps_do_not_count_as_observed_sessions() {
     let mut page = prints();
     let contract =

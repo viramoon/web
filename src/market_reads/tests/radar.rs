@@ -217,6 +217,25 @@ fn alert_page() -> Value {
     "coverage":{"first_ms":34900000,"last_ms":35000000,"interruptions":2,"connections":3,"late":2},"next_cursor":null})
 }
 #[tokio::test]
+async fn archive_order_distinguishes_prints_that_only_differ_by_condition() {
+    let mut both = alert_page();
+    let first = both["rows"][0].clone();
+    let mut second = first.clone();
+    second["condition"] = json!(0);
+    // The condition-18 digest sorts above condition 0 for this fixture.
+    both["rows"] = json!([first, second]);
+    let mut duplicate = both.clone();
+    duplicate["rows"][1] = first;
+    let f = Fixture::start(vec![
+        Exchange::ok(ARCHIVE.into(), both.clone()),
+        Exchange::ok(ARCHIVE.into(), duplicate),
+    ])
+    .await;
+    assert_eq!(f.get_json(ARCHIVE, StatusCode::OK).await, both);
+    f.get_json(ARCHIVE, StatusCode::BAD_GATEWAY).await;
+    f.upstream_expectations_met();
+}
+#[tokio::test]
 async fn filtered_archive_preserves_exact_amounts_and_binds_every_filter() {
     let mut cases = vec![];
     for (pointer, value) in [

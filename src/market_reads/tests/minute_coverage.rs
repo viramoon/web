@@ -338,3 +338,59 @@ async fn final_future_session_requires_a_matching_instant_and_closed_suffix() {
     f.get_json(STOCK, StatusCode::BAD_GATEWAY).await;
     f.upstream_expectations_met();
 }
+
+#[tokio::test]
+async fn mini_is_separate_from_ib_legacy_and_requires_its_own_display_grant() {
+    let path = STOCK.replace("TEST", "EQUS.MINI%3ATEST");
+    let mut mini = page(false);
+    mini["access"]["source"] = json!("databento");
+    mini["access"]["product"] = json!("equs.mini");
+    mini["bars"][0]["volume"] = json!("3");
+    mini["days"][1]["receipt"] = json!({
+        "partition_key": "a".repeat(64),
+        "archive_replicas_verified": false,
+        "research_snapshot_published": false,
+        "attempt_count": 0,
+        "due_ms": 1764355000000i64,
+        "failure_cause": "partial",
+        "settled_sparse": false
+    });
+    let mut denied = mini.clone();
+    denied["access"]["display_live"] = json!(false);
+    let mut summary = mini.clone();
+    summary["access"]["product"] = json!("equs.summary");
+    let mut fractional = mini.clone();
+    fractional["bars"][0]["volume"] = json!("3.5");
+    let mut sparse = mini.clone();
+    sparse["days"][1]["reason"] = json!("no_trade_confirmed");
+    let f = Fixture::start(vec![
+        Exchange::ok(path.clone(), mini.clone()),
+        Exchange::ok(path.clone(), denied),
+        Exchange::ok(path.clone(), summary),
+        Exchange::ok(path.clone(), fractional),
+        Exchange::ok(path.clone(), sparse),
+        Exchange::ok(path.clone(), page(false)),
+        Exchange::ok(STOCK.into(), mini.clone()),
+    ])
+    .await;
+    for invalid in [
+        OPTION.replace("TEST", "EQUS.MINI%3ATEST"),
+        STOCK.replace("TEST", "EQUS.SUMMARY%3ATEST"),
+        STOCK.replace("TEST", "EQUS.MINI%3AINDU"),
+        STOCK.replace("TEST", "EQUS.MINI%3AVX-20251219"),
+        STOCK.replace("TEST", "EQUS.MINI%3ADU001"),
+    ] {
+        f.get_json(&invalid, StatusCode::BAD_REQUEST).await;
+    }
+    assert_eq!(
+        f.gateway.request(Method::GET, &path, false).await.status(),
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(f.get_json(&path, StatusCode::OK).await, mini);
+    f.get_json(&path, StatusCode::FORBIDDEN).await;
+    for _ in 0..4 {
+        f.get_json(&path, StatusCode::BAD_GATEWAY).await;
+    }
+    f.get_json(STOCK, StatusCode::BAD_GATEWAY).await;
+    f.upstream_expectations_met();
+}
