@@ -16,6 +16,9 @@ use serde::Deserialize;
 use serde_json::value::RawValue;
 use std::collections::HashSet;
 
+#[cfg(test)]
+mod tests;
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct InterestQuery {
@@ -58,7 +61,6 @@ impl InterestQuery {
         let day = self
             .session_date
             .unwrap_or_else(|| self.expiry.unwrap_or(market_date).min(market_date));
-        let mut ids = HashSet::new();
         self.underlying_con_id
             .is_none_or(|selected| id == Some(selected))
             && self.symbol.as_ref().is_none_or(|symbol| {
@@ -76,72 +78,129 @@ impl InterestQuery {
                 previous.is_some_and(|row| row.session_date == prior.to_string())
             })
             && window.bucket_minutes == 5
-            && valid_day(&window.current, previous, as_of)
-            && previous.is_none_or(|prior| {
-                prior.session_date < window.current.session_date && valid_day(prior, None, as_of)
-            })
-            && valid_change(
-                &window.latest_change,
-                window
-                    .current
-                    .points
-                    .last()
-                    .map(|point| point.observed_contracts),
-                previous
-                    .and_then(|prior| prior.points.last())
-                    .map(|point| point.observed_contracts),
-            )
-            && latest_matches_contracts(window)
+            && previous.is_none_or(|prior| prior.session_date < window.current.session_date)
             && (id.is_some()
                 || (window.contracts.is_empty()
                     && window.current.points.is_empty()
                     && previous.is_none_or(|prior| prior.points.is_empty())))
-            && window.contracts.iter().all(|contract| {
-                contract.con_id > 0
-                    && positive_decimal(&contract.strike)
-                    && positive_decimal(&contract.multiplier)
-                    && ids.insert(contract.con_id)
-                    && valid_mark(&contract.current, Some(&window.current), as_of)
-                    && valid_mark(&contract.previous, previous, as_of)
-            })
+            && valid_receipts(window, previous, as_of)
     }
 }
 
-/// Only the final pair of marks is reconstructible from this response. A
-/// missing earlier mark can also indicate a changed contract identity.
-fn latest_matches_contracts(window: &InterestWindow) -> bool {
-    let mut sums = [None::<i128>; 2];
-    let mut count = 0;
+#[derive(Default)]
+struct Totals {
+    sides: [Option<i128>; 2],
+    count: u64,
+}
+
+impl Totals {
+    fn add(&mut self, side: usize, value: i128) -> bool {
+        let Some(sum) = self.sides[side].unwrap_or(0).checked_add(value) else {
+            return false;
+        };
+        self.sides[side] = Some(sum);
+        self.count += 1;
+        true
+    }
+
+    fn matches(
+        &self,
+        count: u64,
+        calls: &Option<Option<String>>,
+        puts: &Option<Option<String>>,
+    ) -> bool {
+        self.count == count
+            && self
+                .sides
+                .into_iter()
+                .zip([calls, puts])
+                .all(|(sum, expected)| {
+                    sum.map(|value| value.to_string()).as_ref()
+                        == expected.as_ref().and_then(Option::as_ref)
+                })
+    }
+
+    fn matches_change(&self, change: &Option<Option<Box<InterestChange>>>) -> bool {
+        match change {
+            Some(Some(delta)) => {
+                self.count != 0 && self.matches(delta.matched_contracts, &delta.calls, &delta.puts)
+            }
+            _ => self.count == 0,
+        }
+    }
+}
+
+/// Only today's final levels are reconstructible. Finance can hide an older
+/// receipt when a contract id changes meaning between the two sessions.
+fn valid_receipts(
+    window: &InterestWindow,
+    previous: Option<&InterestDay>,
+    as_of: DateTime<Utc>,
+) -> bool {
+    let Some(current) = checked_day(&window.current, previous, as_of) else {
+        return false;
+    };
+    let prior = match previous {
+        Some(day) => {
+            let Some(checked) = checked_day(day, None, as_of) else {
+                return false;
+            };
+            Some(checked)
+        }
+        None => None,
+    };
+    let last = window.current.points.last();
+    let earlier = previous.and_then(|day| day.points.last());
+    if !valid_change(
+        &window.latest_change,
+        last.map(|point| point.observed_contracts),
+        earlier.map(|point| point.observed_contracts),
+    ) {
+        return false;
+    }
+
+    let mut ids = HashSet::with_capacity(window.contracts.len());
+    let mut levels = Totals::default();
+    let mut changes = Totals::default();
+    let mut latest = None;
     for contract in &window.contracts {
-        let (Some(Some(a)), Some(Some(b))) = (&contract.current, &contract.previous) else {
+        if contract.con_id <= 0
+            || !ids.insert(contract.con_id)
+            || !positive_decimal(&contract.strike)
+            || !positive_decimal(&contract.multiplier)
+        {
+            return false;
+        }
+        let Ok(now) = read_mark(&contract.current, Some(&current)) else {
+            return false;
+        };
+        let Ok(old) = read_mark(&contract.previous, prior.as_ref()) else {
+            return false;
+        };
+        let Some((at, value)) = now else {
             continue;
         };
-        let (Ok(a), Ok(b)) = (a.value.parse::<i128>(), b.value.parse::<i128>()) else {
-            return false;
-        };
         let side = usize::from(contract.right == InterestRight::Put);
-        let Some(next) = a
-            .checked_sub(b)
-            .and_then(|delta| sums[side].unwrap_or(0).checked_add(delta))
-        else {
+        latest = latest.max(Some(at));
+        if !levels.add(side, value) {
             return false;
-        };
-        sums[side] = Some(next);
-        count += 1;
-    }
-    match &window.latest_change {
-        Some(Some(delta)) => {
-            delta.matched_contracts == count
-                && sums
-                    .into_iter()
-                    .zip([&delta.calls, &delta.puts])
-                    .all(|(sum, expected)| {
-                        sum.map(|value| value.to_string()).as_ref()
-                            == expected.as_ref().and_then(Option::as_ref)
-                    })
         }
-        _ => count == 0,
+        if let Some((_, before)) = old
+            && !changes.add(side, value - before)
+        {
+            return false;
+        }
     }
+    if !changes.matches_change(&window.latest_change) || latest != current.end {
+        return false;
+    }
+    let Some(point) = last else {
+        return levels.count == 0;
+    };
+    levels.matches(point.observed_contracts, &point.calls, &point.puts)
+        // Different final buckets need not have the same common contract set.
+        && (earlier.is_none_or(|prior| prior.minute != point.minute)
+            || changes.matches_change(&point.change))
 }
 
 fn positive_decimal(value: &str) -> bool {
@@ -150,31 +209,35 @@ fn positive_decimal(value: &str) -> bool {
             .is_ok_and(|n| n > rust_decimal::Decimal::ZERO)
 }
 
-fn valid_count(value: &str) -> bool {
-    value.parse::<u128>().is_ok_and(|n| n.to_string() == value)
+fn count(value: &str) -> Option<u128> {
+    if value.starts_with('+') || (value.len() > 1 && value.starts_with('0')) {
+        return None;
+    }
+    value.parse().ok()
 }
 
-fn valid_mark(
+struct ReceiptDay {
+    date: NaiveDate,
+    end: Option<DateTime<Utc>>,
+}
+
+fn read_mark(
     mark: &Option<Option<Box<InterestMark>>>,
-    day: Option<&InterestDay>,
-    as_of: DateTime<Utc>,
-) -> bool {
-    mark.as_ref()
-        .and_then(|row| row.as_deref())
-        .is_none_or(|mark| {
-            let Some(day) = day else { return false };
-            valid_count(&mark.value)
-                && mark.value.len() <= 28
-                && mark.observed_at.parse::<DateTime<Utc>>().is_ok_and(|at| {
-                    at <= as_of
-                        && at.with_timezone(&New_York).date_naive().to_string() == day.session_date
-                        && day.points.last().is_some_and(|last| {
-                            last.observed_at
-                                .parse::<DateTime<Utc>>()
-                                .is_ok_and(|end| at <= end)
-                        })
-                })
-        })
+    day: Option<&ReceiptDay>,
+) -> Result<Option<(DateTime<Utc>, i128)>, ()> {
+    let Some(Some(mark)) = mark else {
+        return Ok(None);
+    };
+    let day = day.ok_or(())?;
+    let at = mark.observed_at.parse::<DateTime<Utc>>().map_err(|_| ())?;
+    if mark.value.len() > 28
+        || at > day.end.ok_or(())?
+        || at.with_timezone(&New_York).date_naive() != day.date
+    {
+        return Err(());
+    }
+    // Nonnegative, at most 28 digits. Both the cast and a pairwise difference fit i128.
+    Ok(Some((at, count(&mark.value).ok_or(())? as i128)))
 }
 
 fn valid_change(
@@ -200,40 +263,50 @@ fn valid_change(
         })
 }
 
-fn valid_day(day: &InterestDay, earlier: Option<&InterestDay>, as_of: DateTime<Utc>) -> bool {
-    day.session_date.parse::<NaiveDate>().is_ok()
-        && day
-            .points
-            .windows(2)
-            .all(|pair| pair[0].minute < pair[1].minute)
-        && day.points.iter().all(|point| {
-            let Ok(at) = point.observed_at.parse::<DateTime<Utc>>() else {
-                return false;
-            };
-            let local = at.with_timezone(&New_York);
-            let mut sides = [&point.calls, &point.puts]
-                .into_iter()
-                .flatten()
-                .flatten()
-                .peekable();
-            at <= as_of
-                && local.date_naive().to_string() == day.session_date
-                && point.minute == (local.hour() * 60 + local.minute()) / 5 * 5
-                && (1..=day.candidate_contracts).contains(&point.observed_contracts)
-                && sides.peek().is_some()
-                && sides.all(|value| valid_count(value))
-                && valid_change(
-                    &point.change,
-                    Some(point.observed_contracts),
-                    earlier.and_then(|prior| {
-                        let index = prior
-                            .points
-                            .binary_search_by_key(&point.minute, |row| row.minute)
-                            .ok()?;
-                        Some(prior.points[index].observed_contracts)
-                    }),
-                )
-        })
+fn checked_day(
+    day: &InterestDay,
+    earlier: Option<&InterestDay>,
+    as_of: DateTime<Utc>,
+) -> Option<ReceiptDay> {
+    let date = day.session_date.parse::<NaiveDate>().ok()?;
+    if date.to_string() != day.session_date {
+        return None;
+    }
+    let mut minute = None;
+    let mut end = None;
+    for point in &day.points {
+        let at = point.observed_at.parse::<DateTime<Utc>>().ok()?;
+        let local = at.with_timezone(&New_York);
+        let mut sides = [&point.calls, &point.puts]
+            .into_iter()
+            .flatten()
+            .flatten()
+            .peekable();
+        if at > as_of
+            || local.date_naive() != date
+            || minute.is_some_and(|prior| prior >= point.minute)
+            || point.minute != (local.hour() * 60 + local.minute()) / 5 * 5
+            || !(1..=day.candidate_contracts).contains(&point.observed_contracts)
+            || sides.peek().is_none()
+            || !sides.all(|value| count(value).is_some())
+            || !valid_change(
+                &point.change,
+                Some(point.observed_contracts),
+                earlier.and_then(|prior| {
+                    let index = prior
+                        .points
+                        .binary_search_by_key(&point.minute, |row| row.minute)
+                        .ok()?;
+                    Some(prior.points[index].observed_contracts)
+                }),
+            )
+        {
+            return None;
+        }
+        minute = Some(point.minute);
+        end = Some(at);
+    }
+    Some(ReceiptDay { date, end })
 }
 
 pub(super) async fn read(

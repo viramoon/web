@@ -85,6 +85,107 @@ async fn interest_receipts_may_exceed_unsigned_64_bits() {
 }
 
 #[tokio::test]
+async fn interest_last_bucket_must_agree_with_contract_receipts() {
+    let mut wrong_count = interest_page();
+    wrong_count["window"]["current"]["candidate_contracts"] = json!(2);
+    wrong_count["window"]["current"]["points"][0]["observed_contracts"] = json!(2);
+    let mut no_receipt = interest_page();
+    no_receipt["window"]["contracts"][0]["current"] = Value::Null;
+    no_receipt["window"]["current"]["points"][0]["change"] = Value::Null;
+    no_receipt["window"]["latest_change"] = Value::Null;
+    let mut cases = vec![wrong_count, no_receipt];
+    for (path, value) in [
+        ("/window/current/points/0/calls", json!("7")),
+        ("/window/current/points/0/puts", json!("0")),
+        ("/window/current/points/0/change/calls", json!("1")),
+        ("/window/current/points/0/change", Value::Null),
+        (
+            "/window/current/points/0/observed_at",
+            json!("2025-03-10T13:31:00.000000001Z"),
+        ),
+        ("/window/contracts/0/right", json!("put")),
+        (
+            "/window/contracts/0/current/value",
+            json!("+9007199254740993"),
+        ),
+        (
+            "/window/contracts/0/previous/value",
+            json!("09007199254740994"),
+        ),
+    ] {
+        let mut p = interest_page();
+        *p.pointer_mut(path).unwrap() = value;
+        cases.push(p);
+    }
+    let count = cases.len();
+    let fixture = Fixture::start(
+        cases
+            .into_iter()
+            .map(|p| Exchange::ok(INTEREST.into(), p))
+            .collect(),
+    )
+    .await;
+    for _ in 0..count {
+        assert_eq!(
+            fixture.get_json(INTEREST, StatusCode::BAD_GATEWAY).await["error"]["code"],
+            "finance_invalid_response"
+        );
+    }
+    fixture.upstream_expectations_met();
+}
+
+#[tokio::test]
+async fn interest_preserves_sparse_days_changed_identities_and_zero_levels() {
+    // Finance hides the earlier mark for a reused id, but still counts it on its day.
+    let mut changed = interest_page();
+    changed["window"]["contracts"][0]["previous"] = Value::Null;
+    changed["window"]["current"]["points"][0]["change"] = Value::Null;
+    changed["window"]["latest_change"] = Value::Null;
+    let mut empty = changed.clone();
+    empty["window"]["contracts"][0]["current"] = Value::Null;
+    empty["window"]["current"]["points"] = json!([]);
+    let mut previous_only = empty.clone();
+    previous_only["window"]["contracts"][0]["previous"] =
+        interest_page()["window"]["contracts"][0]["previous"].clone();
+
+    // A previous bucket's call carries forward when the only new receipt is a zero put.
+    let mut carried = interest_page();
+    let w = &mut carried["window"];
+    w["as_of"] = json!("2025-03-10T13:36:00Z");
+    w["current"]["candidate_contracts"] = json!(2);
+    w["contracts"].as_array_mut().unwrap().push(json!({
+        "con_id":202, "strike":PRICE, "multiplier":"100", "right":"put",
+        "current":{"observed_at":"2025-03-10T09:36:00-04:00", "value":"0"}
+    }));
+    w["current"]["points"].as_array_mut().unwrap().push(json!({
+        "minute":575, "observed_at":"2025-03-10T13:36:00Z", "observed_contracts":2,
+        "calls":"9007199254740993", "puts":"0", "change":null
+    }));
+    let mut later_previous = interest_page();
+    let w = &mut later_previous["window"];
+    w["contracts"][0]["previous"] =
+        json!({"observed_at":"2025-03-07T14:37:00Z","value":"9007199254740992"});
+    w["previous"]["points"].as_array_mut().unwrap().push(json!({
+        "minute":575, "observed_at":"2025-03-07T14:37:00Z", "observed_contracts":1,
+        "calls":"9007199254740992", "puts":null, "change":null
+    }));
+    w["latest_change"]["calls"] = json!("1");
+
+    let pages = [changed, empty, previous_only, carried, later_previous];
+    let fixture = Fixture::start(
+        pages
+            .iter()
+            .map(|p| Exchange::ok(INTEREST.into(), p.clone()))
+            .collect(),
+    )
+    .await;
+    for p in pages {
+        assert_eq!(fixture.get_json(INTEREST, StatusCode::OK).await, p);
+    }
+    fixture.upstream_expectations_met();
+}
+
+#[tokio::test]
 async fn interest_boundaries_reject_mismatched_or_unsafe_private_data() {
     let mut denied = interest_page();
     denied["access"]["display_live"] = json!(false);

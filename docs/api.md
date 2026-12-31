@@ -507,6 +507,10 @@ finance 的 `200` 和合法的部分接纳正文共同确认转发结果。收�
 
 持仓量的观察日默认为美东今天与到期日中较早的一天。到期日缺省时等于观察日。比较日必须更早，省略时选最近一个有同到期日观测的更早日期。无样本的日期保留空数组。每个五分钟桶保留最后的接收时间和当天已观测合约的最新张数汇总，缺少一侧为 `null`。该字段以精确整数字符串传递。分时 `change` 与各自末次读数的 `latest_change` 只比较两日相同合约。当前 IB 回调无法证实 OI 业务日期。网关核对选择条件、时间桶和数字格式后透传原文。窗口只保留在 finance 进程内，未获录制许可。
 
+网关按合约逐条核对观察日最后一个桶的认购、认沽张数、已观测合约数和最后接收时刻。合计沿用当天各合约的末次读数，早先桶的读数也可计入。零张与未观测分开处理。若同一编号的合约条款发生变化，finance 会省略该合约的前日读数，因此不能用现有明细反推比较日完整总量。两日末桶的美东起始分钟相同时，观察日末桶的 `change` 必须与 `latest_change` 一致。末桶时间不同时，网关根据明细复算 `latest_change`，分时变化只核对对应桶的匹配数量上限和数值格式。汇总与明细冲突返回 `502 finance_invalid_response`。
+
+在仓库根目录运行 `SQLX_OFFLINE=true cargo test --release --locked --lib full_interest_window -- --nocapture` 可复核 [2,048 份合成合约的双日窗口](../src/market_options/interest/tests.rs)。该用例取预热后五次校验耗时的中位数，不计网络、输入构造或 JSON 解析。
+
 旧期权链占位参数 `instrument_id`、`as_of`、`offset` 已弃用。仅提交有效的旧请求形式时仍返回 `503 finance_contract_pending`。成功读取需从行情所有者取得已确认的 `underlying_con_id`，并使用游标分页。两种查询形式的专用参数须分别使用。
 
 参数校验失败返回 400。展示未获准返回 `403 market_display_denied`，上游查无快照或窗口的 404 保留，错误响应仍使用 `error.code` 与 `error.message`。上游异常归为 502，来源未接线、连接失败或熔断为 `503 finance_unavailable`，超时为 `504 finance_timeout`。接口使用 finance 已取得的数据，历史读取不触发下载。
