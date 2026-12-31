@@ -24,6 +24,12 @@ fn summary(id: &str) -> Value {
 async fn summaries(Query(q): Query<Selection>) -> Response {
     let accounts = match q.account.as_deref() {
         None => vec![summary("first"), summary("second")],
+        Some("paper-new") => {
+            let mut s = summary("paper-new");
+            s["source"] = json!("ibkr");
+            s["account_type"] = json!("unknown");
+            vec![s]
+        }
         Some("broken") => {
             let mut s = summary("broken");
             s["cash"] = json!("NaN");
@@ -140,6 +146,27 @@ async fn request(
     } else {
         serde_json::from_slice(&bytes).unwrap()
     }
+}
+
+#[tokio::test]
+async fn ibkr_with_unverified_margin_status_remains_readable() {
+    let (app, auth, _dir, server) = fixture(true);
+    for (path, pointer) in [
+        (OVERVIEW, "/accounts/0/account_type"),
+        (crate::portfolio::PATH, "/snapshot/account_type"),
+    ] {
+        let reply = request(
+            &app,
+            "GET",
+            &format!("{path}?account=paper-new"),
+            Some(&auth),
+            StatusCode::OK,
+        )
+        .await;
+        assert_eq!(reply.pointer(pointer), Some(&json!("unknown")));
+    }
+    assert!(!safe("account_type", &json!("not_an_account_type")));
+    server.abort();
 }
 
 #[tokio::test]

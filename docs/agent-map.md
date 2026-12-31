@@ -102,3 +102,7 @@ sequenceDiagram
 * 先在隔离 PostgreSQL 执行 `cargo sqlx migrate run` 和 `cargo sqlx prepare --check -- --all-targets`。再按 [service.yml](../.github/workflows/service.yml) 检查格式、Clippy 和全套锁定测试。`tests/api/{core_http,finance_resilience,finance_writes}.py` 用构建出的 `WEB_BIN` 测真实本机进程、故障及写入回查。[study_evidence.py](../tests/api/study_evidence.py) 验证单文件发布、登录失效、撤权和双进程联调。`tests/quality_publish.rs`、`tests/telemetry_cli.rs` 检查 CLI 和日志。
 * `python3 -B -m unittest discover -s tests -p 'test_*.py'` 覆盖资料、守护、文档与防护。`scripts/install-data-guard-hooks.sh`、`scripts/data_guard.py` 和 `scripts/ci-data-guard.sh` 保护提交与 CI。按[数据防护](data-guard.md) 修复输入，不关闭检查。
 * 安装、备份、升级与回退由 [Fertile deploy](https://github.com/viramoon/fertile/tree/main/deploy) 接管。切换前保全一致快照，核对构建、路径、权限、迁移与静态入口。切换后检查就绪、版本、授权和只读回查。需还原数据库时遵循[迁移回退](../RUNBOOK.md#含新增迁移的发布回退)。
+
+### 生产机行情状态
+
+持有者的生产机状态接口接受 `databento` 组件和同名历史覆盖产品。组件仅表示进程状态。覆盖按获准数据流的标的交易日分区计数，归档列统计账本中的归档回执。名录计数 `symbols` 兼容旧主机，新增可选 `symbols_known`。为 false 时计数必须为 0 且页面显示未知，为 true 时 0 表示已核对的空名录。账户、密钥、文件路径和原始记录仍不在状态响应中。

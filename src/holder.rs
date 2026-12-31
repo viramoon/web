@@ -95,7 +95,6 @@ fn supported(action: &str) -> bool {
     matches!(
         action,
         "status"
-            | "ibkr"
             | "ibkr-channel"
             | "probe-channel"
             | "arm-channel-orders"
@@ -121,12 +120,8 @@ fn supported(action: &str) -> bool {
             | "retry-gateway"
             | "stop-gateway"
             | "pull"
-            | "select"
             | "sdk"
-            | "start"
             | "stop"
-            | "probe"
-            | "orders"
             | "stop-orders"
             | "reconcile"
             | "research-status"
@@ -135,6 +130,24 @@ fn supported(action: &str) -> bool {
             | "research-enable"
             | "research-disable"
     )
+}
+
+#[test]
+fn dual_channels_replace_single_account_setup_and_keep_legacy_shutdown() {
+    for action in ["ibkr", "select", "start", "probe", "orders"] {
+        assert!(!supported(action), "{action}");
+    }
+    for action in [
+        "ibkr-channel",
+        "login-channel-gateway",
+        "probe-channel",
+        "stop-channel-orders",
+        "stop-orders",
+        "stop",
+        "reconcile",
+    ] {
+        assert!(supported(action), "{action}");
+    }
 }
 
 async fn exchange(dir: &Path, input: &[u8]) -> Option<Value> {

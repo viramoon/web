@@ -158,7 +158,7 @@ fn safe(key: &str, value: &Value) -> bool {
             ),
             "account_type" => matches!(
                 s.as_str(),
-                "cash" | "margin" | "spot" | "perpetual" | "portfolio"
+                "cash" | "margin" | "spot" | "perpetual" | "portfolio" | "unknown"
             ),
             "fee_currency" => {
                 (1..=16).contains(&s.len())
