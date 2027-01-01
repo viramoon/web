@@ -79,6 +79,18 @@ pub(super) struct EntityValuationExtension {
     pub broker_valuation: Option<EntityBrokerValuationView>,
     pub initial_funding: Option<EntityFundingVerificationView>,
     pub reconciliation: ReconciliationExtension,
+    pub live_grant_persistent: Option<bool>,
+    pub live_grant_mode: Option<String>,
+}
+
+impl EntityValuationExtension {
+    pub(super) fn is_persistent_live_grant(&self, entity: &models::EntityAccountView) -> bool {
+        entity.environment == "live"
+            && entity.live_authorized
+            && self.live_grant_persistent == Some(true)
+            && self.live_grant_mode.as_deref() == Some("persistent")
+            && entity.live_grant_expires_ns.flatten().is_none()
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -126,6 +138,20 @@ fn extract_entity_extension(raw: &mut Value) -> Result<EntityValuationExtension,
         ),
         None => None,
     };
+    let live_grant_persistent = match obj.remove("live_grant_persistent") {
+        Some(v) => Some(
+            serde_json::from_value::<bool>(v)
+                .map_err(|e| format!("invalid live_grant_persistent: {e}"))?,
+        ),
+        None => None,
+    };
+    let live_grant_mode = match obj.remove("live_grant_mode") {
+        Some(v) => Some(
+            serde_json::from_value::<String>(v)
+                .map_err(|e| format!("invalid live_grant_mode: {e}"))?,
+        ),
+        None => None,
+    };
     let mut reconciliation = ReconciliationExtension::default();
     if let Some(rec_obj) = obj.get_mut("reconciliation").and_then(Value::as_object_mut) {
         if let Some(v) = rec_obj.remove("internal_tree_status") {
@@ -151,6 +177,8 @@ fn extract_entity_extension(raw: &mut Value) -> Result<EntityValuationExtension,
         broker_valuation,
         initial_funding,
         reconciliation,
+        live_grant_persistent,
+        live_grant_mode,
     })
 }
 
@@ -165,6 +193,12 @@ fn apply_entity_extension(val: &mut Value, ext: &EntityValuationExtension) -> Re
     if let Some(ifv) = &ext.initial_funding {
         let ifv_val = serde_json::to_value(ifv).map_err(|e| e.to_string())?;
         obj.insert("initial_funding".to_owned(), ifv_val);
+    }
+    if let Some(persistent) = ext.live_grant_persistent {
+        obj.insert("live_grant_persistent".to_owned(), json!(persistent));
+    }
+    if let Some(mode) = &ext.live_grant_mode {
+        obj.insert("live_grant_mode".to_owned(), json!(mode));
     }
     if ext.reconciliation.internal_tree_status.is_some()
         || ext.reconciliation.broker_reconciled.is_some()
@@ -366,10 +400,40 @@ pub(super) async fn post_allocate_raw(
     execute_json(cfg, req_builder).await
 }
 
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub(super) struct UpstreamLiveGrantSpec {
+    pub operator: String,
+    pub issued_ns: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ttl_ns: Option<i64>,
+    // Omit when false so older Finance binaries with deny_unknown_fields remain compatible.
+    #[serde(skip_serializing_if = "is_false")]
+    pub persistent: bool,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub(super) struct UpstreamSetExecutionModeRequest {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sub_account_id: Option<String>,
+    pub mode: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub live_grant: Option<UpstreamLiveGrantSpec>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub strategy_version_ref: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub strategy_digest: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub binding_revision: Option<u32>,
+}
+
 pub(super) async fn post_execution_mode_raw(
     cfg: &Configuration,
     account_id: &str,
-    body: models::SetExecutionModeRequest,
+    body: UpstreamSetExecutionModeRequest,
 ) -> Result<WireEntityAccountView, ApiError<()>> {
     let uri_str = format!(
         "{}/api/v1/execution/subaccounts/{account_id}/mode",
@@ -506,10 +570,49 @@ fn validate_initial_funding(ifv: &EntityFundingVerificationView) -> bool {
     status_matches && valid_funding_message(&ifv.message)
 }
 
+fn validate_live_grant_extension(
+    entity: &models::EntityAccountView,
+    ext: &EntityValuationExtension,
+) -> bool {
+    let (has_persistent, has_mode) = (
+        ext.live_grant_persistent.is_some(),
+        ext.live_grant_mode.is_some(),
+    );
+    if !has_persistent && !has_mode {
+        return true;
+    }
+    let (Some(persistent), Some(mode)) =
+        (ext.live_grant_persistent, ext.live_grant_mode.as_deref())
+    else {
+        return false;
+    };
+    let expires = entity.live_grant_expires_ns.flatten();
+    match mode {
+        "persistent" => {
+            entity.environment == "live"
+                && persistent
+                && entity.live_authorized
+                && expires.is_none()
+        }
+        "temporary" => {
+            entity.environment == "live"
+                && !persistent
+                && entity.live_authorized
+                && expires.is_some_and(|ns| ns > 0)
+        }
+        "none" => !persistent && !entity.live_authorized && expires.is_none(),
+        _ => false,
+    }
+}
+
 pub(super) fn validate_entity_extension(
     entity: &models::EntityAccountView,
     ext: &EntityValuationExtension,
 ) -> bool {
+    if !validate_live_grant_extension(entity, ext) {
+        return false;
+    }
+
     let has_bv = ext.broker_valuation.is_some();
     let has_if = ext.initial_funding.is_some();
     let has_its = ext.reconciliation.internal_tree_status.is_some();
@@ -671,6 +774,17 @@ pub(super) fn register_openapi_schemas(spec: &mut Value) {
         props.entry("initial_funding".to_owned()).or_insert_with(
             || json!({"$ref": "#/components/schemas/EntityFundingVerificationView"}),
         );
+        props
+            .entry("live_grant_persistent".to_owned())
+            .or_insert_with(|| json!({"type": "boolean"}));
+        props
+            .entry("live_grant_mode".to_owned())
+            .or_insert_with(|| {
+                json!({
+                    "enum": ["none", "temporary", "persistent"],
+                    "type": "string"
+                })
+            });
     }
 
     if let Some(props) = schemas

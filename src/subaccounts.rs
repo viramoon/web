@@ -41,9 +41,14 @@ use uuid::Uuid;
 
 mod audit;
 mod daily;
+#[cfg(test)]
+mod persistent_auth_tests;
 mod valuation;
 pub(crate) use audit::AUDIT;
-use valuation::{WireEntityAccountDetail, WireEntityAccountView, WireSubAccountOverview};
+use valuation::{
+    EntityValuationExtension, UpstreamLiveGrantSpec, UpstreamSetExecutionModeRequest,
+    WireEntityAccountDetail, WireEntityAccountView, WireSubAccountOverview,
+};
 
 pub(crate) const OVERVIEW: &str = "/api/v1/accounts/subaccounts";
 pub(crate) const DETAIL: &str = "/api/v1/accounts/subaccounts/{account_id}";
@@ -833,13 +838,17 @@ pub(crate) struct ExecutionModeConfirmation {
     pub max_daily_loss: PortfolioDecimal,
     /// Confirmed max_drawdown_bps limit from the bound risk profile.
     pub max_drawdown_bps: PortfolioDecimal,
-    /// Pre-authorized temporary Live grant reference identifier (required for "live"; never a password).
+    /// Pre-authorized Live grant reference identifier (required for "live"; never a password).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub live_grant_ref: Option<String>,
-    /// Exact UTC expiry in nanoseconds. A managed Live session can omit it
-    /// and confirm the host's current grant by reference. Required otherwise for Live.
+    /// Exact UTC expiry in nanoseconds for temporary Live grants.
+    /// Omit (or null) when confirming a persistent Live authorization or letting a managed host supply a temporary expiry.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expires_ns: Option<i64>,
+    /// Explicit persistent Live authorization flag (`true` for persistent, `false` for temporary).
+    /// Omit for legacy temporary grant confirmations.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub persistent: Option<bool>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, ToSchema)]
@@ -847,7 +856,12 @@ pub(crate) struct ExecutionModeConfirmation {
 pub(crate) struct GatewayLiveGrantSpec {
     pub operator: String,
     pub issued_ns: i64,
-    pub ttl_ns: i64,
+    /// Required (1..=8h) when `persistent` is false; omitted or null when `persistent` is true.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ttl_ns: Option<i64>,
+    /// When true, persists Live trade authorization without a fixed expiry until explicitly revoked.
+    #[serde(default)]
+    pub persistent: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, ToSchema)]
@@ -2331,7 +2345,9 @@ fn confirmed_host_channel(
         return false;
     }
     if environment == "paper" {
-        return confirmation.live_grant_ref.is_none() && confirmation.expires_ns.is_none();
+        return confirmation.live_grant_ref.is_none()
+            && confirmation.expires_ns.is_none()
+            && confirmation.persistent.is_none();
     }
     let grant = &slot["liveGrant"];
     let Some(reference) = confirmation.live_grant_ref.as_deref() else {
@@ -2355,12 +2371,31 @@ fn confirmed_host_channel(
             .filter(|value| value.len() == 19 && value.bytes().all(|c| c.is_ascii_digit()))
             .and_then(|v| v.parse::<i64>().ok())
     };
-    let (Some(issued), Some(expiry)) = (ns("issuedNs"), ns("expiresNs")) else {
+    let Some(issued) = ns("issuedNs") else {
         return false;
     };
-    if issued <= 0
-        || issued > now
-        || expiry <= now
+    if issued <= 0 || issued > now {
+        return false;
+    }
+    let host_persistent = grant.get("persistent").and_then(Value::as_bool) == Some(true);
+    if host_persistent {
+        if grant.get("expiresNs").is_some_and(|v| !v.is_null())
+            || confirmation.persistent == Some(false)
+            || confirmation.expires_ns.is_some()
+        {
+            return false;
+        }
+        confirmation.persistent = Some(true);
+        return true;
+    }
+    // Temporary host grants must never be silently upgraded to persistent.
+    if confirmation.persistent == Some(true) {
+        return false;
+    }
+    let Some(expiry) = ns("expiresNs") else {
+        return false;
+    };
+    if expiry <= now
         || expiry - issued > MAX_LIVE_TTL_NS
         || confirmation.expires_ns.is_some_and(|v| v != expiry)
     {
@@ -2376,6 +2411,7 @@ fn verify_execution_confirmation(
     req: &GatewaySetExecutionModeRequest,
     conf: &ExecutionModeConfirmation,
     entity: &models::EntityAccountView,
+    ext: &EntityValuationExtension,
 ) -> Result<Value, (StatusCode, &'static str, &'static str)> {
     if !alias(&conf.masked_account_id)
         || conf.masked_account_id != account_id
@@ -2502,12 +2538,13 @@ fn verify_execution_confirmation(
         ));
     }
 
+    let mut confirmed_persistent = false;
     if entity.environment == "live" {
         let Some(grant_ref) = conf.live_grant_ref.as_deref() else {
             return Err((
                 StatusCode::FORBIDDEN,
                 "live_grant_reference_required",
-                "Live execution requires a pre-authorized temporary live_grant_ref",
+                "Live execution requires a pre-authorized live_grant_ref",
             ));
         };
         if !valid_grant_ref(grant_ref) {
@@ -2517,20 +2554,20 @@ fn verify_execution_confirmation(
                 "Invalid live_grant_ref format (raw credentials and passwords are never accepted)",
             ));
         }
-        let Some(confirmed_exp) = conf.expires_ns else {
-            return Err((
-                StatusCode::FORBIDDEN,
-                "live_grant_expiry_required",
-                "Live execution confirmation requires explicit temporary grant expires_ns",
-            ));
-        };
         let now = Utc::now().timestamp_nanos_opt().unwrap_or(i64::MAX);
-        let expected_exp = if let Some(grant) = &req.live_grant {
-            if !(1..=MAX_LIVE_TTL_NS).contains(&grant.ttl_ns) || !valid_ref_token(&grant.operator) {
+        if let Some(grant) = &req.live_grant {
+            if !valid_ref_token(&grant.operator) {
                 return Err((
                     StatusCode::BAD_REQUEST,
                     "invalid_ttl_ns",
-                    "Live grant ttl_ns must be within 1..=8h with a valid operator identifier",
+                    "Live grant requires a valid operator identifier",
+                ));
+            }
+            if grant.issued_ns <= 0 {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    "invalid_issued_ns",
+                    "Live grant issued_ns must be positive",
                 ));
             }
             if grant.issued_ns > now {
@@ -2540,27 +2577,165 @@ fn verify_execution_confirmation(
                     "Live authorization was issued in the future",
                 ));
             }
-            grant.issued_ns.checked_add(grant.ttl_ns)
+            if grant.persistent {
+                if conf.persistent == Some(false) {
+                    return Err((
+                        StatusCode::CONFLICT,
+                        "confirmation_mismatch",
+                        "Confirmation persistent flag does not match persistent Live authorization",
+                    ));
+                }
+                if conf.expires_ns.is_some() {
+                    return Err((
+                        StatusCode::CONFLICT,
+                        "confirmation_mismatch",
+                        "Persistent Live authorization must not specify expires_ns",
+                    ));
+                }
+                confirmed_persistent = true;
+            } else {
+                let Some(ttl_ns) = grant.ttl_ns.filter(|t| (1..=MAX_LIVE_TTL_NS).contains(t))
+                else {
+                    return Err((
+                        StatusCode::BAD_REQUEST,
+                        "invalid_ttl_ns",
+                        "Live grant ttl_ns must be within 1..=8h with a valid operator identifier",
+                    ));
+                };
+                if conf.persistent == Some(true) {
+                    return Err((
+                        StatusCode::CONFLICT,
+                        "confirmation_mismatch",
+                        "Temporary Live grant cannot be confirmed as persistent",
+                    ));
+                }
+                let Some(confirmed_exp) = conf.expires_ns else {
+                    return Err((
+                        StatusCode::FORBIDDEN,
+                        "live_grant_expiry_required",
+                        "Live execution confirmation requires explicit temporary grant expires_ns",
+                    ));
+                };
+                let Some(actual_exp) = grant
+                    .issued_ns
+                    .checked_add(ttl_ns)
+                    .filter(|expiry| *expiry > now)
+                else {
+                    return Err((
+                        StatusCode::FORBIDDEN,
+                        "live_authorization_missing",
+                        "Explicit non-expired temporary Live authorization grant is required",
+                    ));
+                };
+                if confirmed_exp != actual_exp {
+                    return Err((
+                        StatusCode::CONFLICT,
+                        "confirmation_mismatch",
+                        "Confirmation expires_ns does not match temporary Live grant expiry",
+                    ));
+                }
+            }
+        } else if ext.is_persistent_live_grant(entity) {
+            if conf.persistent == Some(false) {
+                return Err((
+                    StatusCode::CONFLICT,
+                    "confirmation_mismatch",
+                    "Confirmation persistent flag does not match active persistent Live authorization",
+                ));
+            }
+            if conf.expires_ns.is_some() {
+                return Err((
+                    StatusCode::CONFLICT,
+                    "confirmation_mismatch",
+                    "Active persistent Live authorization has no expires_ns",
+                ));
+            }
+            confirmed_persistent = true;
         } else if entity.live_authorized {
-            entity.live_grant_expires_ns.flatten()
+            // Existing temporary Live grant: never silently upgrade to persistent.
+            if conf.persistent == Some(true) {
+                return Err((
+                    StatusCode::CONFLICT,
+                    "confirmation_mismatch",
+                    "Temporary Live grant cannot be confirmed as persistent",
+                ));
+            }
+            let Some(confirmed_exp) = conf.expires_ns else {
+                return Err((
+                    StatusCode::FORBIDDEN,
+                    "live_grant_expiry_required",
+                    "Live execution confirmation requires explicit temporary grant expires_ns",
+                ));
+            };
+            let Some(actual_exp) = entity
+                .live_grant_expires_ns
+                .flatten()
+                .filter(|expiry| *expiry > now)
+            else {
+                return Err((
+                    StatusCode::FORBIDDEN,
+                    "live_authorization_missing",
+                    "Explicit non-expired temporary Live authorization grant is required",
+                ));
+            };
+            if confirmed_exp != actual_exp {
+                return Err((
+                    StatusCode::CONFLICT,
+                    "confirmation_mismatch",
+                    "Confirmation expires_ns does not match temporary Live grant expiry",
+                ));
+            }
         } else {
-            None
-        };
-        let Some(actual_exp) = expected_exp.filter(|expiry| *expiry > now) else {
+            if entity
+                .block_reasons
+                .iter()
+                .any(|r| r == "live_authorization_account_changed")
+            {
+                return Err((
+                    StatusCode::FORBIDDEN,
+                    "live_authorization_account_changed",
+                    "Bound Live broker account changed; re-authorize Live execution",
+                ));
+            }
+            if entity
+                .block_reasons
+                .iter()
+                .any(|r| r == "live_authorization_profile_changed")
+            {
+                return Err((
+                    StatusCode::FORBIDDEN,
+                    "live_authorization_profile_changed",
+                    "Entity parent risk profile changed; re-authorize Live execution",
+                ));
+            }
+            if entity
+                .block_reasons
+                .iter()
+                .any(|r| r == "live_authorization_expired")
+            {
+                return Err((
+                    StatusCode::FORBIDDEN,
+                    "live_authorization_expired",
+                    "Temporary Live authorization grant has expired",
+                ));
+            }
+            if conf.expires_ns.is_none() && conf.persistent != Some(true) {
+                return Err((
+                    StatusCode::FORBIDDEN,
+                    "live_grant_expiry_required",
+                    "Live execution confirmation requires explicit temporary grant expires_ns",
+                ));
+            }
             return Err((
                 StatusCode::FORBIDDEN,
                 "live_authorization_missing",
-                "Explicit non-expired temporary Live authorization grant is required",
-            ));
-        };
-        if confirmed_exp != actual_exp {
-            return Err((
-                StatusCode::CONFLICT,
-                "confirmation_mismatch",
-                "Confirmation expires_ns does not match temporary Live grant expiry",
+                "Explicit active Live authorization grant (persistent or non-expired temporary) is required",
             ));
         }
-    } else if conf.live_grant_ref.is_some() || conf.expires_ns.is_some() || req.live_grant.is_some()
+    } else if conf.live_grant_ref.is_some()
+        || conf.expires_ns.is_some()
+        || conf.persistent.is_some()
+        || req.live_grant.is_some()
     {
         return Err((
             StatusCode::BAD_REQUEST,
@@ -2584,6 +2759,7 @@ fn verify_execution_confirmation(
         "max_drawdown_bps": canonical_decimal(&conf.max_drawdown_bps.0).unwrap_or_default(),
         "live_grant_ref": conf.live_grant_ref,
         "expires_ns": conf.expires_ns,
+        "persistent": confirmed_persistent,
     }))
 }
 
@@ -2772,13 +2948,18 @@ pub(crate) async fn set_execution_mode(
             Ok(detail) => detail,
             Err(fault) => return fault.into_response(),
         };
-        ctx.confirmation_metadata =
-            match verify_execution_confirmation(&account_id, &req, conf, &detail.inner.entity) {
-                Ok(verified) => verified,
-                Err((status, code, message)) => {
-                    return reject_confirmation(&state, &ctx, status, code, message).await;
-                }
-            };
+        ctx.confirmation_metadata = match verify_execution_confirmation(
+            &account_id,
+            &req,
+            conf,
+            &detail.inner.entity,
+            &detail.entity_extension,
+        ) {
+            Ok(verified) => verified,
+            Err((status, code, message)) => {
+                return reject_confirmation(&state, &ctx, status, code, message).await;
+            }
+        };
         if let Some(digest) = &conf.strategy_digest
             && let Err(response) = require_approval(&state, &ctx, digest).await
         {
@@ -2795,8 +2976,13 @@ pub(crate) async fn set_execution_mode(
             };
             if let Some(conf) = &req.confirmation
                 && req.mode == "execution_enabled"
-                && let Err((status, code, message)) =
-                    verify_execution_confirmation(&account_id, &req, conf, &detail.inner.entity)
+                && let Err((status, code, message)) = verify_execution_confirmation(
+                    &account_id,
+                    &req,
+                    conf,
+                    &detail.inner.entity,
+                    &detail.entity_extension,
+                )
             {
                 return api_error(status, code, message);
             }
@@ -2814,7 +3000,14 @@ pub(crate) async fn set_execution_mode(
                 };
                 let live_ok = detail.inner.entity.environment != "live"
                     || req.mode != "execution_enabled"
-                    || detail.inner.entity.live_authorized;
+                    || (detail.inner.entity.live_authorized
+                        && req.live_grant.as_ref().is_none_or(|g| {
+                            if g.persistent {
+                                detail.entity_extension.live_grant_persistent == Some(true)
+                            } else {
+                                detail.entity_extension.live_grant_persistent != Some(true)
+                            }
+                        }));
                 if mode_matches && live_ok {
                     return retry
                         .reconciled(&state, &ctx, detail.into_entity_view())
@@ -2837,20 +3030,17 @@ pub(crate) async fn set_execution_mode(
         .confirmation
         .as_ref()
         .filter(|_| req.mode == "execution_enabled" && req.sub_account_id.is_some());
-    let upstream_req = models::SetExecutionModeRequest {
-        binding_revision: binding.and_then(|c| c.binding_revision).map(Some),
-        strategy_version_ref: binding
-            .and_then(|c| c.strategy_version_ref.clone())
-            .map(Some),
-        strategy_digest: binding.and_then(|c| c.strategy_digest.clone()).map(Some),
-        sub_account_id: req.sub_account_id.clone().map(Some),
+    let upstream_req = UpstreamSetExecutionModeRequest {
+        binding_revision: binding.and_then(|c| c.binding_revision),
+        strategy_version_ref: binding.and_then(|c| c.strategy_version_ref.clone()),
+        strategy_digest: binding.and_then(|c| c.strategy_digest.clone()),
+        sub_account_id: req.sub_account_id.clone(),
         mode: req.mode.clone(),
-        live_grant: req.live_grant.as_ref().map(|g| {
-            Some(Box::new(models::LiveGrantSpec {
-                operator: g.operator.clone(),
-                issued_ns: g.issued_ns,
-                ttl_ns: g.ttl_ns,
-            }))
+        live_grant: req.live_grant.as_ref().map(|g| UpstreamLiveGrantSpec {
+            operator: g.operator.clone(),
+            issued_ns: g.issued_ns,
+            ttl_ns: if g.persistent { None } else { g.ttl_ns },
+            persistent: g.persistent,
         }),
     };
     let res = state
@@ -2866,11 +3056,30 @@ pub(crate) async fn set_execution_mode(
         &ctx,
         res,
         |view| {
+            let grant_mode_matches = req.live_grant.as_ref().is_none_or(|g| {
+                if g.persistent {
+                    view.inner.live_authorized
+                        && view.extension.live_grant_persistent != Some(false)
+                        && view.extension.live_grant_mode.as_deref() != Some("temporary")
+                        && view.inner.live_grant_expires_ns.flatten().is_none()
+                } else {
+                    view.extension.live_grant_persistent != Some(true)
+                        && view.extension.live_grant_mode.as_deref() != Some("persistent")
+                }
+            });
             view.inner.account_id == account_id
                 && validate_wire_entity_view(view)
+                && grant_mode_matches
                 && (req.mode != "execution_enabled"
                     || req.confirmation.as_ref().is_some_and(|conf| {
-                        verify_execution_confirmation(&account_id, &req, conf, &view.inner).is_ok()
+                        verify_execution_confirmation(
+                            &account_id,
+                            &req,
+                            conf,
+                            &view.inner,
+                            &view.extension,
+                        )
+                        .is_ok()
                             && req.sub_account_id.as_deref().map_or(
                                 view.inner.execution_enabled,
                                 |sid| {
@@ -3792,6 +4001,7 @@ mod tests {
         );
         entity.risk_profile = Some(Some(Box::new(prof)));
 
+        let ext = EntityValuationExtension::default();
         let base_conf = ExecutionModeConfirmation {
             environment: "live".into(),
             masked_account_id: "live_main".into(),
@@ -3807,6 +4017,7 @@ mod tests {
             max_drawdown_bps: PortfolioDecimal("300".into()),
             live_grant_ref: None,
             expires_ns: None,
+            persistent: None,
         };
         let mut req = GatewaySetExecutionModeRequest {
             sub_account_id: Some("alpha_sub".into()),
@@ -3817,8 +4028,8 @@ mod tests {
         };
 
         // Missing live_grant_ref on live account MUST fail with 403
-        let err =
-            verify_execution_confirmation("live_main", &req, &base_conf, &entity).unwrap_err();
+        let err = verify_execution_confirmation("live_main", &req, &base_conf, &entity, &ext)
+            .unwrap_err();
         assert_eq!(err.0, StatusCode::FORBIDDEN);
         assert_eq!(err.1, "live_grant_reference_required");
 
@@ -3831,10 +4042,11 @@ mod tests {
         req.live_grant = Some(GatewayLiveGrantSpec {
             operator: "ops_admin".into(),
             issued_ns: issued,
-            ttl_ns: ttl,
+            ttl_ns: Some(ttl),
+            persistent: false,
         });
         let metadata =
-            verify_execution_confirmation("live_main", &req, &live_conf, &entity).unwrap();
+            verify_execution_confirmation("live_main", &req, &live_conf, &entity, &ext).unwrap();
         assert_eq!(metadata["binding_revision"], 1);
         assert_eq!(metadata["strategy_digest"], "a".repeat(64));
         for (digest, revision) in [
@@ -3847,7 +4059,7 @@ mod tests {
             stale.strategy_digest = digest;
             stale.binding_revision = revision;
             assert_eq!(
-                verify_execution_confirmation("live_main", &req, &stale, &entity)
+                verify_execution_confirmation("live_main", &req, &stale, &entity, &ext)
                     .unwrap_err()
                     .1,
                 "confirmation_mismatch"
@@ -3859,7 +4071,7 @@ mod tests {
         let mut expired_conf = live_conf.clone();
         expired_conf.expires_ns = Some(issued - ttl);
         assert_eq!(
-            verify_execution_confirmation("live_main", &expired, &expired_conf, &entity)
+            verify_execution_confirmation("live_main", &expired, &expired_conf, &entity, &ext)
                 .unwrap_err()
                 .1,
             "live_authorization_missing"
@@ -3867,8 +4079,8 @@ mod tests {
 
         // Mismatched capital fails with 409 confirmation_mismatch
         live_conf.capital = PortfolioDecimal("39999.99".into());
-        let mismatch =
-            verify_execution_confirmation("live_main", &req, &live_conf, &entity).unwrap_err();
+        let mismatch = verify_execution_confirmation("live_main", &req, &live_conf, &entity, &ext)
+            .unwrap_err();
         assert_eq!(mismatch.0, StatusCode::CONFLICT);
         assert_eq!(mismatch.1, "confirmation_mismatch");
     }
@@ -4043,6 +4255,28 @@ mod tests {
         let entity_required = entity_schema["required"].as_array().unwrap();
         assert!(!entity_required.contains(&json!("broker_valuation")));
         assert!(!entity_required.contains(&json!("initial_funding")));
+        assert_eq!(
+            entity_schema["properties"]["live_grant_persistent"],
+            json!({"type": "boolean"})
+        );
+        assert_eq!(
+            entity_schema["properties"]["live_grant_mode"],
+            json!({"enum": ["none", "temporary", "persistent"], "type": "string"})
+        );
+        assert!(!entity_required.contains(&json!("live_grant_persistent")));
+        assert!(!entity_required.contains(&json!("live_grant_mode")));
+
+        let grant_schema = &schemas["GatewayLiveGrantSpec"];
+        assert!(grant_schema["properties"].get("persistent").is_some());
+        assert!(grant_schema["properties"].get("ttl_ns").is_some());
+        let grant_required = grant_schema["required"].as_array().unwrap();
+        assert!(!grant_required.contains(&json!("ttl_ns")));
+        assert!(!grant_required.contains(&json!("persistent")));
+        assert!(
+            schemas["ExecutionModeConfirmation"]["properties"]
+                .get("persistent")
+                .is_some()
+        );
 
         let rec_schema = &schemas["EntityReconciliationView"];
         for field in ["internal_tree_status", "broker_reconciled", "broker_status"] {
