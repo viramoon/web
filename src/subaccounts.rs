@@ -41,7 +41,9 @@ use uuid::Uuid;
 
 mod audit;
 mod daily;
+mod valuation;
 pub(crate) use audit::AUDIT;
+use valuation::{WireEntityAccountDetail, WireEntityAccountView, WireSubAccountOverview};
 
 pub(crate) const OVERVIEW: &str = "/api/v1/accounts/subaccounts";
 pub(crate) const DETAIL: &str = "/api/v1/accounts/subaccounts/{account_id}";
@@ -542,6 +544,34 @@ fn validate_entity_detail(detail: &models::EntityAccountDetail, expected_account
                 && valid_slug_reason(&h.reason)
         })
         && daily::valid_breakdown(&detail.attribution, false)
+}
+
+fn validate_wire_entity_view(entity: &WireEntityAccountView) -> bool {
+    validate_entity_view(&entity.inner)
+        && valuation::validate_entity_extension(&entity.inner, &entity.extension)
+}
+
+fn validate_wire_overview(
+    overview: &WireSubAccountOverview,
+    account_filter: Option<&str>,
+    env_filter: Option<&str>,
+) -> bool {
+    validate_overview(&overview.inner, account_filter, env_filter)
+        && overview.inner.entities.len() == overview.extensions.len()
+        && overview
+            .inner
+            .entities
+            .iter()
+            .zip(&overview.extensions)
+            .all(|(entity, ext)| valuation::validate_entity_extension(entity, ext))
+}
+
+fn validate_wire_entity_detail(
+    detail: &WireEntityAccountDetail,
+    expected_account_id: &str,
+) -> bool {
+    validate_entity_detail(&detail.inner, expected_account_id)
+        && valuation::validate_entity_extension(&detail.inner.entity, &detail.entity_extension)
 }
 
 fn validate_binding_response(
@@ -1544,7 +1574,7 @@ fn sha256_json<T: Serialize>(
 async fn fetch_validated_detail(
     state: &AppState,
     account_id: &str,
-) -> Result<models::EntityAccountDetail, Fault> {
+) -> Result<WireEntityAccountDetail, Fault> {
     // Control checks always read the unfiltered entity.
     fetch_detail_page(state, account_id, &daily::Page::default()).await
 }
@@ -1553,11 +1583,11 @@ async fn fetch_detail_page(
     state: &AppState,
     account_id: &str,
     query: &daily::Page,
-) -> Result<models::EntityAccountDetail, Fault> {
+) -> Result<WireEntityAccountDetail, Fault> {
     let detail = state
         .finance
         .call_subaccounts(|cfg| async move {
-            sub_api::subaccount_entity_detail(
+            valuation::fetch_detail_raw(
                 &cfg,
                 account_id,
                 query.daily_sub_account_id.as_deref(),
@@ -1567,7 +1597,7 @@ async fn fetch_detail_page(
             .await
         })
         .await?;
-    if !validate_entity_detail(&detail, account_id) || !query.matches(&detail) {
+    if !validate_wire_entity_detail(&detail, account_id) || !query.matches(&detail.inner) {
         return Err(Fault::invalid_response());
     }
     Ok(detail)
@@ -1612,15 +1642,15 @@ async fn overview(
         .finance
         .call_subaccounts(|cfg| {
             let (acc, env) = (account.clone(), environment.clone());
-            async move { sub_api::subaccount_overview(&cfg, acc.as_deref(), env.as_deref()).await }
+            async move { valuation::fetch_overview_raw(&cfg, acc.as_deref(), env.as_deref()).await }
         })
         .await
     {
         Ok(mut result)
-            if validate_overview(&result, q.account.as_deref(), q.environment.as_deref()) =>
+            if validate_wire_overview(&result, q.account.as_deref(), q.environment.as_deref()) =>
         {
-            if result.state == "disabled" {
-                result.state = "disconnected".into();
+            if result.inner.state == "disabled" {
+                result.inner.state = "disconnected".into();
             }
             Json(result).into_response()
         }
@@ -1789,6 +1819,7 @@ pub(crate) async fn allocate(
                 Err(fault) => return fault.into_response(),
             };
             let by_sub: BTreeMap<&str, &str> = detail
+                .inner
                 .entity
                 .sub_accounts
                 .iter()
@@ -1815,7 +1846,7 @@ pub(crate) async fn allocate(
                      FROM jsonb_each_text($4::jsonb) AS requested(sid, ratio)",
                 )
                 .bind(sqlx::types::Json(&by_sub))
-                .bind(&detail.entity.verified_capital)
+                .bind(&detail.inner.entity.verified_capital)
                 .bind(quantum)
                 .bind(sqlx::types::Json(&req.allocations))
                 .fetch_one(&mut *conn)
@@ -1825,12 +1856,14 @@ pub(crate) async fn allocate(
                 }
             };
             let omitted_match = req.merge
-                || detail.entity.sub_accounts.iter().all(|s| {
+                || detail.inner.entity.sub_accounts.iter().all(|s| {
                     req.allocations.contains_key(&s.sub_account_id)
                         || same_decimal(&s.allocated_capital, "0")
                 });
             if requested_match && omitted_match {
-                return retry.reconciled(&state, &ctx, *detail.entity).await;
+                return retry
+                    .reconciled(&state, &ctx, detail.into_entity_view())
+                    .await;
             }
             match retry.record(&state, &ctx, None).await {
                 Ok(writer) => Some(writer),
@@ -1856,7 +1889,7 @@ pub(crate) async fn allocate(
         .finance
         .call_subaccounts(|cfg| {
             let (id, payload) = (account_id.clone(), upstream_req.clone());
-            async move { sub_api::subaccount_allocate(&cfg, &id, payload).await }
+            async move { valuation::post_allocate_raw(&cfg, &id, payload).await }
         })
         .await;
 
@@ -1864,9 +1897,10 @@ pub(crate) async fn allocate(
         writer,
         &ctx,
         res,
-        |view| view.account_id == account_id && validate_entity_view(view),
+        |view| view.inner.account_id == account_id && validate_wire_entity_view(view),
         |view, settled| {
             settled.risk_profile_version = view
+                .inner
                 .risk_profile
                 .as_ref()
                 .and_then(|p| p.as_deref())
@@ -2065,6 +2099,7 @@ pub(crate) async fn bind(
                 let reconciled = if req.target == "entity" {
                     let rp_spec = req.risk_profile.as_ref().unwrap();
                     detail
+                        .inner
                         .entity
                         .risk_profile
                         .as_ref()
@@ -2083,6 +2118,7 @@ pub(crate) async fn bind(
                         })
                 } else {
                     detail
+                        .inner
                         .entity
                         .sub_accounts
                         .iter()
@@ -2737,7 +2773,7 @@ pub(crate) async fn set_execution_mode(
             Err(fault) => return fault.into_response(),
         };
         ctx.confirmation_metadata =
-            match verify_execution_confirmation(&account_id, &req, conf, &detail.entity) {
+            match verify_execution_confirmation(&account_id, &req, conf, &detail.inner.entity) {
                 Ok(verified) => verified,
                 Err((status, code, message)) => {
                     return reject_confirmation(&state, &ctx, status, code, message).await;
@@ -2760,27 +2796,29 @@ pub(crate) async fn set_execution_mode(
             if let Some(conf) = &req.confirmation
                 && req.mode == "execution_enabled"
                 && let Err((status, code, message)) =
-                    verify_execution_confirmation(&account_id, &req, conf, &detail.entity)
+                    verify_execution_confirmation(&account_id, &req, conf, &detail.inner.entity)
             {
                 return api_error(status, code, message);
             }
             {
                 let mode_matches = if let Some(sid) = req.sub_account_id.as_deref() {
                     detail
+                        .inner
                         .entity
                         .sub_accounts
                         .iter()
                         .find(|s| s.sub_account_id == sid)
                         .is_some_and(|s| s.execution_mode == req.mode)
                 } else {
-                    detail.entity.execution_mode == req.mode
+                    detail.inner.entity.execution_mode == req.mode
                 };
-                let live_ok = detail.entity.environment != "live"
+                let live_ok = detail.inner.entity.environment != "live"
                     || req.mode != "execution_enabled"
-                    || detail.entity.live_authorized;
+                    || detail.inner.entity.live_authorized;
                 if mode_matches && live_ok {
-                    let entity = *detail.entity;
-                    return retry.reconciled(&state, &ctx, entity).await;
+                    return retry
+                        .reconciled(&state, &ctx, detail.into_entity_view())
+                        .await;
                 }
             }
             match retry.record(&state, &ctx, None).await {
@@ -2819,7 +2857,7 @@ pub(crate) async fn set_execution_mode(
         .finance
         .call_subaccounts(|cfg| {
             let (id, payload) = (account_id.clone(), upstream_req.clone());
-            async move { sub_api::subaccount_set_execution_mode(&cfg, &id, payload).await }
+            async move { valuation::post_execution_mode_raw(&cfg, &id, payload).await }
         })
         .await;
 
@@ -2828,26 +2866,31 @@ pub(crate) async fn set_execution_mode(
         &ctx,
         res,
         |view| {
-            view.account_id == account_id
-                && validate_entity_view(view)
+            view.inner.account_id == account_id
+                && validate_wire_entity_view(view)
                 && (req.mode != "execution_enabled"
                     || req.confirmation.as_ref().is_some_and(|conf| {
-                        verify_execution_confirmation(&account_id, &req, conf, view).is_ok()
-                            && req
-                                .sub_account_id
-                                .as_deref()
-                                .map_or(view.execution_enabled, |sid| {
-                                    view.sub_accounts.iter().any(|sub| {
+                        verify_execution_confirmation(&account_id, &req, conf, &view.inner).is_ok()
+                            && req.sub_account_id.as_deref().map_or(
+                                view.inner.execution_enabled,
+                                |sid| {
+                                    view.inner.sub_accounts.iter().any(|sub| {
                                         sub.sub_account_id == sid
                                             && sub.execution_enabled
                                             && sub.execution_mode == "execution_enabled"
                                     })
-                                })
+                                },
+                            )
                     }))
         },
         |view, settled| {
             if let Some(sid) = req.sub_account_id.as_deref() {
-                if let Some(sub) = view.sub_accounts.iter().find(|s| s.sub_account_id == sid) {
+                if let Some(sub) = view
+                    .inner
+                    .sub_accounts
+                    .iter()
+                    .find(|s| s.sub_account_id == sid)
+                {
                     settled.binding_version = opt_double_str(&sub.strategy_version_ref)
                         .map(|s| format!("{s}#rev{}", sub.binding_revision));
                     settled.risk_profile_version = sub
@@ -2858,6 +2901,7 @@ pub(crate) async fn set_execution_mode(
                 }
             } else {
                 settled.risk_profile_version = view
+                    .inner
                     .risk_profile
                     .as_ref()
                     .and_then(|p| p.as_deref())
@@ -3025,7 +3069,7 @@ pub(crate) async fn strategy_switch(
             return fault.into_response();
         }
     };
-    let current = detail.entity.sub_accounts.iter().find(|sub| {
+    let current = detail.inner.entity.sub_accounts.iter().find(|sub| {
         sub.sub_account_id == req.sub_account_id
             && sub.binding_revision == req.binding_revision
             && if req.action == "begin" {
@@ -3267,20 +3311,21 @@ pub(crate) async fn stop_new_orders(
                 .finance
                 .call_subaccounts(|cfg| {
                     let filter = (!aid.is_empty()).then_some(aid.clone());
-                    async move { sub_api::subaccount_overview(&cfg, filter.as_deref(), None).await }
+                    async move { valuation::fetch_overview_raw(&cfg, filter.as_deref(), None).await }
                 })
                 .await;
             match overview {
                 Ok(view)
-                    if validate_overview(&view, req.account_id.as_deref(), None)
-                        && (aid.is_empty() || view.entities.len() == 1) =>
+                    if validate_wire_overview(&view, req.account_id.as_deref(), None)
+                        && (aid.is_empty() || view.inner.entities.len() == 1) =>
                 {
                     let active = view
+                        .inner
                         .global_fence
                         .as_ref()
                         .and_then(|f| f.as_deref())
                         .into_iter()
-                        .chain(view.entities.iter().flat_map(|e| &e.active_fences))
+                        .chain(view.inner.entities.iter().flat_map(|e| &e.active_fences))
                         .any(|f| {
                             f.active
                                 && f.scope == req.scope
@@ -3440,6 +3485,8 @@ pub(crate) fn register_openapi(spec: &mut Value, upstream: &Value) {
             &upstream["components"]["schemas"],
         );
     }
+
+    valuation::register_openapi_schemas(spec);
 }
 
 #[cfg(test)]
@@ -3962,6 +4009,9 @@ mod tests {
             "SubAccountOverview",
             "EntityAccountDetail",
             "EntityAccountView",
+            "EntityBrokerValuationView",
+            "EntityFundingVerificationView",
+            "EntityReconciliationView",
             "VirtualSubAccountView",
             "AttributionBreakdownView",
             "GatewayAllocationRequest",
@@ -3979,6 +4029,33 @@ mod tests {
             assert!(
                 !schema_str.contains("\"double\"") && !schema_str.contains("\"float\""),
                 "float format leaked into {name}: {schema_str}"
+            );
+        }
+        let entity_schema = &schemas["EntityAccountView"];
+        assert_eq!(
+            entity_schema["properties"]["broker_valuation"],
+            json!({"$ref": "#/components/schemas/EntityBrokerValuationView"})
+        );
+        assert_eq!(
+            entity_schema["properties"]["initial_funding"],
+            json!({"$ref": "#/components/schemas/EntityFundingVerificationView"})
+        );
+        let entity_required = entity_schema["required"].as_array().unwrap();
+        assert!(!entity_required.contains(&json!("broker_valuation")));
+        assert!(!entity_required.contains(&json!("initial_funding")));
+
+        let rec_schema = &schemas["EntityReconciliationView"];
+        for field in ["internal_tree_status", "broker_reconciled", "broker_status"] {
+            assert!(
+                rec_schema["properties"].get(field).is_some(),
+                "missing optional reconciliation property {field}"
+            );
+            assert!(
+                !rec_schema["required"]
+                    .as_array()
+                    .unwrap()
+                    .contains(&json!(field)),
+                "{field} must remain optional for legacy Finance compatibility"
             );
         }
     }
