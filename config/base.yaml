@@ -26,7 +26,7 @@ security:
   max_requests: 10
   window_ms: 60000
   public_origin: null
-  session_ttl_seconds: 900
+  session_ttl_seconds: 3600
 credentials:
   directory: null
   recipient_public_key_file: null

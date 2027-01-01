@@ -209,15 +209,44 @@ async fn action(
     }
     let binding = match s.write_access.holder_session(&headers, true) {
         Ok(binding) => binding,
-        Err(denied) => return denied.into_response(),
+        Err(denied) => {
+            let mut response = denied.into_response();
+            s.write_access
+                .clear_dead_session_cookie(&headers, &mut response);
+            return response;
+        }
     };
-    if !matches!(
+    let is_read_command = matches!(
         command.action.as_str(),
         "status" | "research-status" | "market-availability"
-    ) && let Err(denied) = s.write_access.authorize_same_origin(&headers)
-    {
-        return denied.into_response();
-    }
+    );
+    let is_passive_status = matches!(command.action.as_str(), "status" | "research-status");
+    let should_renew = !crate::auth::is_background_poll(&headers)
+        && (!is_passive_status || crate::auth::has_explicit_user_action(&headers));
+    let refresh = if !is_read_command {
+        match s.write_access.authorize_same_origin_with_refresh(&headers) {
+            Ok(refresh) => refresh,
+            Err(denied) => {
+                let mut response = denied.into_response();
+                s.write_access
+                    .clear_dead_session_cookie(&headers, &mut response);
+                return response;
+            }
+        }
+    } else if should_renew {
+        match s.write_access.renew_holder_session(&headers) {
+            Ok(refresh) => Some(refresh),
+            Err(denied) => {
+                let mut response = denied.into_response();
+                s.write_access
+                    .clear_dead_session_cookie(&headers, &mut response);
+                return response;
+            }
+        }
+    } else {
+        None
+    };
+    let no_confirmation = command.confirmation.is_none();
     let Some(dir) = s.config.ops.production_dir.as_deref() else {
         return offline();
     };
@@ -234,16 +263,33 @@ async fn action(
         return offline();
     };
     if let Err(denied) = s.write_access.holder_session(&headers, true) {
-        return denied.into_response();
+        let mut response = denied.into_response();
+        s.write_access
+            .clear_dead_session_cookie(&headers, &mut response);
+        return response;
     }
-    match result.get("error").and_then(Value::as_str) {
-        Some("auth") => error(StatusCode::UNAUTHORIZED, "auth"),
+    if result.get("error").and_then(Value::as_str) == Some("auth") {
+        if no_confirmation {
+            s.write_access.revoke_cookie_session(&headers);
+        }
+        let mut response = error(StatusCode::UNAUTHORIZED, "auth");
+        s.write_access
+            .clear_dead_session_cookie(&headers, &mut response);
+        return response;
+    }
+    let mut response = match result.get("error").and_then(Value::as_str) {
         Some("rate") => error(StatusCode::TOO_MANY_REQUESTS, "rate"),
         Some("busy" | "changed") => (StatusCode::CONFLICT, Json(result)).into_response(),
         Some(_) => (StatusCode::BAD_REQUEST, Json(result)).into_response(),
         None if result.get("status").is_some_and(Value::is_object) => Json(result).into_response(),
         None => offline(),
+    };
+    if let Some(refresh) = refresh
+        && !response.headers().contains_key(header::SET_COOKIE)
+    {
+        refresh.apply(response.headers_mut());
     }
+    response
 }
 
 /// Re-read the host under this holder's session. No grant is created here.

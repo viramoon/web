@@ -12,7 +12,7 @@ web 是 fertile 的后端网关，负责网络入口、frontend 静态托管、�
 
 main.rs 组装进程，lib.rs 管理路由、请求边界与健康检查。backtests.rs 转发回测请求，market.rs 转发行情并汇总新鲜度。认证层从本地 0600 文件载入管理员 Bearer，可建立短期同源会话。管理写请求先鉴权并应用共享滑动窗口限额，再读请求体。回测提交检查 Idempotency-Key，并向 finance 发送一次，由 finance 保存幂等结果。受管模式要求管理员身份才能读取系统状态、回测作业及行情状态。仅非受管开发模式允许匿名查看这两项状态及旧版作业。StrategyBundle 作业、按键查询和集成配置限管理员读取。生成的 finance-client crate 独立于手写适配层，金融数值按契约保留精度。目录入口见 [src](../src/README.md)。
 
-会话鉴权优先采用配置的规范 HTTPS Origin。未配置时，REST、SSE 和 WebSocket 共用回环同源策略，校验唯一的请求 `Host`、明确的端口及 `Origin`。省略 `Origin` 的 REST 与 SSE 读取要求 `Sec-Fetch-Site: same-origin`。登录、WebSocket 握手和 Cookie 写入要求明确的 `Origin`，Cookie 写入还校验会话 CSRF token。流内复验沿用握手请求头。
+会话鉴权优先采用配置的规范 HTTPS Origin。未配置时，REST、SSE 和 WebSocket 共用回环同源策略，校验唯一的请求 `Host`、明确的端口及 `Origin`。省略 `Origin` 的 REST 与 SSE 读取要求 `Sec-Fetch-Site: same-origin`。登录、WebSocket 握手、显式续期和 Cookie 写入要求明确的 `Origin`，续期与 Cookie 写入还校验会话 CSRF token。有效会话默认持续 3600 秒，在主动写操作、生产机主动管理操作及显式用户交互续期时滑动延长有效期并刷新 Cookie，常规读取、流内复验与后台状态轮询均不续期；到期、退出或令牌文件轮换失效后立即撤销且不会延长实盘委托许可。
 
 web 故障不影响 finance 交易核心，finance 不依赖 Tunnel。规划中的 Webhook 需先落盘再幂等处理。回测写请求超时后的查询与重试见 [运行手册](../RUNBOOK.md)。
 
