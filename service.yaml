@@ -13,7 +13,7 @@ environment:
   WEB_REQUIRE_FINANCE: false
   DATABASE_URL: 由部署环境传入，仅引用受控配置
   WEB_PUBLIC_ORIGIN: 可选，浏览器管理会话使用的规范 HTTPS origin。省略时仅允许与请求 Host（含端口）匹配的 HTTP 回环同源会话
-  WEB_ADMIN_SESSION_TTL_SECONDS: 900
+  WEB_ADMIN_SESSION_TTL_SECONDS: 3600
   WEB_CREDENTIAL_DIR: 可选，web 所有且权限为 0700 的持久化绝对目录
   WEB_CREDENTIAL_RECIPIENT_PUBLIC_KEY_FILE: 可选，与 WEB_CREDENTIAL_DIR 成对设置的 RSA 公钥 PEM 绝对路径
   WEB_BINANCE_PROBES_ENABLED: false
@@ -226,5 +226,5 @@ write_access:
     cookie: __Host-web_admin_session
     attributes: [HttpOnly, Secure, SameSite=Strict, Path=/]
     csrf_header: X-CSRF-Token
-    lifetime_seconds: 900
+    lifetime_seconds: 3600
   rate_limit: {max_requests: 10, window_ms: 60000, identity: single_admin}

@@ -413,13 +413,16 @@ Finance 缺少列表接口或暂时不可用返回 503，读取超时返回 504�
 
 | 方法与路径 | 请求及响应 |
 | --- | --- |
-| POST /api/v1/admin/session | 发送现有管理 Bearer 与允许的 Origin。201 返回 `csrf_token`、`expires_in`（秒），并设置 `__Host-web_admin_session` Cookie |
+| POST /api/v1/admin/session | 发送现有管理 Bearer 与允许的 Origin。201 返回 `csrf_token`、`expires_in`（秒），并设置 `__Host-web_admin_session` Cookie 与 `X-Admin-Session-Expires-In` |
+| PUT /api/v1/admin/session | 发送有效会话 Cookie、Origin 与 `X-CSRF-Token`（拒绝携带 `X-Fertile-Background-Poll` 的后台轮询）。200 将会话有效期滑动续期至配置的完整时长，刷新 Cookie 并返回 `csrf_token`、`expires_in` |
 | DELETE /api/v1/admin/session | 发送会话 Cookie、Origin 与 `X-CSRF-Token`。204 撤销服务端会话并清除 Cookie |
-| GET /api/v1/me/capabilities | 200 返回 `subject`（`anonymous` 或 `admin`）及可见的 `products`。有效会话额外返回 `csrf_token`，便于页面重载恢复 |
+| GET /api/v1/me/capabilities | 200 返回 `subject`（`anonymous` 或 `admin`）及可见的 `products`。有效会话额外返回 `csrf_token` 与当前剩余秒数 `expires_in`（被动读取不续期；若携带已失效的会话 Cookie 则在响应中清除 Cookie） |
 
-Cookie 使用 `HttpOnly; Secure; SameSite=Strict; Path=/`，作用域为当前主机。所有 Cookie 管理写入都需 Origin 精确匹配，并发送会话的 CSRF token；新集成写接口收到显式 Bearer 和 Origin 时也校验 Origin。脚本可仅发送 Bearer。权限失败为 401 或 403，管理员登录及写入共享限流。会话、能力及集成接口返回 `Cache-Control: no-store`。
+会话默认有效期 3600 秒（可通过 `WEB_ADMIN_SESSION_TTL_SECONDS` 配置 1 至 86400 整秒）。服务端权威判定会话到期：有效会话内的受保护写入、同站生产机主动操作、显式 `PUT /api/v1/admin/session`，以及附带有效 Origin、`X-CSRF-Token` 与 `X-Fertile-User-Action: 1` 的主动读取都会将会话到期时间滑动延长至距本次操作至少一个完整会话周期，并在响应头刷新 `__Host-web_admin_session` Cookie 与 `X-Admin-Session-Expires-In`。常规 `GET` 查询、SSE/WebSocket 周期复核、生产机 `status` / `research-status` 定时轮询及任何携带 `X-Fertile-Background-Poll: 1` 的请求均不续期。会话一旦达到到期时刻、主动登出或本机 `WEB_ADMIN_TOKEN_FILE` 轮换/失效，服务端立即清除会话并在响应头下发 `Max-Age=0` 清理认证 Cookie，迟到请求无法恢复过期会话。管理会话续期不会开启或延长任何实盘委托许可。
 
-若设置了 `WEB_PUBLIC_ORIGIN`，会话登录和需要 Origin 的请求按该 HTTPS 值精确匹配。省略配置时，用于登录和 Cookie 会话的 Origin 仅允许 `http://127.0.0.1:<port>` 或 `http://localhost:<port>`，主机与显式端口须和唯一的 `Host` 头完全一致。代理转发头不参与判定。受保护的 REST 与 SSE 读取若省略 Origin，须有合法的回环 Host 和唯一的 `Sec-Fetch-Site: same-origin`。若请求携带 `Sec-Fetch-Site`，其值也须是 `same-origin`。WebSocket 握手、登录与写入均要求明确的 Origin。Origin 校验失败返回 403 `origin_rejected`，能力查询按匿名处理。
+Cookie 使用 `HttpOnly; Secure; SameSite=Strict; Path=/`，作用域为当前主机。所有 Cookie 管理写入与显式续期都需 Origin 精确匹配，并发送会话的 CSRF token；新集成写接口收到显式 Bearer 和 Origin 时也校验 Origin。脚本可仅发送 Bearer。权限失败为 401 或 403，管理员登录及业务写入共享限流。会话、能力及集成接口返回 `Cache-Control: no-store`。
+
+若设置了 `WEB_PUBLIC_ORIGIN`，会话登录和需要 Origin 的请求按该 HTTPS 值精确匹配。省略配置时，用于登录和 Cookie 会话的 Origin 仅允许 `http://127.0.0.1:<port>` 或 `http://localhost:<port>`，主机与显式端口须和唯一的 `Host` 头完全一致。代理转发头不参与判定。受保护的 REST 与 SSE 读取若省略 Origin，须有合法的回环 Host 和唯一的 `Sec-Fetch-Site: same-origin`。若请求携带 `Sec-Fetch-Site`，其值也须是 `same-origin`。WebSocket 握手、登录、续期与写入均要求明确的 Origin。Origin 校验失败返回 403 `origin_rejected`，能力查询按匿名处理。
 
 受管模式下游客的 `products` 为空。非受管开发模式下匿名可见 `system`、`backtests`、`market_status`。管理员额外可见 `backtest_submission`、`integrations`、`restricted_market_data`、`notifications` 和 `strategy_research`。回测按原键查询、策略与因子、集成读取、通知读取和 W2a 行情网关使用 W1 管理员身份。
 
@@ -775,7 +778,7 @@ PUT 提交含 `until` 与 `reason` 的 JSON。截止时间使用带时区的 RFC
 
 ### 受管生产机配置页
 
-生产机启动器核验标记后下发 `WEB_HOST_SETUP_DIR`。此目录仅连接主机管理服务，原雷达的 `WEB_PRODUCTION_DIR` 无法单独启用配置权限。两者同时存在时路径须一致。启用规范 HTTPS `WEB_PUBLIC_ORIGIN` 后，生产摘要的成功响应带有 `X-Fertile-Production-Console: v1` 能力标记，持有者从「接口设置」进入同站 `/manage/production/`。该页面和固定的样式、脚本来自当前发布的 `fertile/deploy/setup`。只接受有效的同站管理会话，不接受裸 Bearer，不使用公开的 8091 代理。页面专用的 `POST /manage/production/action` 要求 Origin、会话 Cookie、CSRF 和 JSON，正文包含 `action`、`args`、`revision` 与敏感变更的 `confirmation`。Web 只接受列明的操作，服务端生成本次会话的绑定摘要。主机再次检查绑定、版本及敏感动作的管理密钥，处理凭据、存储、备份恢复与启停。页面及操作结果均不缓存。
+生产机启动器核验标记后下发 `WEB_HOST_SETUP_DIR`。此目录仅连接主机管理服务，原雷达的 `WEB_PRODUCTION_DIR` 无法单独启用配置权限。两者同时存在时路径须一致。启用规范 HTTPS `WEB_PUBLIC_ORIGIN` 后，生产摘要的成功响应带有 `X-Fertile-Production-Console: v1` 能力标记，持有者从「接口设置」进入同站 `/manage/production/`。该页面和固定的样式、脚本来自当前发布的 `fertile/deploy/setup`。只接受有效的同站管理会话，不接受裸 Bearer，不使用公开的 8091 代理。页面专用的 `POST /manage/production/action` 要求 Origin、会话 Cookie、CSRF 和 JSON，正文包含 `action`、`args`、`revision` 与敏感变更的 `confirmation`。Web 只接受列明的操作，服务端生成本次会话的绑定摘要；除后台 `status` / `research-status` 定时轮询（或带 `X-Fertile-Background-Poll` 的请求）外，主动操作会同步滑动续期同站管理会话，主机密钥轮换返回鉴权失效时立即撤销会话并清除 Cookie。主机再次检查绑定、版本及敏感动作的管理密钥，处理凭据、存储、备份恢复与启停。页面及操作结果均不缓存。
 
 Web 与主机服务同一运行用户。目录须为 0700，`holder.sock` 须为 0600。主机停用、旧版未接入或权限不符时拒绝操作。出现超时先回读状态及配置版本，禁止自动重交写入。登录本身不授予实盘权限。配套主机安装和本机维护见 [Fertile 操作手册](https://github.com/viramoon/fertile/blob/main/ops/host-setup.md)。
 

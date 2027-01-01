@@ -14,7 +14,7 @@
 | WEB_REQUIRE_FINANCE | finance.required_for_ready | false |
 | WEB_ADMIN_TOKEN_FILE | security.admin_token_file | /home/box/fertile/secrets/web.env |
 | WEB_PUBLIC_ORIGIN | security.public_origin | 空，浏览器管理会话限同源 HTTP 回环地址 |
-| WEB_ADMIN_SESSION_TTL_SECONDS | security.session_ttl_seconds | 900 秒，允许 1 至 900 |
+| WEB_ADMIN_SESSION_TTL_SECONDS | security.session_ttl_seconds | 3600 秒，允许 1 至 86400 |
 | WEB_CREDENTIAL_DIR | credentials.directory | 空，与公钥路径成对配置 |
 | WEB_CREDENTIAL_RECIPIENT_PUBLIC_KEY_FILE | credentials.recipient_public_key_file | 空，与密文目录成对配置 |
 | WEB_BINANCE_PROBES_ENABLED | binance_probes_enabled | false |

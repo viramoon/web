@@ -1151,3 +1151,5 @@ async fn production_without_publication_enforces_privacy_and_keeps_focus_local()
 mod strategy_lab;
 
 mod market_controls;
+
+mod session_renewal;

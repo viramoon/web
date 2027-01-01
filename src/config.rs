@@ -101,16 +101,19 @@ pub struct SecurityConfig {
     pub session_ttl_seconds: u64,
 }
 
+pub const DEFAULT_SESSION_TTL_SECONDS: u64 = 3600;
+pub const MAX_SESSION_TTL_SECONDS: u64 = 86_400;
+
 fn session_ttl_seconds() -> u64 {
-    900
+    DEFAULT_SESSION_TTL_SECONDS
 }
 
 pub(crate) fn session_origin(
     origin: Option<&str>,
     ttl: Duration,
 ) -> Result<Option<HeaderValue>, ConfigError> {
-    if !(1..=900).contains(&ttl.as_secs()) || ttl.subsec_nanos() != 0 {
-        return Err("session lifetime must be between 1 and 900 whole seconds".into());
+    if !(1..=MAX_SESSION_TTL_SECONDS).contains(&ttl.as_secs()) || ttl.subsec_nanos() != 0 {
+        return Err("session lifetime must be between 1 and 86400 whole seconds".into());
     }
     origin
         .map(|origin| {
@@ -329,14 +332,19 @@ mod tests {
         ] {
             assert!(validate_session_settings(Some(invalid), Duration::from_secs(300)).is_err());
         }
-        assert!(
-            validate_session_settings(Some("https://web.example.test"), Duration::from_secs(900))
+        for valid in [900, DEFAULT_SESSION_TTL_SECONDS, MAX_SESSION_TTL_SECONDS] {
+            assert!(
+                validate_session_settings(
+                    Some("https://web.example.test"),
+                    Duration::from_secs(valid),
+                )
                 .is_ok()
-        );
+            );
+        }
         for invalid in [
             Duration::ZERO,
             Duration::from_millis(1_500),
-            Duration::from_secs(901),
+            Duration::from_secs(MAX_SESSION_TTL_SECONDS + 1),
         ] {
             assert!(validate_session_settings(Some("https://web.example.test"), invalid).is_err());
         }
@@ -374,7 +382,13 @@ mod tests {
         .unwrap();
         fs::write(d.path().join("stable.yaml"), "server: { port: 8200 }").unwrap();
         let profile = |key: &str| (key == "FERTILE_PROFILE").then(|| "stable".into());
-        assert_eq!(Settings::load(d.path(), profile).unwrap().server.port, 8200);
+        let loaded = Settings::load(d.path(), profile).unwrap();
+        assert_eq!(loaded.server.port, 8200);
+        assert_eq!(
+            loaded.security.session_ttl_seconds,
+            DEFAULT_SESSION_TTL_SECONDS
+        );
+        assert!(loaded.admin_session_ttl() >= Duration::from_secs(3600));
         let settings = Settings::load(d.path(), |key| match key {
             "WEB_PORT" => Some("8300".into()),
             "WEB_STATIC_ROOT" => Some("/alternate".into()),
@@ -392,7 +406,8 @@ mod tests {
             ("WEB_STATIC_ROOT", "relative"),
             ("FERTILE_PROFILE", "../escape"),
             ("WEB_PUBLIC_ORIGIN", "http://example.test"),
-            ("WEB_ADMIN_SESSION_TTL_SECONDS", "901"),
+            ("WEB_ADMIN_SESSION_TTL_SECONDS", "0"),
+            ("WEB_ADMIN_SESSION_TTL_SECONDS", "86401"),
             ("WEB_CREDENTIAL_DIR", "/tmp/only-one-path"),
             ("WEB_BINANCE_PROBES_ENABLED", "on"),
         ] {

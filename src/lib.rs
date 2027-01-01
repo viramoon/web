@@ -360,8 +360,19 @@ fn public_managed_api(path: &str) -> bool {
     )
 }
 
+fn deny_access(
+    access: &auth::WriteAccess,
+    headers: &axum::http::HeaderMap,
+    denied: auth::WriteDenied,
+) -> Response {
+    let mut response = denied.into_response();
+    access.clear_dead_session_cookie(headers, &mut response);
+    response
+}
+
 async fn check_access(State(s): State<AppState>, req: Request, next: Next) -> Response {
     let path = matched_path(&req).unwrap_or_default();
+    let is_read = matches!(*req.method(), Method::GET | Method::HEAD);
     let headers = req.headers();
     // Production has a positive public list. Even legacy backtests, market
     // status, HEAD and subscriptions must be checked before their handlers.
@@ -370,19 +381,23 @@ async fn check_access(State(s): State<AppState>, req: Request, next: Next) -> Re
         && !public_managed_api(path)
         && let Err(denied) = s.write_access.authorize_stream(headers, false)
     {
-        return denied.into_response();
+        return deny_access(&s.write_access, headers, denied);
     }
-    let access = match (req.method(), path) {
+    let access: Result<Option<auth::SessionRefresh>, auth::WriteDenied> = match (req.method(), path)
+    {
         (method, path) if path.starts_with("/manage/production/") => s
             .write_access
             .holder_session(headers, method == Method::POST)
-            .map(|_| ()),
-        (&Method::GET | &Method::HEAD, path) if is_stream(path) => s.write_access.authorize_stream(
-            headers,
-            matches!(path, market_stream::MARKET_STREAM | option_flow_stream::WS),
-        ),
+            .map(|_| None),
+        (&Method::GET | &Method::HEAD, path) if is_stream(path) => s
+            .write_access
+            .authorize_stream(
+                headers,
+                matches!(path, market_stream::MARKET_STREAM | option_flow_stream::WS),
+            )
+            .map(|_| None),
         (&Method::GET | &Method::HEAD, path) if is_market_rest(path) => {
-            s.write_access.authorize_market_read(headers)
+            s.write_access.authorize_market_read(headers).map(|_| None)
         }
         (
             &Method::GET | &Method::HEAD,
@@ -398,18 +413,27 @@ async fn check_access(State(s): State<AppState>, req: Request, next: Next) -> Re
             | strategy_lab::CATALOG
             | strategy_lab::EXECUTION
             | decisions::SIGNALS,
-        ) => s.write_access.authorize_stream(headers, false),
-        (&Method::GET | &Method::HEAD, path) if subaccounts::is_read_route(path) => {
-            s.write_access.authorize_stream(headers, false)
+        ) => s
+            .write_access
+            .authorize_stream(headers, false)
+            .map(|_| None),
+        (&Method::GET | &Method::HEAD, path) if subaccounts::is_read_route(path) => s
+            .write_access
+            .authorize_stream(headers, false)
+            .map(|_| None),
+        (&Method::GET | &Method::HEAD, path) if research::is_private(path) => s
+            .write_access
+            .authorize_stream(headers, false)
+            .map(|_| None),
+        (&Method::GET | &Method::HEAD, path) => read_product(path)
+            .map_or(Ok(()), |product| {
+                s.write_access.check_read(headers, product)
+            })
+            .map(|_| None),
+        (&Method::PUT, public_board::SETTINGS) => {
+            s.write_access.authorize_same_origin_with_refresh(headers)
         }
-        (&Method::GET | &Method::HEAD, path) if research::is_private(path) => {
-            s.write_access.authorize_stream(headers, false)
-        }
-        (&Method::GET | &Method::HEAD, path) => read_product(path).map_or(Ok(()), |product| {
-            s.write_access.check_read(headers, product)
-        }),
-        (&Method::PUT, public_board::SETTINGS) => s.write_access.authorize_same_origin(headers),
-        (&Method::POST, "/api/v1/backtests") => s.write_access.authorize(headers),
+        (&Method::POST, "/api/v1/backtests") => s.write_access.authorize_with_refresh(headers),
         (
             &Method::POST,
             research::STRATEGIES
@@ -422,10 +446,15 @@ async fn check_access(State(s): State<AppState>, req: Request, next: Next) -> Re
             | strategy_lab::START
             | strategy_lab::STOP
             | backtests::CANCEL,
-        ) => s.write_access.authorize_same_origin(headers),
-        (&Method::POST, "/api/v1/admin/session") => s.write_access.check_session_creation(headers),
+        ) => s.write_access.authorize_same_origin_with_refresh(headers),
+        (&Method::POST, "/api/v1/admin/session") => {
+            s.write_access.check_session_creation(headers).map(|_| None)
+        }
+        (&Method::PUT, "/api/v1/admin/session") => {
+            s.write_access.check_session_renewal(headers).map(|_| None)
+        }
         (&Method::DELETE, "/api/v1/admin/session") => {
-            s.write_access.check_session_deletion(headers)
+            s.write_access.check_session_deletion(headers).map(|_| None)
         }
         (
             &Method::POST,
@@ -443,17 +472,31 @@ async fn check_access(State(s): State<AppState>, req: Request, next: Next) -> Re
             silence_http::RULE_SILENCE | silence_http::ALERT_SILENCE,
         )
         | (&Method::POST, notification_http::ACK | notification_http::CHANNEL_TESTS) => {
-            s.write_access.authorize_same_origin(headers)
+            s.write_access.authorize_same_origin_with_refresh(headers)
         }
         (&Method::POST, path) if subaccounts::is_write_route(path) => {
-            s.write_access.authorize_same_origin(headers)
+            s.write_access.authorize_same_origin_with_refresh(headers)
         }
-        _ => Ok(()),
+        _ => Ok(None),
     };
-    if let Err(denied) = access {
-        return denied.into_response();
+    let mut refresh = match access {
+        Ok(refresh) => refresh,
+        Err(denied) => return deny_access(&s.write_access, headers, denied),
+    };
+    if refresh.is_none() && is_read && auth::has_explicit_user_action(headers) {
+        match s.write_access.try_renew_user_action(headers) {
+            Ok(renewed) => refresh = renewed,
+            Err(denied) => return deny_access(&s.write_access, headers, denied),
+        }
     }
-    next.run(req).await
+    let mut response = next.run(req).await;
+    if let Some(refresh) = refresh
+        && response.status() != StatusCode::UNAUTHORIZED
+        && !response.headers().contains_key(header::SET_COOKIE)
+    {
+        refresh.apply(response.headers_mut());
+    }
+    response
 }
 
 async fn request_controls(State(s): State<AppState>, mut req: Request, next: Next) -> Response {
@@ -679,7 +722,9 @@ fn router_with_market_preferences(
         .route("/api/v1/market/status", get(market::status))
         .route(
             "/api/v1/admin/session",
-            post(auth::create_session).delete(auth::delete_session),
+            post(auth::create_session)
+                .put(auth::renew_session)
+                .delete(auth::delete_session),
         )
         .route("/api/v1/me/capabilities", get(auth::capabilities))
         .route(portfolio::PATH, get(portfolio::portfolio))
@@ -754,6 +799,7 @@ fn with_controls(routes: Router<AppState>, s: AppState) -> Router {
         decisions::signals,
         market::status,
         auth::create_session,
+        auth::renew_session,
         auth::delete_session,
         auth::capabilities,
         portfolio::portfolio,

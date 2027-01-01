@@ -25,40 +25,102 @@ use subtle::ConstantTimeEq;
 use utoipa::ToSchema;
 use uuid::Uuid;
 
+use std::path::PathBuf;
+
+type Clock = Arc<dyn Fn() -> Instant + Send + Sync>;
+
 #[derive(Clone)]
 pub struct WriteAccess {
     bearer: Arc<Policy>,
     sessions: Option<Arc<Sessions>>,
+    clock: Clock,
+}
+
+struct SecretState {
+    digest: Option<[u8; 32]>,
+    observed_live_after_load: bool,
 }
 
 struct Policy {
-    digest: Option<[u8; 32]>,
+    secret_path: PathBuf,
+    secret: Mutex<SecretState>,
     limit: usize,
     window: Duration,
+    clock: Clock,
     accepted: Mutex<VecDeque<Instant>>,
     market_reads: Mutex<VecDeque<Instant>>,
 }
 
+impl Policy {
+    fn current_digest(&self) -> Option<[u8; 32]> {
+        let disk = load_digest(&self.secret_path);
+        let mut state = self.secret.lock().unwrap_or_else(|e| e.into_inner());
+        match disk {
+            Ok(Some(digest)) => {
+                state.observed_live_after_load = true;
+                state.digest = Some(digest);
+                Some(digest)
+            }
+            Ok(None) => {
+                if state.observed_live_after_load {
+                    state.digest = None;
+                    None
+                } else {
+                    state.digest
+                }
+            }
+            Err(_) => {
+                state.digest = None;
+                None
+            }
+        }
+    }
+}
+
 pub const SESSION_COOKIE_NAME: &str = "__Host-web_admin_session";
+pub const BACKGROUND_POLL_HEADER: &str = "x-fertile-background-poll";
+pub const USER_ACTION_HEADER: &str = "x-fertile-user-action";
+pub const SESSION_EXPIRES_IN_HEADER: &str = "x-admin-session-expires-in";
 const MAX_SESSIONS: usize = 64;
 const CSRF_HEADER: header::HeaderName = header::HeaderName::from_static("x-csrf-token");
 const FETCH_SITE: header::HeaderName = header::HeaderName::from_static("sec-fetch-site");
+const EXPIRES_IN_HEADER: header::HeaderName =
+    header::HeaderName::from_static(SESSION_EXPIRES_IN_HEADER);
 
 struct Sessions {
     origin: Option<HeaderValue>,
     ttl: Duration,
+    clock: Clock,
     entries: Mutex<VecDeque<Session>>,
 }
 
 struct Session {
     token_digest: [u8; 32],
+    admin_digest: [u8; 32],
     csrf_token: Arc<str>,
     expires_at: Instant,
 }
 
+struct ActiveSession {
+    csrf_token: Arc<str>,
+    expires_in: u64,
+}
+
 enum Identity {
     Bearer,
-    Session(Arc<str>),
+    Session(ActiveSession),
+}
+
+pub(crate) struct SessionRefresh {
+    cookie: HeaderValue,
+    expires_in: u64,
+}
+
+impl SessionRefresh {
+    pub(crate) fn apply(self, headers: &mut HeaderMap) {
+        headers.insert(header::SET_COOKIE, self.cookie);
+        headers.insert(EXPIRES_IN_HEADER, HeaderValue::from(self.expires_in));
+    }
 }
 
 #[derive(Clone, Copy, Serialize, ToSchema)]
@@ -114,6 +176,9 @@ pub(crate) struct Capabilities {
     products: Vec<Product>,
     #[serde(skip_serializing_if = "Option::is_none")]
     csrf_token: Option<String>,
+    /// Remaining lifetime of the administrator session in seconds.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    expires_in: Option<u64>,
 }
 
 #[derive(Serialize, ToSchema)]
@@ -127,6 +192,19 @@ fn unique_header(headers: &HeaderMap, name: header::HeaderName) -> Option<&Heade
     let mut values = headers.get_all(name).iter();
     let value = values.next()?;
     values.next().is_none().then_some(value)
+}
+
+pub(crate) fn is_background_poll(headers: &HeaderMap) -> bool {
+    headers
+        .get_all(BACKGROUND_POLL_HEADER)
+        .iter()
+        .any(|value| !matches!(value.as_bytes(), b"" | b"0" | b"false" | b"FALSE"))
+}
+
+pub(crate) fn has_explicit_user_action(headers: &HeaderMap) -> bool {
+    !is_background_poll(headers)
+        && unique_header(headers, header::HeaderName::from_static(USER_ACTION_HEADER))
+            .is_some_and(|value| value == "1" || value.as_bytes().eq_ignore_ascii_case(b"true"))
 }
 
 fn same_origin_fetch(headers: &HeaderMap) -> bool {
@@ -181,7 +259,7 @@ fn check_loopback_origin(headers: &HeaderMap, require_origin: bool) -> Result<()
     Ok(())
 }
 
-fn cookie_digest(headers: &HeaderMap) -> Option<[u8; 32]> {
+fn cookie_token(headers: &HeaderMap) -> Option<(&str, [u8; 32])> {
     let mut token = None;
     for value in headers.get_all(header::COOKIE) {
         for cookie in value.to_str().ok()?.split(';') {
@@ -199,7 +277,30 @@ fn cookie_digest(headers: &HeaderMap) -> Option<[u8; 32]> {
             }
         }
     }
-    token.map(|value| Sha256::digest(value.as_bytes()).into())
+    token.map(|value| (value, Sha256::digest(value.as_bytes()).into()))
+}
+
+fn cookie_digest(headers: &HeaderMap) -> Option<[u8; 32]> {
+    cookie_token(headers).map(|(_, digest)| digest)
+}
+
+fn has_session_cookie_attempt(headers: &HeaderMap) -> bool {
+    if headers.contains_key(header::AUTHORIZATION) {
+        return false;
+    }
+    for value in headers.get_all(header::COOKIE) {
+        let Ok(raw) = value.to_str() else {
+            return true;
+        };
+        for cookie in raw.split(';') {
+            if let Some((name, _)) = cookie.trim().split_once('=')
+                && name == SESSION_COOKIE_NAME
+            {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn random_token() -> String {
@@ -215,6 +316,11 @@ fn session_cookie(token: &str, max_age: u64) -> HeaderValue {
     cookie
 }
 
+fn remaining_seconds(expires_at: Instant, now: Instant) -> u64 {
+    let remaining = expires_at.saturating_duration_since(now);
+    (remaining.as_secs() + u64::from(remaining.subsec_nanos() != 0)).max(1)
+}
+
 impl Sessions {
     fn check_origin(&self, headers: &HeaderMap) -> Result<(), WriteDenied> {
         match &self.origin {
@@ -223,14 +329,28 @@ impl Sessions {
         }
     }
 
-    fn read(&self, digest: &[u8; 32]) -> Result<Arc<str>, WriteDenied> {
-        let entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+    fn purge_locked(entries: &mut VecDeque<Session>, now: Instant, active_admin: Option<[u8; 32]>) {
+        entries.retain(|entry| {
+            now < entry.expires_at
+                && active_admin.is_some_and(|admin| bool::from(entry.admin_digest.ct_eq(&admin)))
+        });
+    }
+
+    fn read(
+        &self,
+        digest: &[u8; 32],
+        active_admin: Option<[u8; 32]>,
+    ) -> Result<ActiveSession, WriteDenied> {
+        let now = (self.clock)();
+        let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        Self::purge_locked(&mut entries, now, active_admin);
         entries
             .iter()
-            .find(|entry| {
-                bool::from(entry.token_digest.ct_eq(digest)) && Instant::now() < entry.expires_at
+            .find(|entry| bool::from(entry.token_digest.ct_eq(digest)))
+            .map(|entry| ActiveSession {
+                csrf_token: Arc::clone(&entry.csrf_token),
+                expires_in: remaining_seconds(entry.expires_at, now),
             })
-            .map(|entry| Arc::clone(&entry.csrf_token))
             .ok_or(WriteDenied::SessionUnauthorized)
     }
 
@@ -244,20 +364,54 @@ impl Sessions {
         Ok(())
     }
 
-    fn create(&self, previous: Option<[u8; 32]>) -> (String, SessionCreated) {
+    fn slide(
+        &self,
+        raw_token: &str,
+        digest: &[u8; 32],
+        active_admin: Option<[u8; 32]>,
+    ) -> Result<(SessionCreated, SessionRefresh), WriteDenied> {
+        let now = (self.clock)();
+        let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        Self::purge_locked(&mut entries, now, active_admin);
+        let entry = entries
+            .iter_mut()
+            .find(|entry| bool::from(entry.token_digest.ct_eq(digest)))
+            .ok_or(WriteDenied::SessionUnauthorized)?;
+        entry.expires_at = entry.expires_at.max(now + self.ttl);
+        let expires_in = remaining_seconds(entry.expires_at, now);
+        let csrf_token = entry.csrf_token.to_string();
+        drop(entries);
+        Ok((
+            SessionCreated {
+                csrf_token,
+                expires_in,
+            },
+            SessionRefresh {
+                cookie: session_cookie(raw_token, expires_in),
+                expires_in,
+            },
+        ))
+    }
+
+    fn create(
+        &self,
+        previous: Option<[u8; 32]>,
+        admin_digest: [u8; 32],
+    ) -> (String, SessionCreated) {
         let token = random_token();
         let csrf_token = random_token();
         let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-        let now = Instant::now();
+        let now = (self.clock)();
+        Self::purge_locked(&mut entries, now, Some(admin_digest));
         entries.retain(|entry| {
-            now < entry.expires_at
-                && !previous.is_some_and(|previous| bool::from(entry.token_digest.ct_eq(&previous)))
+            !previous.is_some_and(|previous| bool::from(entry.token_digest.ct_eq(&previous)))
         });
         if entries.len() == MAX_SESSIONS {
             entries.pop_front();
         }
         entries.push_back(Session {
             token_digest: Sha256::digest(token.as_bytes()).into(),
+            admin_digest,
             csrf_token: Arc::from(csrf_token.as_str()),
             expires_at: now + self.ttl,
         });
@@ -270,15 +424,26 @@ impl Sessions {
         )
     }
 
-    fn verify_deletion(&self, headers: &HeaderMap) -> Result<[u8; 32], WriteDenied> {
-        let digest = cookie_digest(headers).ok_or(WriteDenied::SessionUnauthorized)?;
-        let csrf = self.read(&digest)?;
-        self.check_csrf(headers, &csrf)?;
-        Ok(digest)
+    fn verify_csrf_session<'a>(
+        &self,
+        headers: &'a HeaderMap,
+        active_admin: Option<[u8; 32]>,
+    ) -> Result<(&'a str, [u8; 32]), WriteDenied> {
+        if headers.contains_key(header::AUTHORIZATION) {
+            return Err(WriteDenied::SessionUnauthorized);
+        }
+        let (raw, digest) = cookie_token(headers).ok_or(WriteDenied::SessionUnauthorized)?;
+        let active = self.read(&digest, active_admin)?;
+        self.check_csrf(headers, &active.csrf_token)?;
+        Ok((raw, digest))
     }
 
-    fn delete(&self, headers: &HeaderMap) -> Result<(), WriteDenied> {
-        let digest = self.verify_deletion(headers)?;
+    fn delete(
+        &self,
+        headers: &HeaderMap,
+        active_admin: Option<[u8; 32]>,
+    ) -> Result<(), WriteDenied> {
+        let (_, digest) = self.verify_csrf_session(headers, active_admin)?;
         self.entries
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -407,16 +572,35 @@ impl WriteAccess {
         if max_requests == 0 || window.is_zero() {
             return Err("write rate limit and window must be positive".into());
         }
+        let clock: Clock = Arc::new(Instant::now);
         Ok(Self {
             bearer: Arc::new(Policy {
-                digest: load_digest(path)?,
+                secret_path: path.to_path_buf(),
+                secret: Mutex::new(SecretState {
+                    digest: load_digest(path)?,
+                    observed_live_after_load: false,
+                }),
                 limit: max_requests as usize,
                 window,
+                clock: Arc::clone(&clock),
                 accepted: Mutex::new(VecDeque::new()),
                 market_reads: Mutex::new(VecDeque::new()),
             }),
             sessions: None,
+            clock,
         })
+    }
+
+    pub fn with_clock(mut self, clock: impl Fn() -> Instant + Send + Sync + 'static) -> Self {
+        let clock: Clock = Arc::new(clock);
+        self.clock = Arc::clone(&clock);
+        if let Some(bearer) = Arc::get_mut(&mut self.bearer) {
+            bearer.clock = Arc::clone(&clock);
+        }
+        if let Some(sessions) = self.sessions.as_mut().and_then(Arc::get_mut) {
+            sessions.clock = clock;
+        }
+        self
     }
 
     pub fn with_sessions(
@@ -427,13 +611,14 @@ impl WriteAccess {
         self.sessions = Some(Arc::new(Sessions {
             origin: session_origin(origin, ttl)?,
             ttl,
+            clock: Arc::clone(&self.clock),
             entries: Mutex::new(VecDeque::new()),
         }));
         Ok(self)
     }
 
-    fn authenticate_bearer(&self, headers: &HeaderMap) -> Result<(), WriteDenied> {
-        let Some(expected) = &self.bearer.digest else {
+    fn authenticate_bearer(&self, headers: &HeaderMap) -> Result<[u8; 32], WriteDenied> {
+        let Some(expected) = self.bearer.current_digest() else {
             return Err(WriteDenied::Disabled);
         };
         let token = unique_header(headers, header::AUTHORIZATION)
@@ -447,14 +632,16 @@ impl WriteAccess {
         }) {
             return Err(WriteDenied::Unauthorized);
         }
-        Ok(())
+        Ok(expected)
     }
 
     fn identity(&self, headers: &HeaderMap) -> Result<Identity, WriteDenied> {
         if !headers.contains_key(header::AUTHORIZATION)
             && let (Some(sessions), Some(digest)) = (&self.sessions, cookie_digest(headers))
         {
-            return sessions.read(&digest).map(Identity::Session);
+            return sessions
+                .read(&digest, self.bearer.current_digest())
+                .map(Identity::Session);
         }
         self.authenticate_bearer(headers)?;
         Ok(Identity::Bearer)
@@ -472,6 +659,35 @@ impl WriteAccess {
         Ok(identity)
     }
 
+    pub(crate) fn clear_dead_session_cookie(&self, headers: &HeaderMap, response: &mut Response) {
+        if !has_session_cookie_attempt(headers)
+            || response.headers().contains_key(header::SET_COOKIE)
+        {
+            return;
+        }
+        let still_active = match (&self.sessions, cookie_digest(headers)) {
+            (Some(sessions), Some(digest)) => {
+                sessions.read(&digest, self.bearer.current_digest()).is_ok()
+            }
+            _ => false,
+        };
+        if !still_active {
+            response
+                .headers_mut()
+                .insert(header::SET_COOKIE, session_cookie("", 0));
+        }
+    }
+
+    pub(crate) fn revoke_cookie_session(&self, headers: &HeaderMap) {
+        if let (Some(sessions), Some(digest)) = (&self.sessions, cookie_digest(headers)) {
+            sessions
+                .entries
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .retain(|entry| !bool::from(entry.token_digest.ct_eq(&digest)));
+        }
+    }
+
     pub(crate) fn holder_session(
         &self,
         headers: &HeaderMap,
@@ -481,15 +697,33 @@ impl WriteAccess {
         if sessions.origin.is_none() || headers.contains_key(header::AUTHORIZATION) {
             return Err(WriteDenied::SessionDisabled);
         }
-        let Identity::Session(csrf) = self.identity(headers)? else {
+        let Identity::Session(active) = self.identity(headers)? else {
             return Err(WriteDenied::SessionUnauthorized);
         };
         if write {
-            sessions.check_csrf(headers, &csrf)?
+            sessions.check_csrf(headers, &active.csrf_token)?
         } else {
             self.authorize_stream(headers, false)?;
         }
-        Ok(format!("{:x}", Sha256::digest(csrf.as_bytes())))
+        Ok(format!(
+            "{:x}",
+            Sha256::digest(active.csrf_token.as_bytes())
+        ))
+    }
+
+    pub(crate) fn renew_holder_session(
+        &self,
+        headers: &HeaderMap,
+    ) -> Result<SessionRefresh, WriteDenied> {
+        let sessions = self.session_policy()?;
+        if sessions.origin.is_none() || headers.contains_key(header::AUTHORIZATION) {
+            return Err(WriteDenied::SessionDisabled);
+        }
+        let active_admin = self.bearer.current_digest();
+        let (raw, digest) = sessions.verify_csrf_session(headers, active_admin)?;
+        sessions
+            .slide(raw, &digest, active_admin)
+            .map(|(_, refresh)| refresh)
     }
 
     pub fn check_read(&self, headers: &HeaderMap, product: Product) -> Result<(), WriteDenied> {
@@ -527,40 +761,102 @@ impl WriteAccess {
 
     pub(crate) fn authorize_market_read(&self, headers: &HeaderMap) -> Result<(), WriteDenied> {
         self.authorize_stream(headers, false)?;
-        consume_quota(&self.bearer.market_reads, 120, Duration::from_secs(60))
-            .map_err(WriteDenied::MarketReadRateLimited)
+        consume_quota_at(
+            &self.bearer.market_reads,
+            120,
+            Duration::from_secs(60),
+            (self.bearer.clock)(),
+        )
+        .map_err(WriteDenied::MarketReadRateLimited)
     }
 
     pub fn authorize(&self, headers: &HeaderMap) -> Result<(), WriteDenied> {
-        self.authorize_write(headers, false)
+        self.authorize_with_refresh(headers).map(|_| ())
     }
 
     pub fn authorize_same_origin(&self, headers: &HeaderMap) -> Result<(), WriteDenied> {
+        self.authorize_same_origin_with_refresh(headers).map(|_| ())
+    }
+
+    pub(crate) fn authorize_with_refresh(
+        &self,
+        headers: &HeaderMap,
+    ) -> Result<Option<SessionRefresh>, WriteDenied> {
+        self.authorize_write(headers, false)
+    }
+
+    pub(crate) fn authorize_same_origin_with_refresh(
+        &self,
+        headers: &HeaderMap,
+    ) -> Result<Option<SessionRefresh>, WriteDenied> {
         self.authorize_write(headers, true)
     }
 
-    pub(crate) fn check_session_creation(&self, headers: &HeaderMap) -> Result<(), WriteDenied> {
-        self.authenticate_bearer(headers)?;
-        self.session_policy()?.check_origin(headers)
+    pub(crate) fn try_renew_user_action(
+        &self,
+        headers: &HeaderMap,
+    ) -> Result<Option<SessionRefresh>, WriteDenied> {
+        if is_background_poll(headers) {
+            return Ok(None);
+        }
+        if headers.contains_key(header::AUTHORIZATION) {
+            self.authenticate_bearer(headers)?;
+            return Ok(None);
+        }
+        let sessions = self.session_policy()?;
+        let active_admin = self.bearer.current_digest();
+        let (raw, digest) = sessions.verify_csrf_session(headers, active_admin)?;
+        sessions
+            .slide(raw, &digest, active_admin)
+            .map(|(_, refresh)| Some(refresh))
+    }
+
+    pub(crate) fn check_session_creation(
+        &self,
+        headers: &HeaderMap,
+    ) -> Result<[u8; 32], WriteDenied> {
+        let admin_digest = self.authenticate_bearer(headers)?;
+        self.session_policy()?.check_origin(headers)?;
+        Ok(admin_digest)
+    }
+
+    pub(crate) fn check_session_renewal(&self, headers: &HeaderMap) -> Result<(), WriteDenied> {
+        self.session_policy()?
+            .verify_csrf_session(headers, self.bearer.current_digest())
+            .map(|_| ())
     }
 
     pub(crate) fn check_session_deletion(&self, headers: &HeaderMap) -> Result<(), WriteDenied> {
-        self.session_policy()?.verify_deletion(headers).map(|_| ())
+        self.session_policy()?
+            .verify_csrf_session(headers, self.bearer.current_digest())
+            .map(|_| ())
     }
 
     fn authorize_write(
         &self,
         headers: &HeaderMap,
         check_bearer_origin: bool,
-    ) -> Result<(), WriteDenied> {
-        match self.identity(headers)? {
-            Identity::Session(csrf) => self.session_policy()?.check_csrf(headers, &csrf)?,
-            Identity::Bearer if check_bearer_origin && headers.contains_key(header::ORIGIN) => {
-                self.check_bearer_origin(headers)?;
+    ) -> Result<Option<SessionRefresh>, WriteDenied> {
+        if !headers.contains_key(header::AUTHORIZATION)
+            && let (Some(sessions), Some((raw, digest))) = (&self.sessions, cookie_token(headers))
+        {
+            let active_admin = self.bearer.current_digest();
+            let active = sessions.read(&digest, active_admin)?;
+            sessions.check_csrf(headers, &active.csrf_token)?;
+            self.consume_write_quota()?;
+            if is_background_poll(headers) {
+                return Ok(None);
             }
-            Identity::Bearer => {}
+            return sessions
+                .slide(raw, &digest, active_admin)
+                .map(|(_, refresh)| Some(refresh));
         }
-        self.consume_write_quota()
+        self.authenticate_bearer(headers)?;
+        if check_bearer_origin && headers.contains_key(header::ORIGIN) {
+            self.check_bearer_origin(headers)?;
+        }
+        self.consume_write_quota()?;
+        Ok(None)
     }
 
     fn check_bearer_origin(&self, headers: &HeaderMap) -> Result<(), WriteDenied> {
@@ -578,8 +874,13 @@ impl WriteAccess {
 
     fn consume_write_quota(&self) -> Result<(), WriteDenied> {
         let policy = &self.bearer;
-        consume_quota(&policy.accepted, policy.limit, policy.window)
-            .map_err(WriteDenied::RateLimited)
+        consume_quota_at(
+            &policy.accepted,
+            policy.limit,
+            policy.window,
+            (policy.clock)(),
+        )
+        .map_err(WriteDenied::RateLimited)
     }
 }
 
@@ -588,17 +889,25 @@ pub(crate) fn consume_quota(
     limit: usize,
     window: Duration,
 ) -> Result<(), u64> {
+    consume_quota_at(accepted, limit, window, Instant::now())
+}
+
+fn consume_quota_at(
+    accepted: &Mutex<VecDeque<Instant>>,
+    limit: usize,
+    window: Duration,
+    now: Instant,
+) -> Result<(), u64> {
     // All authorized requests share the single v1 administrator's quotas.
     let mut accepted = accepted.lock().unwrap_or_else(|e| e.into_inner());
-    let now = Instant::now();
     while accepted
         .front()
-        .is_some_and(|time| now.duration_since(*time) >= window)
+        .is_some_and(|time| now.saturating_duration_since(*time) >= window)
     {
         accepted.pop_front();
     }
     if accepted.len() >= limit {
-        let remaining = window.saturating_sub(now.duration_since(accepted[0]));
+        let remaining = window.saturating_sub(now.saturating_duration_since(accepted[0]));
         let seconds = remaining.as_secs() + u64::from(remaining.subsec_nanos() != 0);
         return Err(seconds.max(1));
     }
@@ -617,17 +926,57 @@ pub(crate) async fn create_session(
     headers: HeaderMap,
 ) -> Result<Response, WriteDenied> {
     let access = &s.write_access;
-    access.check_session_creation(&headers)?;
+    let admin_digest = access.check_session_creation(&headers)?;
     let sessions = access.session_policy()?;
     access.consume_write_quota()?;
-    let (token, created) = sessions.create(cookie_digest(&headers));
+    let (token, created) = sessions.create(cookie_digest(&headers), admin_digest);
     let cookie = session_cookie(&token, created.expires_in);
+    let expires_in = HeaderValue::from(created.expires_in);
     Ok((
         StatusCode::CREATED,
-        [(header::SET_COOKIE, cookie)],
+        [
+            (header::SET_COOKIE, cookie),
+            (EXPIRES_IN_HEADER, expires_in),
+        ],
         Json(created),
     )
         .into_response())
+}
+
+#[utoipa::path(put, path = "/api/v1/admin/session", security(("adminSession" = [])),
+    params(("Origin" = String, Header, description="Configured HTTPS origin, or http://127.0.0.1:<port> or http://localhost:<port> matching Host when unset"),
+        ("X-CSRF-Token" = String, Header, description="Token for the administrator session")),
+    responses((status=200, body=SessionCreated,
+        headers(("Set-Cookie" = String, description="HttpOnly, Secure, SameSite=Strict session cookie"))),
+        (status=400, body=ErrorBody), (status=401, body=ErrorBody), (status=403, body=ErrorBody),
+        (status=413, body=ErrorBody)))]
+pub(crate) async fn renew_session(State(s): State<AppState>, headers: HeaderMap) -> Response {
+    if is_background_poll(&headers) {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "background_poll_cannot_renew",
+            "Background polling requests cannot renew an administrator session",
+        );
+    }
+    let access = &s.write_access;
+    let result = (|| {
+        let sessions = access.session_policy()?;
+        let active_admin = access.bearer.current_digest();
+        let (raw, digest) = sessions.verify_csrf_session(&headers, active_admin)?;
+        sessions.slide(raw, &digest, active_admin)
+    })();
+    match result {
+        Ok((created, refresh)) => {
+            let mut response = (StatusCode::OK, Json(created)).into_response();
+            refresh.apply(response.headers_mut());
+            response
+        }
+        Err(denied) => {
+            let mut response = denied.into_response();
+            access.clear_dead_session_cookie(&headers, &mut response);
+            response
+        }
+    }
 }
 
 #[utoipa::path(delete, path = "/api/v1/admin/session", security(("adminSession" = [])),
@@ -639,7 +988,10 @@ pub(crate) async fn delete_session(
     State(s): State<AppState>,
     headers: HeaderMap,
 ) -> Result<Response, WriteDenied> {
-    s.write_access.session_policy()?.delete(&headers)?;
+    let active_admin = s.write_access.bearer.current_digest();
+    s.write_access
+        .session_policy()?
+        .delete(&headers, active_admin)?;
     Ok((
         StatusCode::NO_CONTENT,
         [(header::SET_COOKIE, session_cookie("", 0))],
@@ -650,18 +1002,20 @@ pub(crate) async fn delete_session(
 #[utoipa::path(get, path = "/api/v1/me/capabilities",
     security((), ("adminBearer" = []), ("adminSession" = [])),
     responses((status=200, body=Capabilities)))]
-pub(crate) async fn capabilities(
-    State(s): State<AppState>,
-    headers: HeaderMap,
-) -> Json<Capabilities> {
-    let (subject, csrf_token) = match s.write_access.read_identity(&headers) {
-        Ok(Identity::Session(token)) => (Subject::Admin, Some(token.to_string())),
-        Ok(Identity::Bearer) => (Subject::Admin, None),
-        Err(_) => (Subject::Anonymous, None),
+pub(crate) async fn capabilities(State(s): State<AppState>, headers: HeaderMap) -> Response {
+    let (subject, csrf_token, expires_in) = match s.write_access.read_identity(&headers) {
+        Ok(Identity::Session(active)) => (
+            Subject::Admin,
+            Some(active.csrf_token.to_string()),
+            Some(active.expires_in),
+        ),
+        Ok(Identity::Bearer) => (Subject::Admin, None, None),
+        Err(_) => (Subject::Anonymous, None, None),
     };
-    Json(Capabilities {
+    let mut response = Json(Capabilities {
         subject,
         csrf_token,
+        expires_in,
         products: Product::ALL
             .into_iter()
             .filter(|product| {
@@ -670,6 +1024,16 @@ pub(crate) async fn capabilities(
             })
             .collect(),
     })
+    .into_response();
+    if let Some(seconds) = expires_in {
+        response
+            .headers_mut()
+            .insert(EXPIRES_IN_HEADER, HeaderValue::from(seconds));
+    } else if matches!(subject, Subject::Anonymous) {
+        s.write_access
+            .clear_dead_session_cookie(&headers, &mut response);
+    }
+    response
 }
 
 #[cfg(test)]
@@ -750,8 +1114,9 @@ mod tests {
             .unwrap()
             .with_sessions(Some(ORIGIN), Duration::from_secs(300))
             .unwrap();
+        let admin_digest = access.bearer.current_digest().unwrap();
         let sessions = access.session_policy().ok().unwrap();
-        let (token, created) = sessions.create(None);
+        let (token, created) = sessions.create(None, admin_digest);
         let cookie_value =
             HeaderValue::from_str(&format!("{SESSION_COOKIE_NAME}={token}")).unwrap();
         let mut headers = HeaderMap::new();
