@@ -35,7 +35,15 @@ pub(crate) fn routes() -> Router<AppState> {
 }
 
 fn error(status: StatusCode, code: &str) -> Response {
-    (status, Json(json!({"error":code}))).into_response()
+    (
+        status,
+        [(
+            header::CACHE_CONTROL,
+            header::HeaderValue::from_static("no-store"),
+        )],
+        Json(json!({"error":code})),
+    )
+        .into_response()
 }
 
 fn offline() -> Response {
@@ -91,12 +99,14 @@ struct Envelope<'a> {
     command: Command<'a>,
 }
 
-fn supported(action: &str) -> bool {
+pub(crate) fn supported(action: &str) -> bool {
     matches!(
         action,
         "status"
             | "ibkr-channel"
             | "probe-channel"
+            | "enable-channel-authorization"
+            | "disable-channel-authorization"
             | "arm-channel-orders"
             | "stop-channel-orders"
             | "login-channel-gateway"
@@ -108,7 +118,24 @@ fn supported(action: &str) -> bool {
             | "market-availability"
             | "market-intent"
             | "market-permission"
+            | "catalog-restore"
+            | "catalog-sync"
+            | "external-source-toggle"
+            | "source-switch-preview"
             | "drive"
+            | "drive-export"
+            | "drive-discover"
+            | "drive-confirm-root"
+            | "migration-probe"
+            | "takeover-verify"
+            | "drive-migration-preflight"
+            | "drive-migration-status"
+            | "age-bind"
+            | "age-rotate"
+            | "age-unlock-preview"
+            | "age-unlock-apply"
+            | "age-retry-sync"
+            | "plain-config-save"
             | "library"
             | "remove-credential"
             | "list"
@@ -132,21 +159,181 @@ fn supported(action: &str) -> bool {
     )
 }
 
+/// Actions matching `host_holder.py`'s `SENSITIVE` set, requiring a non-empty
+/// top-level `confirmation` admin key (1..=1024 chars).
+pub(crate) fn requires_confirmation(action: &str) -> bool {
+    matches!(
+        action,
+        "ibkr-channel"
+            | "theta"
+            | "databento"
+            | "production"
+            | "market-intent"
+            | "market-permission"
+            | "catalog-restore"
+            | "catalog-sync"
+            | "external-source-toggle"
+            | "drive"
+            | "drive-export"
+            | "age-bind"
+            | "age-rotate"
+            | "age-unlock-apply"
+            | "plain-config-save"
+            | "library"
+            | "restore"
+            | "remove-credential"
+    )
+}
+
+/// Actions that verify the admin key inside `args.key` rather than top-level `confirmation`.
+pub(crate) fn requires_args_key(action: &str) -> bool {
+    matches!(
+        action,
+        "enable-channel-authorization" | "arm-channel-orders"
+    )
+}
+
+/// Passive read-only polling actions that do not renew the holder session unless
+/// explicitly triggered by a user action (and never under `X-Fertile-Background-Poll`).
+pub(crate) fn is_passive_read(action: &str) -> bool {
+    matches!(
+        action,
+        "status" | "research-status" | "drive-migration-preflight" | "drive-migration-status"
+    )
+}
+
+fn is_read_command(action: &str) -> bool {
+    is_passive_read(action) || matches!(action, "market-availability")
+}
+
+fn is_valid_key_text(value: &str) -> bool {
+    !value.is_empty() && value.chars().count() <= 1024
+}
+
+fn validate_secondary_auth(command: &Command<'_>) -> Result<(), (StatusCode, &'static str)> {
+    if requires_confirmation(&command.action) {
+        let Some(confirmation) = command.confirmation.as_deref() else {
+            return Err((StatusCode::UNAUTHORIZED, "auth"));
+        };
+        if !is_valid_key_text(confirmation) {
+            return Err((StatusCode::UNAUTHORIZED, "auth"));
+        }
+    } else if command.confirmation.is_some() {
+        return Err((StatusCode::BAD_REQUEST, "invalid"));
+    }
+    if requires_args_key(&command.action) {
+        let Ok(Value::Object(map)) = serde_json::from_str::<Value>(command.args.get()) else {
+            return Err((StatusCode::BAD_REQUEST, "invalid"));
+        };
+        let Some(key) = map.get("key").and_then(Value::as_str) else {
+            return Err((StatusCode::UNAUTHORIZED, "auth"));
+        };
+        if !is_valid_key_text(key) {
+            return Err((StatusCode::UNAUTHORIZED, "auth"));
+        }
+    }
+    Ok(())
+}
+
 #[test]
 fn dual_channels_replace_single_account_setup_and_keep_legacy_shutdown() {
-    for action in ["ibkr", "select", "start", "probe", "orders"] {
+    for action in [
+        "ibkr", "select", "start", "probe", "orders", "login", "logout", "renew", "ready",
+    ] {
         assert!(!supported(action), "{action}");
     }
     for action in [
         "ibkr-channel",
         "login-channel-gateway",
         "probe-channel",
+        "enable-channel-authorization",
+        "disable-channel-authorization",
         "stop-channel-orders",
         "stop-orders",
         "stop",
         "reconcile",
+        "drive-export",
+        "drive-discover",
+        "drive-confirm-root",
+        "migration-probe",
+        "takeover-verify",
+        "drive-migration-preflight",
+        "drive-migration-status",
+        "age-bind",
+        "age-rotate",
+        "age-unlock-preview",
+        "age-unlock-apply",
+        "age-retry-sync",
+        "plain-config-save",
+        "catalog-restore",
+        "catalog-sync",
+        "external-source-toggle",
+        "source-switch-preview",
     ] {
         assert!(supported(action), "{action}");
+    }
+}
+
+#[test]
+fn sensitive_passive_and_args_key_classifications_are_disjoint_and_supported() {
+    let sensitive = [
+        "ibkr-channel",
+        "theta",
+        "databento",
+        "production",
+        "market-intent",
+        "market-permission",
+        "catalog-restore",
+        "catalog-sync",
+        "external-source-toggle",
+        "drive",
+        "drive-export",
+        "age-bind",
+        "age-rotate",
+        "age-unlock-apply",
+        "plain-config-save",
+        "library",
+        "restore",
+        "remove-credential",
+    ];
+    for action in sensitive {
+        assert!(supported(action), "{action}");
+        assert!(requires_confirmation(action), "{action}");
+        assert!(!requires_args_key(action), "{action}");
+        assert!(!is_passive_read(action), "{action}");
+    }
+    for action in ["enable-channel-authorization", "arm-channel-orders"] {
+        assert!(supported(action), "{action}");
+        assert!(!requires_confirmation(action), "{action}");
+        assert!(requires_args_key(action), "{action}");
+        assert!(!is_passive_read(action), "{action}");
+    }
+    for action in [
+        "status",
+        "research-status",
+        "drive-migration-preflight",
+        "drive-migration-status",
+    ] {
+        assert!(supported(action), "{action}");
+        assert!(!requires_confirmation(action), "{action}");
+        assert!(!requires_args_key(action), "{action}");
+        assert!(is_passive_read(action), "{action}");
+        assert!(is_read_command(action), "{action}");
+    }
+    for action in [
+        "disable-channel-authorization",
+        "drive-discover",
+        "drive-confirm-root",
+        "migration-probe",
+        "takeover-verify",
+        "age-unlock-preview",
+        "age-retry-sync",
+        "source-switch-preview",
+    ] {
+        assert!(supported(action), "{action}");
+        assert!(!requires_confirmation(action), "{action}");
+        assert!(!requires_args_key(action), "{action}");
+        assert!(!is_passive_read(action), "{action}");
     }
 }
 
@@ -216,14 +403,14 @@ async fn action(
             return response;
         }
     };
-    let is_read_command = matches!(
-        command.action.as_str(),
-        "status" | "research-status" | "market-availability"
-    );
-    let is_passive_status = matches!(command.action.as_str(), "status" | "research-status");
+    if let Err((status, code)) = validate_secondary_auth(&command) {
+        return error(status, code);
+    }
+    let is_read = is_read_command(&command.action);
+    let is_passive = is_passive_read(&command.action);
     let should_renew = !crate::auth::is_background_poll(&headers)
-        && (!is_passive_status || crate::auth::has_explicit_user_action(&headers));
-    let refresh = if !is_read_command {
+        && (!is_passive || crate::auth::has_explicit_user_action(&headers));
+    let refresh = if !is_read {
         match s.write_access.authorize_same_origin_with_refresh(&headers) {
             Ok(refresh) => refresh,
             Err(denied) => {
@@ -246,7 +433,7 @@ async fn action(
     } else {
         None
     };
-    let no_confirmation = command.confirmation.is_none();
+    let has_secondary_auth = command.confirmation.is_some() || requires_args_key(&command.action);
     let Some(dir) = s.config.ops.production_dir.as_deref() else {
         return offline();
     };
@@ -269,7 +456,7 @@ async fn action(
         return response;
     }
     if result.get("error").and_then(Value::as_str) == Some("auth") {
-        if no_confirmation {
+        if !has_secondary_auth {
             s.write_access.revoke_cookie_session(&headers);
         }
         let mut response = error(StatusCode::UNAUTHORIZED, "auth");
@@ -289,6 +476,10 @@ async fn action(
     {
         refresh.apply(response.headers_mut());
     }
+    response.headers_mut().insert(
+        header::CACHE_CONTROL,
+        header::HeaderValue::from_static("no-store"),
+    );
     response
 }
 

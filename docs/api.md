@@ -780,15 +780,15 @@ PUT 提交含 `until` 与 `reason` 的 JSON。截止时间使用带时区的 RFC
 
 ### 受管生产机配置页
 
-生产机启动器核验标记后下发 `WEB_HOST_SETUP_DIR`。此目录仅连接主机管理服务，原雷达的 `WEB_PRODUCTION_DIR` 无法单独启用配置权限。两者同时存在时路径须一致。启用规范 HTTPS `WEB_PUBLIC_ORIGIN` 后，生产摘要的成功响应带有 `X-Fertile-Production-Console: v1` 能力标记，持有者从「接口设置」进入同站 `/manage/production/`。该页面和固定的样式、脚本来自当前发布的 `fertile/deploy/setup`。只接受有效的同站管理会话，不接受裸 Bearer，不使用公开的 8091 代理。页面专用的 `POST /manage/production/action` 要求 Origin、会话 Cookie、CSRF 和 JSON，正文包含 `action`、`args`、`revision` 与敏感变更的 `confirmation`。Web 只接受列明的操作，服务端生成本次会话的绑定摘要；除后台 `status` / `research-status` 定时轮询（或带 `X-Fertile-Background-Poll` 的请求）外，主动操作会同步滑动续期同站管理会话，主机密钥轮换返回鉴权失效时立即撤销会话并清除 Cookie。主机再次检查绑定、版本及敏感动作的管理密钥，处理凭据、存储、备份恢复与启停。页面及操作结果均不缓存。
+生产机启动器核验标记后下发 `WEB_HOST_SETUP_DIR`。此目录仅连接主机管理服务，原雷达的 `WEB_PRODUCTION_DIR` 无法单独启用配置权限。两者同时存在时路径须一致。启用规范 HTTPS `WEB_PUBLIC_ORIGIN` 后，生产摘要的成功响应带有 `X-Fertile-Production-Console: v1` 能力标记，持有者从「接口设置」进入同站 `/manage/production/`。该页面和固定的样式、脚本来自当前发布的 `fertile/deploy/setup`。只接受有效的同站管理会话，不接受裸 Bearer，不使用公开的 8091 代理。页面专用的 `POST /manage/production/action` 要求 Origin、会话 Cookie、CSRF 和 JSON，正文包含 `action`、`args`、`revision` 与敏感变更的 `confirmation`。Web 只接受列明的操作（覆盖通道持久授权启停 `enable-channel-authorization` / `disable-channel-authorization`、Drive 导出/发现/共同根目录确认/迁移预演与接管 `drive-export` / `drive-discover` / `drive-confirm-root` / `migration-probe` / `takeover-verify` / `drive-migration-preflight` / `drive-migration-status` / `plain-config-save`、age 备份与恢复 `age-bind` / `age-rotate` / `age-unlock-preview` / `age-unlock-apply` / `age-retry-sync`、标的清单与外部数据源 `catalog-restore` / `catalog-sync` / `external-source-toggle` / `source-switch-preview` 及既有采集与研究操作），服务端生成本次会话的绑定摘要；敏感写操作须携带非空 `confirmation`（通道授权开启类操作在 `args.key` 内携带二次确认密钥），非敏感操作禁止携带多余 `confirmation`，Web 仅在内存校验并转发，不落盘、不打印敏感请求体。除被动只读轮询 `status` / `research-status` / `drive-migration-preflight` / `drive-migration-status`（或带 `X-Fertile-Background-Poll` 的请求）外，主动操作会同步滑动续期同站管理会话，主机密钥轮换返回鉴权失效时立即撤销会话并清除 Cookie。主机再次检查绑定、版本及敏感动作的管理密钥，处理凭据、存储、备份恢复与启停。页面及所有操作结果（含成功与错误响应）均强制 `Cache-Control: no-store`。
 
 Web 与主机服务同一运行用户。目录须为 0700，`holder.sock` 须为 0600。主机停用、旧版未接入或权限不符时拒绝操作。出现超时先回读状态及配置版本，禁止自动重交写入。登录本身不授予实盘权限。配套主机安装和本机维护见 [Fertile 操作手册](https://github.com/viramoon/fertile/blob/main/ops/host-setup.md)。
 
-「采集与存储」使用两个固定动作。`market-intent` 支持预览、确认应用、回退与停用，携带目标代的摘要。`market-permission` 仅允许主机校验导入或撤销名录许可、名录专盘和归档许可。两者沿用同站敏感写操作的约束，主机再次验证身份、配置修订与用途。不能提交任意路径、远端命令或修改委托许可。详情与错误处理见[持有者清单指南](https://github.com/viramoon/fertile/blob/main/ops/market-contracts.md)。
+「采集与存储」使用固定动作集合。`market-intent` 支持预览、确认应用、回退与停用，携带目标代的摘要。`market-permission` 仅允许主机校验导入或撤销名录许可、名录专盘和归档许可。`catalog-restore`、`catalog-sync`、`external-source-toggle` 与 `source-switch-preview` 负责统一名录恢复/同步与外部来源控制。所有敏感写操作沿用同站二次确认约束，主机再次验证身份、配置修订与用途。不能提交任意路径、远端命令或修改委托许可。详情与错误处理见[持有者清单指南](https://github.com/viramoon/fertile/blob/main/ops/market-contracts.md)。
 
 ### 受管生产机的通道许可核对
 
-在启动器校验生产标记并启用同站管理后，持有者可从 `/manage/production/#channels` 分别接入 Paper 和 Live。`ibkr-channel` 保存所选通道的凭据，主机只读核验后自动建账。通过同一操作单独选择行情通道，不改变交易许可。旧单账户录入、计划导入、启动、检查与授权操作（`ibkr`、`select`、`start`、`probe`、`orders`）不再从 Web 转发。已有计划仍可停止、停单和对账。
+在启动器校验生产标记并启用同站管理后，持有者可从 `/manage/production/#channels` 分别接入 Paper 和 Live。`ibkr-channel` 保存所选通道的凭据，主机只读核验后自动建账。通过同一操作单独选择行情通道，不改变交易许可。通道持久交易授权通过 `enable-channel-authorization` 与 `disable-channel-authorization` 直达主机服务并回读最新状态，后者仅需持有者同站会话与 CSRF 即可立即关闭授权并阻止新增委托。旧单账户录入、计划导入、启动、检查与授权操作（`ibkr`、`select`、`start`、`probe`、`orders`）不再从 Web 转发。已有计划仍可停止、停单和对账。
 
 执行许可按通道独立授权。Web 仅在持有者会话下向主机读取本次选定的通道和实体账户。目标不符、模拟状态、已撤销、过期或未得到主机回执都会拒绝开启。降级及停止新单仍保持可用。
 
