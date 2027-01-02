@@ -340,6 +340,10 @@ fn sanitized_subaccount_client_error(
             "reconciliation_or_quarantine_block",
             "Cannot enable execution while reconciliation conflict or external quarantine is active",
         ),
+        Some("initial_funding_unverified") if status == StatusCode::CONFLICT => (
+            "initial_funding_unverified",
+            "Cannot issue Live grant or enable execution before initial USD Cash funding is verified",
+        ),
         Some("missing_parent_risk_profile") => (
             "missing_parent_risk_profile",
             "Entity parent risk profile must be bound before this operation",

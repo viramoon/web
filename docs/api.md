@@ -113,6 +113,8 @@ IBKR 首次接入时，若只读回报未能确认现金或保证金属性，账
 
 只读查询 `daily_limit` 为 1 至 1,500，默认 1,500。`daily_sub_account_id` 可指定单个子账户别名。首页返回最近一批，每页按日期与子账户升序排列。保留筛选并将 `daily_attribution_next_cursor` 原样 URL 编码传回 `daily_after`，向更早的记录续读。同一日期可能跨页。无别名代表实体自身，不能和其他子账户合并。切换实体或别名时重置游标。
 
+在总览、详情及返回 `EntityAccountView` 的写接口（`allocations`、`mode`）中，配套版本的 Finance 会在每个实体账户附加只读券商估值 `broker_valuation`、初始资金核验 `initial_funding`，并在 `reconciliation` 附加双对账状态 `internal_tree_status`、`broker_reconciled` 与 `broker_status`。旧版 Finance 省略这五项时保持向后兼容；新版返回时须全部齐全并通过严格校验（精确 `MoneyText` 字符串支持正/零/负 `net_liquidation` 及负 `cash_balance`/`available_funds`/`excess_liquidity`，拒绝浮点或 `NaN`/`Infinity`；核对 `freshness`、`as_of_ms`、`complete` 与 `missing_fields`、`initial_funding.verified` 与 `status`/`reason`、以及 `internal_tree_status`/`broker_reconciled`/`broker_status` 的一致性），非法载荷返回 `502 finance_invalid_response`。券商净值与流动性分项仅用于管理员只读核验，绝不混入可分配本金 `verified_capital` 或放宽执行预检；未完成美元现金初始资金核验时，上游返回的 `409 initial_funding_unverified` 保持原码透传，游客与公开看板始终不可见上述私有估值与核验字段。
+
 #### 审计台账读取
 
 `GET /api/v1/accounts/subaccounts/audit` 需要管理员 Bearer 或同源会话，返回 `Cache-Control: no-store`，与其他子账户接口共用 `FERTILE_ENABLE_ACCOUNTS=1` 开关（未启用时 `403 subaccounts_disabled`）。它只读本机 PostgreSQL，不调用 finance。
