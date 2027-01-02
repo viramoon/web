@@ -86,7 +86,7 @@
       "source": "运行 cargo test --locked --offline --test api market_demand_，由随机回环端口的 F15 替身按测试请求生成接收或关闭状态。自选列表及测试凭据在临时目录或临时数据库生成。 替身也用合法的合成状态正文模拟 302 和 201。 使用同一组固定标的验证无效标的隔离、超时后同步、恢复空列表和关闭的采集器。"
     },
     "src/finance.rs": {
-      "sha256": "f973c5d621d88c47c701d16d99728f78159854968cc66f4003508e7e5e39a1b0",
+      "sha256": "448303a463b9b7d410d5e1029e539360a1813150da7552018296ad495f81f4c7",
       "generator": "tests/api/subscription_demand_fixture.rs",
       "seed": "固定的合成错误包络和 HTTP 状态",
       "source": "运行 cargo test --locked --offline --lib subscription_demand_errors。共享 F15 替身生成固定错误正文，测试验证状态映射和错误字段脱敏。运行 cargo test --locked --offline --lib finance::tests::w17_，源码用固定的 503 和进程内 I/O 错误验证路由组隔离。运行 cargo test --locked --offline --lib optional_market_source，使用暂停的时钟和固定错误正文检查两种配置的请求次数及熔断恢复。账户查询与虚拟子账户受控调用使用独立熔断器和脱敏错误映射，离线验证见 cargo test --locked --lib accounts:: 与 subaccounts::。 系统状态的四路熔断快照只读取研究、行情、账户和雷达熔断器的阶段与连续失败数，离线验证见 cargo test --locked --lib system_status 与 circuit::。运行 cargo test --locked --offline --lib subaccount_confirmation_errors，用源码内的合成 400、409 错误验证账户确认冲突保留固定错误码并过滤上游正文。"
@@ -194,10 +194,10 @@
       "source": "用 mapped_example 构造合成研究卡，并在 drive_status 中按固定时刻、任务名、摘要和虚构分区计数构造 ThetaData 补数状态。设置 WEB_BIN 后运行 python3 -B tests/api/study_evidence.py，核对管理员只读回查、会话到期、撤权和写方法不可达。仅使用临时目录与回环测试服务。 双进程模式由 tests/api/study_history.py 在全新的私有临时目录构造旧版合成账本，检查 Finance CLI 拒绝写入，逐条比对只读列表。"
     },
     "src/w1_http_tests.rs": {
-      "sha256": "5cc04fbe59eb9854bdd6d51eb3cc761ed2ab4f8e8d25df14c9e1c6c7e9a6c7b7",
+      "sha256": "cd8d1a862ff9b5e51fd5a01c6808bd7df2415a0c7e2d02beb0ac75d94c685d85",
       "generator": "src/lib.rs",
       "seed": "fixed",
-      "source": "运行 cargo test --lib --locked w1_http_tests。用固定的合成 OHLC 探针检查脱敏，临时文件、隔离套接字与内存路由验证管理员会话、游客和主机配置。策略实验室子模块用隔离的合成进程验证信号与执行回执。 新增 market_controls 子模块，用内存路由和本机临时套接字核验清单及许可写操作的会话、来源和防重放要求。新增 session_renewal 子模块，用可控时钟验证一小时默认会话、主动续期、轮询到期、令牌轮换与实盘许可隔离。"
+      "source": "运行 cargo test --lib --locked w1_http_tests。用固定的合成 OHLC 探针检查脱敏，临时文件、隔离套接字与内存路由验证管理员会话、游客和主机配置。策略实验室子模块用隔离的合成进程验证信号与执行回执。 新增 market_controls 子模块，用内存路由和本机临时套接字核验清单及许可写操作的会话、来源和防重放要求。新增 session_renewal 子模块，用可控时钟验证一小时默认会话、主动续期、轮询到期、令牌轮换与实盘许可隔离。新增 holder_actions 子模块，用隔离 Unix 套接字和可控时钟验证生产管理全量动作转发、二次确认边界、被动只读不续期与 no-store 响应头。"
     },
     "src/market_options/radar/coverage.rs": {
       "sha256": "bc5d59fc31ef137052b52dac924763b93627dc7f47ec6dadf4fd34b766d1adf8",
@@ -212,7 +212,7 @@
       "source": "在该 Finance 提交运行 python -B scripts/export_market_reference.py LOCAL_WEB/src/market-names.json，仅导出公开名称语法、结算类别及策略摘要。脚本使用 --check 核验。没有配置盘内容、账户、订阅意向或真实行情。"
     },
     "src/subaccounts.rs": {
-      "sha256": "3b78e6b8c1c6272913d85dcd77cf797b16fb18c324d2c4bd3d504791deb9ff6b",
+      "sha256": "3a362ab0226dd238d5397dec8ea27016ba4260dfcc6098ce765ebb536ea71be6",
       "generator": "src/lib.rs",
       "seed": "fixed",
       "source": "运行 cargo test --locked --offline subaccounts::tests::exact_contract_amount。固定合成定点数、单位与日期在内存构造，验证带方向名义金额、非整数合约、乘数、原币市值与截断。 运行 cargo test --locked --offline --lib subaccounts::tests，使用固定的策略版本、合成摘要和命名字段检查绑定请求、执行确认及回读。"
@@ -240,6 +240,12 @@
       "generator": "src/subaccounts/valuation.rs",
       "seed": "fixed",
       "source": "运行 cargo test --locked --lib subaccounts::valuation::tests。在进程内使用固定合成十进制金额、时间戳、脱敏别名与隔离 Unix 套接字/临时 PostgreSQL 替身，验证 Margin 正净值负现金、负净值、真实零值、快照缺失/过期、Cash 核验建账、Paper/Live 隔离、旧上游兼容、非法载荷 502、409 initial_funding_unverified 透传及游客访问拒绝。"
+    },
+    "src/subaccounts/persistent_auth_tests.rs": {
+      "sha256": "9a832e703a2b766a77745204837bde03dc6501587542b098146c320129eb3f36",
+      "generator": "src/subaccounts/valuation.rs",
+      "seed": "fixed",
+      "source": "运行 cargo test --locked --lib subaccounts::persistent_auth_tests。在进程内使用固定合成十进制金额、纳秒时间戳、脱敏别名与隔离 Unix 套接字/临时 PostgreSQL 替身，验证 Live 持久交易授权无损透传、超过 8 小时仍有效、登录会话退出不改变授权、主动关闭幂等、旧短期许可不静默升级、账户/风控变更阻断与 409 reconcile_open_orders_required 透传、Paper/Live 隔离及游客 401 拒绝。"
     }
   }
 }

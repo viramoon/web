@@ -358,7 +358,23 @@ fn sanitized_subaccount_client_error(
         ),
         Some("live_authorization_missing") => (
             "live_authorization_missing",
-            "Explicit non-expired temporary Live authorization grant is required",
+            "Explicit active Live authorization grant (persistent or non-expired temporary) is required",
+        ),
+        Some("live_authorization_expired") => (
+            "live_authorization_expired",
+            "Temporary Live authorization grant has expired",
+        ),
+        Some("live_authorization_account_changed") => (
+            "live_authorization_account_changed",
+            "Bound Live broker account changed; re-authorize Live execution",
+        ),
+        Some("live_authorization_profile_changed") => (
+            "live_authorization_profile_changed",
+            "Entity parent risk profile changed; re-authorize Live execution",
+        ),
+        Some("reconcile_open_orders_required") if status == StatusCode::CONFLICT => (
+            "reconcile_open_orders_required",
+            "Uncertain open orders must be reconciled before enabling execution",
         ),
         Some("live_preflight_required") => (
             "live_preflight_required",
@@ -397,6 +413,7 @@ fn sanitized_subaccount_client_error(
         Some("non_positive_limit") => ("non_positive_limit", "Risk limit must be positive"),
         Some("negative_limit") => ("negative_limit", "Risk limit must be non-negative"),
         Some("invalid_ttl_ns") => ("invalid_ttl_ns", "Live grant ttl_ns must be in 1..=8h"),
+        Some("invalid_issued_ns") => ("invalid_issued_ns", "Live grant issued_ns must be positive"),
         _ => match status {
             StatusCode::BAD_REQUEST => {
                 ("invalid_subaccount_request", "Invalid sub-account request")

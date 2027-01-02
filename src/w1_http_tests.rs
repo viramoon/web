@@ -1153,3 +1153,5 @@ mod strategy_lab;
 mod market_controls;
 
 mod session_renewal;
+
+mod holder_actions;
