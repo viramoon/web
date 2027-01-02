@@ -288,6 +288,12 @@ async fn all_new_production_holder_actions_forward_over_unix_socket_and_read_bac
             json!({"status": {"external_source_paused": ["syn-source"]}}),
         ),
         (
+            "migrate-history-plaintext",
+            json!({"target_primary": "databento", "limit": 2}),
+            Some("syn-secondary-key"),
+            json!({"status": {"migration": {"legacyPlaintextMigrated": true}}, "migration": {"migrated": 2, "failed": 0}}),
+        ),
+        (
             "source-switch-preview",
             json!({"asset": "equity", "source": "databento"}),
             None,
@@ -434,6 +440,7 @@ async fn holder_actions_reject_guests_csrf_unknown_and_missing_secondary_confirm
         "catalog-restore",
         "catalog-sync",
         "external-source-toggle",
+        "migrate-history-plaintext",
         "plain-config-save",
     ] {
         for bad_payload in [

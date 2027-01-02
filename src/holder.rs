@@ -121,6 +121,7 @@ pub(crate) fn supported(action: &str) -> bool {
             | "catalog-restore"
             | "catalog-sync"
             | "external-source-toggle"
+            | "migrate-history-plaintext"
             | "source-switch-preview"
             | "drive"
             | "drive-export"
@@ -173,6 +174,7 @@ pub(crate) fn requires_confirmation(action: &str) -> bool {
             | "catalog-restore"
             | "catalog-sync"
             | "external-source-toggle"
+            | "migrate-history-plaintext"
             | "drive"
             | "drive-export"
             | "age-bind"
@@ -268,6 +270,7 @@ fn dual_channels_replace_single_account_setup_and_keep_legacy_shutdown() {
         "catalog-restore",
         "catalog-sync",
         "external-source-toggle",
+        "migrate-history-plaintext",
         "source-switch-preview",
     ] {
         assert!(supported(action), "{action}");
@@ -286,6 +289,7 @@ fn sensitive_passive_and_args_key_classifications_are_disjoint_and_supported() {
         "catalog-restore",
         "catalog-sync",
         "external-source-toggle",
+        "migrate-history-plaintext",
         "drive",
         "drive-export",
         "age-bind",
